@@ -28,7 +28,12 @@ import time
 
 import httpx
 
-from reader.turkey_bot.gib.diagnostics import GibResponseMeta, describe_non_json, response_meta
+from reader.turkey_bot.gib.diagnostics import (
+    GibResponseMeta,
+    describe_non_json,
+    log_unexpected_response,
+    response_meta,
+)
 from reader.turkey_bot.gib.models import CaptchaChallenge
 
 logger = logging.getLogger(__name__)
@@ -50,6 +55,27 @@ class GibTransportError(Exception):
     отклонена"/"штрафов нет" и т.п. (см. reader/turkey_bot/gib/models.py::
     GibSubmitKind) — те бизнес-исходы разбирает parser.py из валидного
     JSON-ответа, сюда не попадают."""
+
+
+class GibRateLimitedError(GibTransportError):
+    """GİB ответил HTTP 429 (Too Many Requests) — на страницу, CAPTCHA или
+    submit. Это не "долга нет" и не сбой сети: см. reader/turkey_bot/gib/
+    rate_limit.py (пауза для всех проверок процесса). Наследник
+    GibTransportError, чтобы старый код без отдельной обработки по-прежнему
+    видел ошибку, а не исход проверки. retry_after — безопасное значение
+    заголовка Retry-After (число секунд, HTTP-дата, "<invalid>" или None)."""
+
+    def __init__(self, message: str, *, retry_after: str | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _raise_if_rate_limited(response: httpx.Response, what: str) -> None:
+    if response.status_code != 429:
+        return
+    retry_after = response_meta(response, duration_ms=0).retry_after
+    logger.warning("GIB %s: HTTP 429 (rate limit) retry_after=%s", what, retry_after or "-")
+    raise GibRateLimitedError(f"GIB {what}: HTTP 429", retry_after=retry_after)
 
 
 def _decode_captcha_payload(payload: object) -> tuple[str, bytes]:
@@ -94,6 +120,10 @@ class GibSession:
         сессии."""
         try:
             page_response = await self._client.get(_PAGE_URL, timeout=self._timeout)
+        except httpx.HTTPError as exc:
+            raise GibTransportError("failed to load GIB page") from exc
+        _raise_if_rate_limited(page_response, "page")
+        try:
             page_response.raise_for_status()
         except httpx.HTTPError as exc:
             raise GibTransportError("failed to load GIB page") from exc
@@ -116,6 +146,7 @@ class GibSession:
             )
         except httpx.HTTPError as exc:
             raise GibTransportError("failed to request GIB captcha") from exc
+        _raise_if_rate_limited(response, "captcha")
 
         try:
             payload = response.json()
@@ -172,7 +203,7 @@ class GibSession:
             self.last_submit_meta = None
 
         try:
-            return response.json()
+            payload = response.json()
         except ValueError as exc:
             try:
                 details = describe_non_json(
@@ -184,7 +215,24 @@ class GibSession:
             logger.warning(
                 "GIB submit: response is not valid JSON (status=%s) %s", response.status_code, details,
             )
+            if response.status_code == 429:
+                raise GibRateLimitedError(
+                    "GIB submit: HTTP 429", retry_after=getattr(self.last_submit_meta, "retry_after", None),
+                ) from exc
             raise GibTransportError("GIB submit response is not valid JSON") from exc
+
+        if response.status_code == 429:
+            # Тело 429 никогда не "исход проверки" (ни "долга нет", ни
+            # "есть долг"): та же безопасная диагностика PR #83, затем
+            # сигнал ограничения для общей паузы GİB.
+            log_unexpected_response(
+                payload, meta=self.last_submit_meta, plate=plate,
+                captcha_code=captcha_code, image_id=image_id,
+            )
+            raise GibRateLimitedError(
+                "GIB submit: HTTP 429", retry_after=getattr(self.last_submit_meta, "retry_after", None),
+            )
+        return payload
 
 
 def _elapsed_ms(started: float) -> int:

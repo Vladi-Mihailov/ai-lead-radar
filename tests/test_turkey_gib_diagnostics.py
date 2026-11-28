@@ -22,7 +22,7 @@ import pytest  # noqa: E402
 
 from reader.turkey_bot.gib import diagnostics, session as gib_session  # noqa: E402
 from reader.turkey_bot.gib.provider import GibProvider  # noqa: E402
-from reader.turkey_bot.gib.session import GibSession, GibTransportError  # noqa: E402
+from reader.turkey_bot.gib.session import GibRateLimitedError, GibSession, GibTransportError  # noqa: E402
 
 _PLATE = "ZZ9999TST"
 _IMAGE_ID = "cid-secret-777"
@@ -86,12 +86,27 @@ async def _single_line(caplog, response: httpx.Response, *, expect_kind: str = "
 
 
 # --- HTTP 429 / Retry-After ---------------------------------------------------
+# С PR ограничителя (reader/turkey_bot/gib/rate_limit.py) 429 не становится
+# исходом "unexpected": submit бросает GibRateLimitedError, а строка
+# диагностики пишется та же.
+
+async def _rate_limited_line(caplog, response: httpx.Response, *, retry_after: str | None) -> str:
+    caplog.set_level(logging.INFO)
+    recorder = _Recorder(response)
+    with pytest.raises(GibRateLimitedError) as raised:
+        await _submit(_provider(recorder))
+    assert raised.value.retry_after == retry_after
+    assert len(recorder.requests) == 1
+    [line] = _gib_lines(caplog)
+    _assert_no_secrets(line)
+    return line
+
 
 async def test_http_429_with_retry_after_is_logged_as_rate_limit(caplog):
-    line = await _single_line(caplog, _json_response(
+    line = await _rate_limited_line(caplog, _json_response(
         429, _message("Çok fazla istek gönderdiniz. Lütfen 5 dakika sonra tekrar deneyiniz."),
         headers=[("Retry-After", "120")],
-    ))
+    ), retry_after="120")
     assert line.startswith(
         "GIB unexpected response: category=rate_limit signal=http_429 http_status=429 retry_after=120 duration_ms="
     )
@@ -101,17 +116,17 @@ async def test_http_429_with_retry_after_is_logged_as_rate_limit(caplog):
 
 
 async def test_http_429_is_rate_limit_by_status_alone(caplog):
-    line = await _single_line(caplog, _json_response(429, _message("İşlem yapılamadı.")))
+    line = await _rate_limited_line(caplog, _json_response(429, _message("İşlem yapılamadı.")), retry_after=None)
     assert "category=rate_limit signal=http_429 http_status=429 retry_after=-" in line
 
 
-async def test_http_429_html_without_retry_after_stays_transport_error(caplog):
+async def test_http_429_html_without_retry_after_is_rate_limited(caplog):
     caplog.set_level(logging.INFO)
     recorder = _Recorder(httpx.Response(
         429, text="<html><head><title>429 Too Many Requests</title></head><body>x</body></html>",
         headers={"content-type": "text/html"},
     ))
-    with pytest.raises(GibTransportError):
+    with pytest.raises(GibRateLimitedError):
         await _submit(_provider(recorder))
     assert len(recorder.requests) == 1
     [line] = _gib_lines(caplog)
