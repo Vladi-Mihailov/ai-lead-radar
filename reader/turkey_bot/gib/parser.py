@@ -72,10 +72,56 @@ GibFineRecord (см. reader/turkey_bot/gib/fine_parser.py про полный а
 и не была увидена).
 """
 
+import re
+
 from reader.turkey_bot.gib.fine_parser import parse_fine_records
 from reader.turkey_bot.gib.models import GibMessage, GibSubmitOutcome
 
 _BLOCKING_MESSAGE_TYPES = frozenset({"ERROR", "WARNING"})
+
+# Поля записи "BORCLAR", из которых складывается сумма долга (см.
+# reader/turkey_bot/unified/check_service.py::_gib_outcome_to_result). Во
+# всех сохранённых реальных ответах все три поля есть в каждой записи и это
+# строки "цифры.две цифры". Допускаем 1–2 знака после точки или без точки;
+# "1.234" (турецкий разделитель тысяч), "1,234.56", "-5", "NaN", "1e3" и
+# не-строки — ответ, который мы не понимаем, а не сумма.
+_BORCLAR_AMOUNT_KEYS = ("KK_BORC", "KK_GECIKMEZAMMI", "KK_INDIRIM_MIKTARI")
+_AMOUNT_RE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")  # только ASCII-цифры
+
+
+def _json_type(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "other"
+
+
+def borclar_problem(borclar: object) -> str | None:
+    """None, если по "BORCLAR" можно безопасно посчитать долг: список (в
+    том числе пустой) объектов, у каждого три поля суммы — строки-числа.
+    Иначе — короткая причина из фиксированного словаря (без значений), её
+    же пишет безопасная диагностика PR #83."""
+    if not isinstance(borclar, list):
+        return f"not_list:{_json_type(borclar)}"
+    for item in borclar:
+        if not isinstance(item, dict):
+            return f"item_not_object:{_json_type(item)}"
+        for key in _BORCLAR_AMOUNT_KEYS:
+            if key not in item:
+                return f"bad_amount:{key}:missing"
+            value = item[key]
+            if not isinstance(value, str) or not _AMOUNT_RE.fullmatch(value.strip()):
+                return f"bad_amount:{key}:{_json_type(value)}"
+    return None
 
 # Оба текста ниже — РЕАЛЬНО наблюдавшиеся (live, см. design report Stage 2),
 # не догадки. Сравнение — по strip(), без изменения регистра (турецкий
@@ -148,7 +194,19 @@ def parse_submit_response(payload: object) -> GibSubmitOutcome:
 
     messages = _extract_messages(payload)
 
+    borclar = payload.get("BORCLAR")
+    if borclar is not None and borclar_problem(borclar) is not None:
+        # Повреждённый "BORCLAR" (не список, элемент не объект, сумма не
+        # строка-число) раньше давал "has_debt" с суммой 0 или "no_debt" —
+        # ложное "сумма изменилась"/"оплачено". Теперь — ошибка разбора при
+        # любых сообщениях: проверка GİB = ERROR, сравнения и уведомлений нет.
+        return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
+
     if _has_message_text(messages, _NO_DEBT_MESSAGE_TEXT):
+        if borclar:
+            # Текст "долг не найден" рядом с непустым списком долгов —
+            # противоречивый ответ, а не погашение.
+            return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
         return GibSubmitOutcome(kind="no_debt", messages=messages, raw_data=payload.get("data"))
 
     if _has_message_text(messages, _CAPTCHA_REJECTED_MESSAGE_TEXT):
@@ -166,11 +224,16 @@ def parse_submit_response(payload: object) -> GibSubmitOutcome:
         # долга (см. докстрок модуля, третий live-запуск) — БЕЗ обёртки
         # "data". Проверяется ДО ветки "data" ниже: у этой формы "data"
         # никогда нет, а "BORCLAR" — самый надёжный (реально увиденный)
-        # признак именно этого случая.
-        borclar = payload["BORCLAR"]
-        kind = "no_debt" if _is_empty(borclar) else "has_debt"
-        fines = parse_fine_records(borclar) if kind == "has_debt" else ()
-        return GibSubmitOutcome(kind=kind, messages=messages, raw_data=payload, fines=fines)
+        # признак именно этого случая. Структура уже проверена выше
+        # (borclar_problem); null без известного текста "долг не найден"
+        # ничего не говорит о долге — ошибка разбора, а не "no_debt".
+        if borclar is None:
+            return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
+        if not borclar:
+            return GibSubmitOutcome(kind="no_debt", messages=messages, raw_data=payload)
+        return GibSubmitOutcome(
+            kind="has_debt", messages=messages, raw_data=payload, fines=parse_fine_records(borclar),
+        )
 
     if "data" not in payload:
         # Ни известного сообщения, ни "BORCLAR", ни "data" вовсе — форма,
