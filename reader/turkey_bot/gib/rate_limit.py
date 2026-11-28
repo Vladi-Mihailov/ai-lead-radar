@@ -13,26 +13,33 @@
 UnifiedTurkeyCheckService процесса):
   - между попытками GİB не меньше MIN_ATTEMPT_INTERVAL_SECONDS (5 с —
     не больше 12 запросов в минуту, без всплесков);
-  - HTTP 429 с Retry-After — пауза ровно на указанное время (не больше
-    суток);
-  - HTTP 429 без Retry-After — если за сегодняшние стамбульские сутки уже
-    отправлено DAILY_SUBMIT_QUOTA запросов или это второй 429 подряд —
-    пауза до ближайшей полуночи по Стамбулу; иначе (похоже на всплеск) —
-    короткая пауза SHORT_PAUSE_SECONDS;
+  - HTTP 429 без Retry-After: если за сегодняшние стамбульские сутки уже
+    отправлено DAILY_SUBMIT_QUOTA запросов — пауза до ближайшей полуночи
+    по Стамбулу; иначе ступенями по 429 подряд: первый (похоже на
+    всплеск) — SHORT_PAUSE_SECONDS, второй — MEDIUM_PAUSE_SECONDS, третий —
+    до полуночи по Стамбулу. Любой нормальный ответ GİB и смена суток
+    обнуляют цепочку;
+  - HTTP 429 с Retry-After — пауза не короче указанного (не больше
+    суток); если лимит уже явно исчерпан или 429 повторяется, ждём не
+    меньше, чем по правилу выше, иначе каждая машина слала бы запрос в
+    жёсткую блокировку;
   - во время паузы GİB не запрашивается вовсе: проверка GİB сразу
     возвращает ERROR "rate_limited" (не "долга нет"), Avrasya и KGM
     проверяются как обычно; пропущенные машины НЕ перепроверяются массово
     после паузы — следующая обычная проверка просто снова идёт по одной.
 
 Состояние — в памяти процесса: после перезапуска счётчик начинается с
-нуля, тогда суточный лимит распознаётся по второму 429 подряд (не больше
-двух лишних запросов). Никакой смены IP, прокси или аккаунтов.
+нуля, тогда суточный лимит распознаётся по третьему 429 подряд (не больше
+трёх лишних запросов за сутки). Интервал между попытками считается по
+монотонным часам (перевод системных часов не растягивает паузу). Никакой
+смены IP, прокси или аккаунтов.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -43,6 +50,7 @@ logger = logging.getLogger(__name__)
 DAILY_SUBMIT_QUOTA = 200
 MIN_ATTEMPT_INTERVAL_SECONDS = 5.0
 SHORT_PAUSE_SECONDS = 120
+MEDIUM_PAUSE_SECONDS = 15 * 60
 MAX_PAUSE_SECONDS = 24 * 3600
 # Небольшой запас после полуночи: часы GİB и наши могут расходиться.
 QUOTA_RESET_MARGIN_SECONDS = 60
@@ -51,6 +59,7 @@ QUOTA_TZ = ZoneInfo("Europe/Istanbul")
 REASON_RETRY_AFTER = "retry_after"
 REASON_DAILY_QUOTA = "daily_quota"
 REASON_BURST = "burst"
+REASON_REPEATED = "repeated"
 
 
 def _utcnow() -> datetime:
@@ -91,17 +100,21 @@ class GibRateLimiter:
         *,
         clock: Callable[[], datetime] = _utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
         min_interval_seconds: float = MIN_ATTEMPT_INTERVAL_SECONDS,
         short_pause_seconds: float = SHORT_PAUSE_SECONDS,
+        medium_pause_seconds: float = MEDIUM_PAUSE_SECONDS,
         daily_quota: int = DAILY_SUBMIT_QUOTA,
     ):
         self._clock = clock
         self._sleep = sleep
+        self._monotonic = monotonic
         self._min_interval = min_interval_seconds
         self._short_pause = short_pause_seconds
+        self._medium_pause = medium_pause_seconds
         self._daily_quota = daily_quota
         self._lock = asyncio.Lock()
-        self._last_attempt_at: datetime | None = None
+        self._last_attempt_at: float | None = None
         self._paused_until: datetime | None = None
         self._consecutive_429 = 0
         self._quota_day = None
@@ -124,11 +137,14 @@ class GibRateLimiter:
         async with self._lock:
             if self.paused_until() is not None:
                 return False
+            # После сна пауза не перепроверяется: UnifiedTurkeyCheckService.
+            # check() выполняет не больше одной проверки одновременно, так
+            # что новая пауза за время сна появиться не может.
             if self._last_attempt_at is not None:
-                wait = self._min_interval - (self._clock() - self._last_attempt_at).total_seconds()
+                wait = self._min_interval - (self._monotonic() - self._last_attempt_at)
                 if wait > 0:
                     await self._sleep(wait)
-            self._last_attempt_at = self._clock()
+            self._last_attempt_at = self._monotonic()
             return True
 
     def note_submit(self) -> None:
@@ -144,14 +160,20 @@ class GibRateLimiter:
         now = self._clock()
         self._roll_day(now)
         self._consecutive_429 += 1
-        seconds = parse_retry_after(retry_after, now)
-        if seconds is not None:
-            until, reason = now + timedelta(seconds=min(seconds, MAX_PAUSE_SECONDS)), REASON_RETRY_AFTER
-        elif self._submits_today >= self._daily_quota or self._consecutive_429 >= 2:
-            until = next_quota_reset(now) + timedelta(seconds=QUOTA_RESET_MARGIN_SECONDS)
-            reason = REASON_DAILY_QUOTA
+        quota_reached = self._submits_today >= self._daily_quota
+        if quota_reached or self._consecutive_429 >= 3:
+            rule = next_quota_reset(now) + timedelta(seconds=QUOTA_RESET_MARGIN_SECONDS), REASON_DAILY_QUOTA
+        elif self._consecutive_429 == 2:
+            rule = now + timedelta(seconds=self._medium_pause), REASON_REPEATED
         else:
-            until, reason = now + timedelta(seconds=self._short_pause), REASON_BURST
+            rule = now + timedelta(seconds=self._short_pause), REASON_BURST
+        seconds = parse_retry_after(retry_after, now)
+        if seconds is None:
+            until, reason = rule
+        else:
+            until, reason = now + timedelta(seconds=min(seconds, MAX_PAUSE_SECONDS)), REASON_RETRY_AFTER
+            if (quota_reached or self._consecutive_429 >= 2) and rule[0] > until:
+                until, reason = rule
         if self._paused_until is None or until > self._paused_until:
             self._paused_until = until
         logger.warning(
@@ -163,5 +185,9 @@ class GibRateLimiter:
     def _roll_day(self, now: datetime) -> None:
         day = now.astimezone(QUOTA_TZ).date()
         if day != self._quota_day:
+            # Новые стамбульские сутки — новый лимит GİB: и счётчик запросов,
+            # и цепочка 429 начинаются заново (иначе первый случайный 429
+            # нового дня считался бы повтором и отключал GİB на сутки).
             self._quota_day = day
             self._submits_today = 0
+            self._consecutive_429 = 0

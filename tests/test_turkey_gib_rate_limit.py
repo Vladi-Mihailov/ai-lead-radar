@@ -24,6 +24,7 @@ from reader.turkey_bot.gib.provider import GibProvider  # noqa: E402
 from reader.turkey_bot.gib.rate_limit import (  # noqa: E402
     REASON_BURST,
     REASON_DAILY_QUOTA,
+    REASON_REPEATED,
     REASON_RETRY_AFTER,
     GibRateLimiter,
     next_quota_reset,
@@ -62,7 +63,7 @@ class _Clock:
 
 
 def _limiter(clock):
-    return GibRateLimiter(clock=clock, sleep=clock.sleep)
+    return GibRateLimiter(clock=clock, sleep=clock.sleep, monotonic=lambda: clock.now.timestamp())
 
 
 # ---- Ограничитель ----
@@ -105,14 +106,74 @@ def test_missing_or_unreadable_retry_after_falls_back_to_a_short_pause(value):
     assert reason == REASON_BURST and until == _T0 + timedelta(seconds=120)
 
 
-async def test_second_429_in_a_row_pauses_until_istanbul_midnight():
+async def test_repeated_429_escalates_120_s_then_15_min_then_istanbul_midnight():
     clock = _Clock()
     limiter = _limiter(clock)
     assert limiter.on_rate_limited(None) == (_T0 + timedelta(seconds=120), REASON_BURST)
     clock.advance(121)
     assert await limiter.before_attempt()
     limiter.note_submit()
+    assert limiter.on_rate_limited(None) == (clock.now + timedelta(minutes=15), REASON_REPEATED)
+    clock.advance(15 * 60 + 1)
+    assert await limiter.before_attempt()
+    limiter.note_submit()
     assert limiter.on_rate_limited(None) == (_RESET, REASON_DAILY_QUOTA)
+
+
+def test_the_429_chain_and_counter_restart_with_the_new_istanbul_day():
+    """Review: после суточной паузы первый случайный 429 нового дня — это
+    снова короткая пауза, а не ещё одни сутки без GİB."""
+    clock = _Clock()
+    limiter = _limiter(clock)
+    for _ in range(200):
+        limiter.note_submit()
+    assert limiter.on_rate_limited(None) == (_RESET, REASON_DAILY_QUOTA)
+    clock.now = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+    limiter.note_submit()
+    assert limiter.on_rate_limited(None) == (clock.now + timedelta(seconds=120), REASON_BURST)
+
+
+def test_small_retry_after_is_honoured_but_not_shorter_than_the_rule_when_429_repeats():
+    clock = _Clock()
+    limiter = _limiter(clock)
+    assert limiter.on_rate_limited("0") == (clock.now, REASON_RETRY_AFTER)
+    clock.advance(5)
+    assert limiter.on_rate_limited("0") == (clock.now + timedelta(minutes=15), REASON_REPEATED)
+    clock.advance(15 * 60)
+    assert limiter.on_rate_limited("30") == (_RESET, REASON_DAILY_QUOTA)
+
+
+def test_retry_after_after_the_quota_is_reached_waits_for_the_reset():
+    clock = _Clock()
+    limiter = _limiter(clock)
+    for _ in range(200):
+        limiter.note_submit()
+    assert limiter.on_rate_limited("60") == (_RESET, REASON_DAILY_QUOTA)
+
+
+def test_long_retry_after_wins_over_a_shorter_rule():
+    clock = _Clock()
+    limiter = _limiter(clock)
+    limiter.on_rate_limited(None)
+    clock.advance(121)
+    assert limiter.on_rate_limited("3600") == (clock.now + timedelta(hours=1), REASON_RETRY_AFTER)
+
+
+async def test_pacing_uses_a_monotonic_clock_not_the_wall_clock():
+    wall = _Clock()
+    mono = [1000.0]
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        mono[0] += seconds
+
+    limiter = GibRateLimiter(clock=wall, sleep=sleep, monotonic=lambda: mono[0])
+    assert await limiter.before_attempt()
+    mono[0] += 7
+    wall.advance(-600)  # системные часы перевели назад на 10 минут
+    assert await limiter.before_attempt()
+    assert sleeps == []
 
 
 async def test_a_normal_response_resets_the_escalation():
@@ -415,3 +476,67 @@ async def test_service_resets_the_escalation_after_a_normal_gib_answer():
     await service.check(_PLATE, max_attempts=35, mode="scheduled")  # снова 429 — снова короткая пауза
 
     assert limiter.paused_until() == clock.now + timedelta(seconds=120)
+
+
+
+# ---- Привязанный клиент: результат GİB "rate_limited" ничего не отправляет ----
+
+from reader.turkey_bot.unified.models import (  # noqa: E402
+    ProviderCheckResult,
+    UnifiedCheckResult,
+    derive_overall_status,
+    total_amount_for,
+)
+from tests.test_turkey_client_linking import _CLIENT, _MANAGER, _Fixture  # noqa: E402
+from tests.test_turkey_client_linking import _PLATE as _LINK_PLATE  # noqa: E402
+from tests.test_turkey_client_linking import _T0 as _LINK_T0  # noqa: E402
+
+
+def _linked_result(gib_status, gib_total, at, *, error_type=None):
+    providers = (
+        ProviderCheckResult(
+            provider="gib", status=gib_status, debt_count=1 if gib_status == ProviderStatus.HAS_DEBT else 0,
+            principal_amount=gib_total, penalty_amount=Decimal(0), total_amount=gib_total,
+            items=(), error_type=error_type, checked_at=at,
+        ),
+        *(
+            ProviderCheckResult(
+                provider=name, status=ProviderStatus.NO_DEBT, debt_count=0, principal_amount=Decimal(0),
+                penalty_amount=Decimal(0), total_amount=Decimal(0), items=(), error_type=None, checked_at=at,
+            )
+            for name in ("avrasya", "kgm")
+        ),
+    )
+    return UnifiedCheckResult(
+        plate=_LINK_PLATE, started_at=at, finished_at=at, overall_status=derive_overall_status(providers),
+        total_amount=total_amount_for(providers), providers=providers,
+    )
+
+
+@pytest.fixture
+def fx(tmp_path):
+    fixture = _Fixture(tmp_path)
+    yield fixture
+    fixture.close()
+
+
+async def test_linked_client_and_manager_get_nothing_from_a_rate_limited_gib_result(fx):
+    car, _ = await fx.manager_car()
+    fx.runs.save(_linked_result(ProviderStatus.HAS_DEBT, Decimal("3000.00"), _LINK_T0 - timedelta(hours=12)),
+                 telegram_user_id=_MANAGER, telegram_chat_id=_MANAGER, initiator="monitoring_21:00")
+    await fx.link_client(car)
+    fx.notifier.sent.clear()
+
+    fx.check.results.append(_linked_result(ProviderStatus.ERROR, Decimal(0), _LINK_T0 + timedelta(hours=1),
+                                           error_type="rate_limited"))
+    await fx.monitoring.run_scheduled_batch("21:00")
+    assert fx.check.results == []
+    assert fx.notifier.sent == []
+    _, last_success = fx.runs.get_latest_provider_results_for_plate(_LINK_PLATE, "gib")
+    assert last_success.result.total_amount == Decimal("3000.00")
+
+    subscription = fx.subscriptions.get(telegram_user_id=_MANAGER, plate=_LINK_PLATE)
+    fx.subscriptions.mark_checked(subscription.id, checked_at=_LINK_T0, next_check_at=_LINK_T0)
+    fx.check.results.append(_linked_result(ProviderStatus.HAS_DEBT, Decimal("3800.00"), _LINK_T0 + timedelta(days=1)))
+    await fx.monitoring.run_scheduled_batch("21:00")
+    assert sorted(chat for chat, _ in fx.notifier.sent) == [_CLIENT, _MANAGER]
