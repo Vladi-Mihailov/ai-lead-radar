@@ -81,7 +81,11 @@ def test_non_object_message_item_is_unexpected(item):
     assert parse_submit_response(_with_messages({"BORCLAR": []}, item)).kind == "unexpected"
 
 
-@pytest.mark.parametrize("shape", [{"data": None}, {"data": []}, {"BORCLAR": []}, {"BORCLAR": [{"KK_BORC": "1"}]}])
+_VALID_RECORD = {"KK_BORC": "1.00", "KK_GECIKMEZAMMI": "0.00", "KK_INDIRIM_MIKTARI": "0.00"}
+
+
+# Формы, которые с "messages": null были бы стандартными ("no_debt"/"has_debt").
+@pytest.mark.parametrize("shape", [{"BORCLAR": []}, {"BORCLAR": [], "pageDetail": None}, {"BORCLAR": [_VALID_RECORD]}])
 @pytest.mark.parametrize("messages", [
     {"type": "ERROR", "text": "Çok fazla sorgu"}, "Hata oluştu", 5, True,
 ], ids=["dict", "str", "int", "bool"])

@@ -20,7 +20,11 @@ import pytest
 
 # ---- Production reader/turkey_bot/* (для сравнения — НЕ используется для
 # запуска чего-либо, только чтобы доказать, что клон — ОТДЕЛЬНЫЕ модули/
-# классы/пути, а не переиспользование production через alias/re-export). ----
+# классы/пути, а не переиспользование production через alias/re-export).
+# Исключение по решению владельца (PR #86): разбор ответа GİB — parser,
+# models, fine_parser — общий, re-export из reader/turkey_bot/gib, чтобы
+# клон не отставал от защит от ложного "долга нет" (см.
+# tests/test_turkey_gib_data_guard.py). ----
 import reader.turkey_bot.main as prod_main
 
 # ---- Test-clone reader/turkey_bot_test/* ----

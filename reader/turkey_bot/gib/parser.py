@@ -62,21 +62,20 @@ envelope "messages": [...] (там "messages" — буквально null, не 
 на верхнем уровне вовсе, в отличие от изначального (недоказанного, см.
 Stage 1) предположения об едином envelope апигейта для ВСЕХ эндпоинтов.
 "BORCLAR" ("долги" по-турецки) — реальное, увиденное вживую имя поля;
-непустой список -> "has_debt", пустой -> "no_debt" (симметрично "data"
-ниже) — raw_data отдаёт вызывающему коду весь payload целиком, как и у
-"data"-ветки ниже. Отдельные записи ДОПОЛНИТЕЛЬНО парсятся в типизированные
-GibFineRecord (см. reader/turkey_bot/gib/fine_parser.py про полный аудит
-полей и то, какие из них подтверждены/неоднозначны/платёжные-и-никогда-
-не-парсятся) и кладутся в GibSubmitOutcome.fines — только для kind
-"has_debt", "data"-ветка ниже fines не заполняет (её реальная схема так
-и не была увидена).
+непустой список -> "has_debt", пустой -> "no_debt" — raw_data отдаёт
+вызывающему коду весь payload целиком. Отдельные записи ДОПОЛНИТЕЛЬНО
+парсятся в типизированные GibFineRecord (см. reader/turkey_bot/gib/
+fine_parser.py про полный аудит полей и то, какие из них подтверждены/
+неоднозначны/платёжные-и-никогда-не-парсятся) и кладутся в
+GibSubmitOutcome.fines — только для kind "has_debt".
 
 Обновление (2026-11, PR #84–#86): нестандартный ответ — ошибка разбора
 ("unexpected"), а не "долга нет" или "долг 0 ₺": повреждённые "messages"
 (#84), повреждённый "BORCLAR" (#85), а ветка "data" удалена совсем (#86) —
 ни один сохранённый реальный ответ через неё не проходил. Поддерживаемые
-формы: известный текст "долг не найден" ("data" нет, null или пустой),
-известный текст отклонённой CAPTCHA и "BORCLAR" (в том числе пустой).
+формы: известный текст "долг не найден" (ровно одно сообщение ERROR;
+"data" нет, null или пустой), известный текст отклонённой CAPTCHA и
+"BORCLAR" (в том числе пустой; "data" рядом нет, null или пустой).
 """
 
 import re
@@ -192,6 +191,14 @@ def _has_message_text(messages: tuple[GibMessage, ...], known_text: str) -> bool
     )
 
 
+def _is_sole_error_message(messages: tuple[GibMessage, ...]) -> bool:
+    """Все сохранённые реальные "долга нет" — ровно одно сообщение типа
+    ERROR с известным текстом. Тот же текст рядом с другим сообщением
+    (ошибка, текст CAPTCHA) или с другим типом — противоречие, а не
+    погашение."""
+    return len(messages) == 1 and messages[0].type == "ERROR"
+
+
 def _data_agrees_with_no_debt(payload: dict) -> bool:
     """"data" рядом с известным текстом "долг не найден": во всех
     сохранённых реальных ответах его нет или он null. Пустой список/объект
@@ -223,9 +230,10 @@ def parse_submit_response(payload: object) -> GibSubmitOutcome:
         return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
 
     if _has_message_text(messages, _NO_DEBT_MESSAGE_TEXT):
-        if borclar or not _data_agrees_with_no_debt(payload):
-            # Текст "долг не найден" рядом с непустым списком долгов или с
-            # непонятным "data" — противоречивый ответ, а не погашение.
+        if borclar or not _data_agrees_with_no_debt(payload) or not _is_sole_error_message(messages):
+            # Текст "долг не найден" рядом с непустым списком долгов, с
+            # непонятным "data" или среди других сообщений — противоречивый
+            # ответ, а не погашение.
             return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
         return GibSubmitOutcome(kind="no_debt", messages=messages, raw_data=payload.get("data"))
 
@@ -247,7 +255,9 @@ def parse_submit_response(payload: object) -> GibSubmitOutcome:
         # признак именно этого случая. Структура уже проверена выше
         # (borclar_problem); null без известного текста "долг не найден"
         # ничего не говорит о долге — ошибка разбора, а не "no_debt".
-        if borclar is None:
+        if borclar is None or not _data_agrees_with_no_debt(payload):
+            # У реальных ответов с "BORCLAR" поля "data" нет; непустой или
+            # скалярный "data" рядом — форма, которую мы не понимаем.
             return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
         if not borclar:
             return GibSubmitOutcome(kind="no_debt", messages=messages, raw_data=payload)

@@ -250,3 +250,64 @@ def test_test_clone_uses_the_shared_parser_and_models():
     assert clone_models.GibSubmitOutcome is shared_models.GibSubmitOutcome
     assert clone_models.GibFineRecord is shared_models.GibFineRecord
     assert clone_parser.parse_submit_response({"data": None}).kind == "unexpected"
+
+
+# ---- Review: "BORCLAR" рядом с "data" и текст "долг не найден" среди других сообщений ----
+
+@pytest.mark.parametrize("payload", [
+    {"BORCLAR": [], "messages": None, "data": [{"KK_BORC": "3000.00"}]},
+    {"BORCLAR": [], "messages": None, "data": {"count": 1}},
+    {"BORCLAR": [], "messages": None, "data": 3000},
+    {"BORCLAR": [_fine("3000.00")], "messages": None, "data": [{"KK_BORC": "500.00"}]},
+], ids=["empty_borclar_list_data", "empty_borclar_obj_data", "empty_borclar_scalar_data", "debt_with_list_data"])
+def test_borclar_next_to_unexpected_data_is_unexpected(payload):
+    assert parse_submit_response(payload).kind == "unexpected"
+
+
+@pytest.mark.parametrize("payload, kind", [
+    ({"BORCLAR": [], "messages": None, "data": None}, "no_debt"),
+    ({"BORCLAR": [], "messages": None, "data": []}, "no_debt"),
+    ({"BORCLAR": [_fine("3000.00")], "messages": None, "data": None}, "has_debt"),
+], ids=["empty_borclar_data_null", "empty_borclar_data_empty", "debt_data_null"])
+def test_borclar_next_to_null_or_empty_data_is_unchanged(payload, kind):
+    assert parse_submit_response(payload).kind == kind
+
+
+_OTHER_ERROR = {"type": "ERROR", "text": "Sistem hatası oluştu."}
+_CAPTCHA_MESSAGE = {"type": "ERROR", "text": _CAPTCHA_TEXT}
+
+
+@pytest.mark.parametrize("messages", [
+    [_NO_DEBT_MESSAGE, _OTHER_ERROR],
+    [_OTHER_ERROR, _NO_DEBT_MESSAGE],
+    [_NO_DEBT_MESSAGE, _CAPTCHA_MESSAGE],
+    [_NO_DEBT_MESSAGE, _NO_DEBT_MESSAGE],
+    [{"type": "INFO", "text": _NO_DEBT_TEXT}],
+    [{"type": "WARNING", "text": _NO_DEBT_TEXT}],
+    [_NO_DEBT_MESSAGE, {"type": "INFO", "text": "ok"}],
+], ids=["with_other_error", "after_other_error", "with_captcha_text", "twice", "info_type", "warning_type",
+        "with_info"])
+def test_no_debt_text_that_is_not_the_sole_error_message_is_unexpected(messages):
+    assert parse_submit_response({"messages": messages, "data": None}).kind == "unexpected"
+
+
+@pytest.mark.parametrize("broken", [
+    {"BORCLAR": [], "messages": None, "pageDetail": None, "data": [{"KK_BORC": "3000.00"}]},
+    {"messages": [_NO_DEBT_MESSAGE, _OTHER_ERROR], "data": None},
+    {"messages": [{"type": "INFO", "text": _NO_DEBT_TEXT}], "data": None},
+], ids=["empty_borclar_with_data", "no_debt_with_other_error", "no_debt_info_type"])
+async def test_debt_3000_then_contradictory_response_sends_no_false_payment(monitoring, broken):
+    runs, subscriptions = monitoring
+    check = _GibOnlyCheck(_response([_fine("3000.00")]), broken)
+    notifier = _Notifier()
+    service = TurkeyMonitoringService(check, runs, subscriptions, notifier)
+    subscription = subscriptions.enable(telegram_user_id=_OWNER_ID, telegram_chat_id=_OWNER_CHAT, plate=_PLATE)
+
+    await service.check_now_and_notify_if_changed(subscription, initiator="21:00")
+    notifier.sent.clear()
+    result = await service.check_now_and_notify_if_changed(subscription, initiator="21:00")
+
+    assert result.provider_result("gib").error_type == "unexpected"
+    assert notifier.sent == []
+    _, last_success = runs.get_latest_provider_results_for_plate(_PLATE, "gib")
+    assert last_success.result.total_amount == Decimal("3000.00")
