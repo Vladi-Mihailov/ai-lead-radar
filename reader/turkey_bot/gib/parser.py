@@ -70,6 +70,13 @@ GibFineRecord (см. reader/turkey_bot/gib/fine_parser.py про полный а
 не-парсятся) и кладутся в GibSubmitOutcome.fines — только для kind
 "has_debt", "data"-ветка ниже fines не заполняет (её реальная схема так
 и не была увидена).
+
+Обновление (2026-11, PR #84–#86): нестандартный ответ — ошибка разбора
+("unexpected"), а не "долга нет" или "долг 0 ₺": повреждённые "messages"
+(#84), повреждённый "BORCLAR" (#85), а ветка "data" удалена совсем (#86) —
+ни один сохранённый реальный ответ через неё не проходил. Поддерживаемые
+формы: известный текст "долг не найден" ("data" нет, null или пустой),
+известный текст отклонённой CAPTCHA и "BORCLAR" (в том числе пустой).
 """
 
 import re
@@ -185,15 +192,13 @@ def _has_message_text(messages: tuple[GibMessage, ...], known_text: str) -> bool
     )
 
 
-def _is_empty(data: object) -> bool:
-    if data is None:
-        return True
-    if isinstance(data, (list, dict, str)):
-        return len(data) == 0
-    # Скаляр (число/bool/...) под "data" — ни разу не наблюдался; не пустой
-    # по определению, но это тоже кандидат на "unexpected" в будущем, если
-    # реальный ответ окажется таким (см. докстрок модуля).
-    return False
+def _data_agrees_with_no_debt(payload: dict) -> bool:
+    """"data" рядом с известным текстом "долг не найден": во всех
+    сохранённых реальных ответах его нет или он null. Пустой список/объект
+    тоже ничего не противоречит. Непустой "data" или скаляр рядом с "долг
+    не найден" — ответ, который мы не понимаем, а не погашение."""
+    data = payload.get("data")
+    return data is None or (isinstance(data, (list, dict)) and len(data) == 0)
 
 
 def parse_submit_response(payload: object) -> GibSubmitOutcome:
@@ -218,9 +223,9 @@ def parse_submit_response(payload: object) -> GibSubmitOutcome:
         return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
 
     if _has_message_text(messages, _NO_DEBT_MESSAGE_TEXT):
-        if borclar:
-            # Текст "долг не найден" рядом с непустым списком долгов —
-            # противоречивый ответ, а не погашение.
+        if borclar or not _data_agrees_with_no_debt(payload):
+            # Текст "долг не найден" рядом с непустым списком долгов или с
+            # непонятным "data" — противоречивый ответ, а не погашение.
             return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
         return GibSubmitOutcome(kind="no_debt", messages=messages, raw_data=payload.get("data"))
 
@@ -250,12 +255,11 @@ def parse_submit_response(payload: object) -> GibSubmitOutcome:
             kind="has_debt", messages=messages, raw_data=payload, fines=parse_fine_records(borclar),
         )
 
-    if "data" not in payload:
-        # Ни известного сообщения, ни "BORCLAR", ни "data" вовсе — форма,
-        # которую мы никогда не видели (см. докстрок модуля) —
-        # "unexpected", а не молчаливое предположение "штрафов нет".
-        return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)
-
-    data = payload["data"]
-    kind = "no_debt" if _is_empty(data) else "has_debt"
-    return GibSubmitOutcome(kind=kind, messages=messages, raw_data=data)
+    # Ни известного текста, ни "BORCLAR". Раньше здесь была ветка "data"
+    # (пустой -> "no_debt", непустой -> "has_debt" без записей, сумма 0) —
+    # предположение Stage 1, ни разу не подтверждённое: все сохранённые
+    # реальные "долга нет" пришли с известным текстом, а "есть долг" — с
+    # "BORCLAR". Ответ только с "data" (null, [], {}, непустой, скаляр) или
+    # вовсе без него — форма, которую мы не понимаем: "unexpected", а не
+    # ложное "оплачено" или "долг 0 ₺".
+    return GibSubmitOutcome(kind="unexpected", messages=messages, raw_data=payload)

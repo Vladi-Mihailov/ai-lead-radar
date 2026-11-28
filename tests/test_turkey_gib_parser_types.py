@@ -43,10 +43,11 @@ _NO_DEBT_TEXT = "Girdiğiniz plakaya ait borç bulunamadı."
 _BAD_VALUES = [None, 5, 5.5, True, ["ERROR"], {"a": 1}]
 _BAD_VALUE_IDS = ["null", "int", "float", "bool", "list", "dict"]
 
-# Формы, которые без нестандартного элемента разобрались бы как "no_debt".
+# Формы, которые без нестандартного элемента разобрались бы как "no_debt"
+# ({"data": None} — вместе с известным текстом "долг не найден").
 _NO_DEBT_SHAPES = [
     {"BORCLAR": []},
-    {"data": []},
+    {"BORCLAR": [], "pageDetail": None},
     {"data": None},
 ]
 
@@ -91,7 +92,7 @@ def test_messages_field_that_is_not_a_list_is_unexpected(shape, messages):
 @pytest.mark.parametrize("payload, kind", [
     ({"BORCLAR": [], "messages": None}, "no_debt"),
     ({"BORCLAR": []}, "no_debt"),
-    ({"data": []}, "no_debt"),
+    ({"BORCLAR": [], "pageDetail": None}, "no_debt"),
 ])
 def test_null_or_missing_messages_field_is_standard(payload, kind):
     assert parse_submit_response(payload).kind == kind
@@ -113,7 +114,7 @@ def test_one_bad_item_wins_over_a_known_no_debt_message():
       "data": None}, "rejected"),
     ({"BORCLAR": [], "messages": None}, "no_debt"),
     ({"BORCLAR": [], "messages": []}, "no_debt"),
-    ({"data": []}, "no_debt"),
+    ({"messages": [{"type": "ERROR", "text": _NO_DEBT_TEXT}]}, "no_debt"),
     ({"messages": [{"type": "ERROR", "text": "Yeni hata."}]}, "unexpected"),
 ])
 def test_standard_responses_are_classified_as_before(payload, kind):

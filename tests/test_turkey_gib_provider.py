@@ -19,7 +19,7 @@ class _FakeSession:
         self.start_calls = 0
         self.refresh_calls = 0
         self.submit_calls: list[dict] = []
-        self._submit_response = submit_response or {"data": []}
+        self._submit_response = submit_response or {"BORCLAR": [], "messages": None}
 
     async def start(self) -> CaptchaChallenge:
         self.start_calls += 1
@@ -58,7 +58,9 @@ async def test_refresh_captcha_delegates_to_session_not_start():
 
 
 async def test_submit_passes_arguments_through_and_parses_result():
-    session = _FakeSession(submit_response={"data": [{"x": 1}]})
+    debt = {"BORCLAR": [{"KK_BORC": "1000.00", "KK_GECIKMEZAMMI": "0.00", "KK_INDIRIM_MIKTARI": "0.00",
+                         "KK_TUTANAKNO": "XX00000000"}], "messages": None}
+    session = _FakeSession(submit_response=debt)
     provider = GibProvider(session)
 
     outcome = await provider.submit(plate="A123AA123", image_id="cid-9", captcha_code="g8fyx")
@@ -67,7 +69,8 @@ async def test_submit_passes_arguments_through_and_parses_result():
         {"plate": "A123AA123", "image_id": "cid-9", "captcha_code": "g8fyx"}
     ]
     assert outcome.kind == "has_debt"
-    assert outcome.raw_data == [{"x": 1}]
+    assert outcome.raw_data == debt
+    assert outcome.fines[0].amount == 1000
 
 
 async def test_submit_result_is_no_debt_for_the_observed_gib_no_debt_message():
