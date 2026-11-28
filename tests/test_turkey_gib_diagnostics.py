@@ -356,7 +356,8 @@ def test_non_string_text_is_omitted():
                     "text": "Güvenlik kodunu yanlış girdiniz. Lütfen kontrol ederek tekrar deneyiniz."}],
       "data": None}, "rejected"),
     ({"BORCLAR": [], "messages": None}, "no_debt"),
-    ({"data": []}, "no_debt"),
+    ({"BORCLAR": [{"KK_BORC": "1000.00", "KK_GECIKMEZAMMI": "0.00", "KK_INDIRIM_MIKTARI": "0.00"}],
+      "messages": None}, "has_debt"),
 ])
 async def test_known_outcomes_add_no_log_lines(caplog, payload, kind):
     caplog.set_level(logging.INFO)

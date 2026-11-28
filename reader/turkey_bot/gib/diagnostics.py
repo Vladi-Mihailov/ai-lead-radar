@@ -16,6 +16,7 @@
 Что НИКОГДА не попадает в лог: госномер, персональные данные, cookies,
 токены, CAPTCHA (код и image id), полное тело ответа, сведения о штрафах
 (значения полей "data"/"BORCLAR" не пишутся). Из тела берутся только:
+  - для "data" — только тип и пустота (null, array, array:empty, object…);
   - для "BORCLAR" — только причина, по которой он не разобран (тип поля
     или элемента, имя поля суммы, "negative_item_total", "zero_total"),
     см. parser.borclar_problem;
@@ -270,6 +271,13 @@ def _shape_of(payload: object) -> str:
     return "other"
 
 
+def _data_shape(value: object) -> str:
+    if isinstance(value, (list, dict, str)):
+        kind = "array" if isinstance(value, list) else "object" if isinstance(value, dict) else "string"
+        return kind + (":empty" if len(value) == 0 else "")
+    return _shape_of(value)
+
+
 def _safe_key(key: object, secrets: dict[str, str | None]) -> str:
     if isinstance(key, str) and _SAFE_KEY_RE.fullmatch(key) and not _is_secret(key, secrets):
         return key
@@ -303,6 +311,7 @@ def describe_unexpected(
     safe_texts: list[str] = []
     known_shape = False
     borclar_info = ""
+    data_info = ""
 
     if isinstance(payload, dict):
         key_names = [_safe_key(k, secrets) for k in list(payload)[:_MAX_KEYS_LOGGED]]
@@ -345,6 +354,9 @@ def describe_unexpected(
             # Только причина из фиксированного словаря parser.borclar_problem
             # (тип поля/элемента, имя поля суммы) — ни сумм, ни числа штрафов.
             borclar_info = f" borclar={borclar_problem(payload['BORCLAR']) or 'valid'}"
+        if "data" in payload:
+            # Только тип и пустота поля "data" — без содержимого.
+            data_info = f" data={_data_shape(payload['data'])}"
 
     status_code = meta.status_code if meta else None
     retry_after = meta.retry_after if meta else None
@@ -358,7 +370,7 @@ def describe_unexpected(
         f" duration_ms={meta.duration_ms if meta else '-'}"
         f" content_type={(meta.content_type if meta else None) or '-'}"
         f" shape={_shape_of(payload)} keys={keys} messages={messages_info}"
-        f" types={','.join(types) or '-'} codes={','.join(codes) or '-'}{borclar_info}"
+        f" types={','.join(types) or '-'} codes={','.join(codes) or '-'}{borclar_info}{data_info}"
         f" text={' | '.join(safe_texts) or '-'}"
     )
 

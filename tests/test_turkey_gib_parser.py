@@ -19,40 +19,27 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+import pytest  # noqa: E402
+
 from reader.turkey_bot.gib.parser import parse_submit_response  # noqa: E402
 
 
-def test_empty_list_data_is_no_debt():
-    outcome = parse_submit_response({"data": [], "messages": None})
+@pytest.mark.parametrize("payload", [
+    {"data": [], "messages": None},
+    {"data": {}},
+    {"data": None},
+    {"data": [{"someField": "someValue"}]},
+    {"data": {"count": 1}},
+])
+def test_data_without_a_known_message_is_unexpected(payload):
+    """Раньше: пустой "data" -> "no_debt", непустой -> "has_debt" без
+    записей (сумма 0). Эта форма ни разу не встречалась в реальных
+    ответах; теперь — ошибка разбора (см. test_turkey_gib_data_guard.py)."""
+    outcome = parse_submit_response(payload)
 
-    assert outcome.kind == "no_debt"
-    assert outcome.messages == ()
-    assert outcome.raw_data == []
-
-
-def test_empty_dict_data_is_no_debt():
-    outcome = parse_submit_response({"data": {}})
-
-    assert outcome.kind == "no_debt"
-
-
-def test_null_data_is_no_debt():
-    outcome = parse_submit_response({"data": None})
-
-    assert outcome.kind == "no_debt"
-
-
-def test_non_empty_list_data_is_has_debt():
-    outcome = parse_submit_response({"data": [{"someField": "someValue"}]})
-
-    assert outcome.kind == "has_debt"
-    assert outcome.raw_data == [{"someField": "someValue"}]
-
-
-def test_non_empty_dict_data_is_has_debt():
-    outcome = parse_submit_response({"data": {"count": 1}})
-
-    assert outcome.kind == "has_debt"
+    assert outcome.kind == "unexpected"
+    assert outcome.raw_data == payload
+    assert outcome.fines == ()
 
 
 def test_observed_no_debt_response_is_classified_as_no_debt():
@@ -167,13 +154,21 @@ def test_parser_only_produces_rejected_for_the_known_message():
         assert parse_submit_response(payload).kind != "rejected"
 
 
-def test_info_and_success_messages_do_not_block_no_debt():
+def test_info_message_does_not_block_no_debt_from_an_empty_borclar():
     outcome = parse_submit_response(
-        {"messages": [{"type": "INFO", "text": "ok"}], "data": []}
+        {"messages": [{"type": "INFO", "text": "ok"}], "BORCLAR": []}
     )
 
     assert outcome.kind == "no_debt"
     assert outcome.messages[0].type == "INFO"
+
+
+def test_info_message_with_data_only_is_unexpected():
+    outcome = parse_submit_response(
+        {"messages": [{"type": "INFO", "text": "ok"}], "data": []}
+    )
+
+    assert outcome.kind == "unexpected"
 
 
 def test_missing_messages_and_data_is_unexpected():

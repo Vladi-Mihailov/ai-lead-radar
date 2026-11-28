@@ -47,20 +47,19 @@ class GibSubmitOutcome:
     """Результат parser.parse_submit_response().
 
     kind:
-      - "no_debt"    — либо "data" пуст, либо GIB вернул конкретный,
-        реально увиденный текст "Girdiğiniz plakaya ait borç bulunamadı."
-        (даже с type="ERROR" — см. design report Stage 2: первый live-
-        запуск показал, что GIB использует ERROR и для этого легитимного
-        исхода, не только для настоящих ошибок);
-      - "has_debt"    — либо "data" непуст (изначальное, недоказанное
-        предположение об envelope апигейта — так и не подтверждено вживую),
-        либо (реально увиденная, см. parser.py, третий live-запуск) плоская
-        форма с непустым "BORCLAR" — БЕЗ обёртки "data" вовсе. Для формы с
+      - "no_debt"    — GIB вернул ровно одно сообщение type="ERROR" с
+        конкретным, реально увиденным текстом "Girdiğiniz plakaya ait borç
+        bulunamadı." (см. design report Stage 2: GIB использует ERROR и для
+        этого легитимного исхода), либо пустой "BORCLAR". Ветки "data"
+        больше нет (PR #86): ответ только с "data" — "unexpected";
+      - "has_debt"    — (реально увиденная, см. parser.py, третий
+        live-запуск) плоская форма с непустым, корректным "BORCLAR" — БЕЗ
+        обёртки "data" вовсе. Для формы с
         "BORCLAR" отдельные записи ДОПОЛНИТЕЛЬНО парсятся в `fines` (см.
         GibFineRecord ниже и reader/turkey_bot/gib/fine_parser.py) — только
         поля с подтверждённой семантикой, см. докстрок fine_parser.py про
         полный аудит; raw_data по-прежнему отдаёт ВЕСЬ payload как есть
-        (для формы "data" — только "data") для audit-хранения как раньше;
+        для audit-хранения как раньше;
       - "rejected"    — GIB вернул конкретный, реально увиденный (второй
         live-запуск, заведомо неверный код, см. design report Stage 2)
         текст "Güvenlik kodunu yanlış girdiniz. Lütfen kontrol ederek
@@ -87,9 +86,7 @@ class GibSubmitOutcome:
     пользовательский текст/обычные логи приложения — см. conversation.py.
 
     fines — типизированные записи из "BORCLAR" (см. GibFineRecord ниже),
-    непусто ТОЛЬКО когда kind == "has_debt" и форма ответа была "BORCLAR"
-    (форма "data" fines не заполняет — её реальная схема так и не была
-    увидена, см. выше). НИКОГДА не содержит KK_HASH/KK_KIMLIK — см.
+    непусто ТОЛЬКО когда kind == "has_debt" (форма "BORCLAR"). НИКОГДА не содержит KK_HASH/KK_KIMLIK — см.
     fine_parser.py про то, какие поля вообще парсятся.
     """
 

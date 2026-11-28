@@ -43,10 +43,11 @@ _NO_DEBT_TEXT = "Girdiğiniz plakaya ait borç bulunamadı."
 _BAD_VALUES = [None, 5, 5.5, True, ["ERROR"], {"a": 1}]
 _BAD_VALUE_IDS = ["null", "int", "float", "bool", "list", "dict"]
 
-# Формы, которые без нестандартного элемента разобрались бы как "no_debt".
+# Формы, которые без нестандартного элемента разобрались бы как "no_debt"
+# ({"data": None} — вместе с известным текстом "долг не найден").
 _NO_DEBT_SHAPES = [
     {"BORCLAR": []},
-    {"data": []},
+    {"BORCLAR": [], "pageDetail": None},
     {"data": None},
 ]
 
@@ -80,7 +81,11 @@ def test_non_object_message_item_is_unexpected(item):
     assert parse_submit_response(_with_messages({"BORCLAR": []}, item)).kind == "unexpected"
 
 
-@pytest.mark.parametrize("shape", [{"data": None}, {"data": []}, {"BORCLAR": []}, {"BORCLAR": [{"KK_BORC": "1"}]}])
+_VALID_RECORD = {"KK_BORC": "1.00", "KK_GECIKMEZAMMI": "0.00", "KK_INDIRIM_MIKTARI": "0.00"}
+
+
+# Формы, которые с "messages": null были бы стандартными ("no_debt"/"has_debt").
+@pytest.mark.parametrize("shape", [{"BORCLAR": []}, {"BORCLAR": [], "pageDetail": None}, {"BORCLAR": [_VALID_RECORD]}])
 @pytest.mark.parametrize("messages", [
     {"type": "ERROR", "text": "Çok fazla sorgu"}, "Hata oluştu", 5, True,
 ], ids=["dict", "str", "int", "bool"])
@@ -91,7 +96,7 @@ def test_messages_field_that_is_not_a_list_is_unexpected(shape, messages):
 @pytest.mark.parametrize("payload, kind", [
     ({"BORCLAR": [], "messages": None}, "no_debt"),
     ({"BORCLAR": []}, "no_debt"),
-    ({"data": []}, "no_debt"),
+    ({"BORCLAR": [], "pageDetail": None}, "no_debt"),
 ])
 def test_null_or_missing_messages_field_is_standard(payload, kind):
     assert parse_submit_response(payload).kind == kind
@@ -113,7 +118,7 @@ def test_one_bad_item_wins_over_a_known_no_debt_message():
       "data": None}, "rejected"),
     ({"BORCLAR": [], "messages": None}, "no_debt"),
     ({"BORCLAR": [], "messages": []}, "no_debt"),
-    ({"data": []}, "no_debt"),
+    ({"messages": [{"type": "ERROR", "text": _NO_DEBT_TEXT}]}, "no_debt"),
     ({"messages": [{"type": "ERROR", "text": "Yeni hata."}]}, "unexpected"),
 ])
 def test_standard_responses_are_classified_as_before(payload, kind):
