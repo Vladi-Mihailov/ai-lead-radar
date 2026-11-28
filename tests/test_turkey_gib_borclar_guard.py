@@ -92,10 +92,33 @@ def test_valid_borclar_is_has_debt_with_the_full_amount():
     assert gib.total_amount == Decimal("4270.00") and gib.debt_count == 2
 
 
-@pytest.mark.parametrize("value", ["3000.00", "0.00", "3000", "3000.5", "12345.67", " 3000.00 "])
+@pytest.mark.parametrize("value", ["3000.00", "0.01", "3000", "3000.5", "12345.67", " 3000.00 "])
 def test_plain_decimal_amount_strings_are_accepted(value):
     assert borclar_problem([_fine(value)]) is None
     assert parse_submit_response(_response([_fine(value)])).kind == "has_debt"
+
+
+def test_late_fee_only_record_and_a_zero_record_next_to_a_real_debt_are_accepted():
+    late_fee_only = _response([_fine("0.00", late="50.00")])
+    assert parse_submit_response(late_fee_only).kind == "has_debt"
+    assert _gib_outcome_to_result(parse_submit_response(late_fee_only), checked_at=_T0).total_amount == 50
+    with_zero = _response([_fine("3000.00"), _fine("0.00", protocol="XX00000002")])
+    assert _gib_outcome_to_result(parse_submit_response(with_zero), checked_at=_T0).total_amount == 3000
+
+
+# ---- Парсер: список долгов с итогом 0 или меньше — противоречие ----
+
+@pytest.mark.parametrize("items, reason", [
+    ([_fine("0.00")], "zero_total"),
+    ([_fine("0.00"), _fine("0.00", protocol="XX00000002")], "zero_total"),
+    ([_fine("100.00", discount="100.00")], "zero_total"),
+    ([_fine("100.00", discount="500.00")], "negative_item_total"),
+    ([_fine("3000.00"), _fine("100.00", protocol="XX00000002", discount="500.00")], "negative_item_total"),
+], ids=["zero", "two_zeros", "fully_discounted", "discount_over_debt", "negative_item_next_to_debt"])
+def test_debt_list_with_zero_or_negative_total_is_unexpected(items, reason):
+    outcome = parse_submit_response(_response(items))
+    assert outcome.kind == "unexpected" and outcome.fines == ()
+    assert borclar_problem(items) == reason
 
 
 def test_known_no_debt_text_still_wins_with_null_or_absent_borclar():
@@ -268,8 +291,9 @@ def _stored_gib(runs):
 @pytest.mark.parametrize("broken", [
     _response(None), _response(3000), _response("3000.00"), _response({"KK_BORC": "3000.00"}),
     _response([_fine(), "x"]), _response([_fine(borc=None)]), _response([_fine(borc=3000)]),
-    _response([_fine(late="abc")]),
-], ids=["null", "number", "string", "object", "bad_item", "null_amount", "number_amount", "text_late_fee"])
+    _response([_fine(late="abc")]), _response([_fine("0.00")]), _response([_fine("100.00", discount="500.00")]),
+], ids=["null", "number", "string", "object", "bad_item", "null_amount", "number_amount", "text_late_fee",
+        "zero_total", "negative_total"])
 async def test_debt_3000_then_broken_response_keeps_3000_and_sends_nothing(monitoring, broken):
     runs, subscriptions = monitoring
     check = _GibOnlyCheck(_response([_fine("3000.00")]), broken)
@@ -349,15 +373,24 @@ def _due_again(fx):
     fx.subscriptions.mark_checked(subscription.id, checked_at=_T0, next_check_at=_T0)
 
 
-async def test_linked_client_gets_nothing_from_a_broken_response_and_the_real_change_later(fx):
+# Каждый из этих ответов старый парсер превращал в ложное изменение:
+# null -> "оплачено", объект / нулевая запись -> "3000 -> 0".
+@pytest.mark.parametrize("broken", [
+    _response(None), _response({"KK_BORC": "3000.00"}), _response([_fine("0.00")]),
+], ids=["null", "object", "zero_total"])
+async def test_linked_client_gets_nothing_from_a_broken_response_and_the_real_change_later(fx, broken):
     car, _ = await fx.manager_car()
     fx.runs.save(_full_result(_response([_fine("3000.00")]), _T0 - timedelta(hours=12)),
                  telegram_user_id=_MANAGER, telegram_chat_id=_MANAGER, initiator="monitoring_21:00")
     await fx.link_client(car)
     fx.notifier.sent.clear()
 
-    fx.check.results.append(_full_result(_response([_fine(), "x"]), _T0 + timedelta(hours=1)))
+    fx.check.results.append(_full_result(broken, _T0 + timedelta(hours=1)))
     await fx.monitoring.run_scheduled_batch("21:00")
+    assert fx.check.results == []  # проверка действительно прошла
+    last_attempt, last_success = fx.runs.get_latest_provider_results_for_plate(_PLATE, "gib")
+    assert last_attempt.result.status == ProviderStatus.ERROR
+    assert last_success.result.total_amount == Decimal("3000.00")
     assert fx.notifier.sent == []
 
     _due_again(fx)

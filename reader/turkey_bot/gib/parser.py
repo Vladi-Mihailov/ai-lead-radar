@@ -73,6 +73,7 @@ GibFineRecord (см. reader/turkey_bot/gib/fine_parser.py про полный а
 """
 
 import re
+from decimal import Decimal
 
 from reader.turkey_bot.gib.fine_parser import parse_fine_records
 from reader.turkey_bot.gib.models import GibMessage, GibSubmitOutcome
@@ -107,11 +108,14 @@ def _json_type(value: object) -> str:
 
 def borclar_problem(borclar: object) -> str | None:
     """None, если по "BORCLAR" можно безопасно посчитать долг: список (в
-    том числе пустой) объектов, у каждого три поля суммы — строки-числа.
-    Иначе — короткая причина из фиксированного словаря (без значений), её
-    же пишет безопасная диагностика PR #83."""
+    том числе пустой) объектов, у каждого три поля суммы — строки-числа,
+    итог записи (долг + пеня − скидка, та же формула, что и в
+    _gib_outcome_to_result) не отрицательный, а у непустого списка общий
+    итог больше нуля. Иначе — короткая причина из фиксированного словаря
+    (без значений), её же пишет безопасная диагностика PR #83."""
     if not isinstance(borclar, list):
         return f"not_list:{_json_type(borclar)}"
+    total = Decimal(0)
     for item in borclar:
         if not isinstance(item, dict):
             return f"item_not_object:{_json_type(item)}"
@@ -121,7 +125,18 @@ def borclar_problem(borclar: object) -> str | None:
             value = item[key]
             if not isinstance(value, str) or not _AMOUNT_RE.fullmatch(value.strip()):
                 return f"bad_amount:{key}:{_json_type(value)}"
+        borc, late_fee, discount = (Decimal(item[key].strip()) for key in _BORCLAR_AMOUNT_KEYS)
+        item_total = borc + late_fee - discount
+        if item_total < 0:
+            return "negative_item_total"
+        total += item_total
+    if borclar and total <= 0:
+        # Непустой список долгов с итогом 0 — противоречие (во всех
+        # сохранённых реальных записях сумма долга больше нуля), а не
+        # "долг стал 0 ₺".
+        return "zero_total"
     return None
+
 
 # Оба текста ниже — РЕАЛЬНО наблюдавшиеся (live, см. design report Stage 2),
 # не догадки. Сравнение — по strip(), без изменения регистра (турецкий
