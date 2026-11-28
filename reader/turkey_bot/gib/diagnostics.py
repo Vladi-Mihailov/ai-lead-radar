@@ -15,7 +15,10 @@
 
 Что НИКОГДА не попадает в лог: госномер, персональные данные, cookies,
 токены, CAPTCHA (код и image id), полное тело ответа, сведения о штрафах
-(поля "data"/"BORCLAR" не читаются вовсе). Из тела берутся только:
+(значения полей "data"/"BORCLAR" не пишутся). Из тела берутся только:
+  - для "BORCLAR" — только причина, по которой он не разобран (тип поля
+    или элемента, имя поля суммы, "negative_item_total", "zero_total"),
+    см. parser.borclar_problem;
   - имена ключей верхнего уровня (схема, не данные; без цифр);
   - тип и код сообщения (код — только число или префикс + число);
   - текст сообщения из известного поля messages[].text — по БЕЛОМУ
@@ -44,6 +47,8 @@ import unicodedata
 from dataclasses import dataclass
 
 import httpx
+
+from reader.turkey_bot.gib.parser import borclar_problem
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +302,7 @@ def describe_unexpected(
     raw_texts: list[str] = []
     safe_texts: list[str] = []
     known_shape = False
+    borclar_info = ""
 
     if isinstance(payload, dict):
         key_names = [_safe_key(k, secrets) for k in list(payload)[:_MAX_KEYS_LOGGED]]
@@ -335,6 +341,10 @@ def describe_unexpected(
                 safe_texts.append(f'"{masked}"' if masked is not None else f"<omitted:{reason}>")
         elif "messages" in payload:
             messages_info = "null" if raw_messages is None else "invalid"
+        if "BORCLAR" in payload:
+            # Только причина из фиксированного словаря parser.borclar_problem
+            # (тип поля/элемента, имя поля суммы) — ни сумм, ни числа штрафов.
+            borclar_info = f" borclar={borclar_problem(payload['BORCLAR']) or 'valid'}"
 
     status_code = meta.status_code if meta else None
     retry_after = meta.retry_after if meta else None
@@ -348,7 +358,7 @@ def describe_unexpected(
         f" duration_ms={meta.duration_ms if meta else '-'}"
         f" content_type={(meta.content_type if meta else None) or '-'}"
         f" shape={_shape_of(payload)} keys={keys} messages={messages_info}"
-        f" types={','.join(types) or '-'} codes={','.join(codes) or '-'}"
+        f" types={','.join(types) or '-'} codes={','.join(codes) or '-'}{borclar_info}"
         f" text={' | '.join(safe_texts) or '-'}"
     )
 
