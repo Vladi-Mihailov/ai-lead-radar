@@ -71,6 +71,7 @@ from reader.turkey_bot.conversation_state_repository import (
     TurkeyConversationStateRepository,
 )
 from reader.turkey_bot.debt_refresh_service import TurkeyDebtRefreshService
+from reader.turkey_bot.gib.rate_limit import GibRateLimiter
 from reader.turkey_bot.gib.translation import TurkeyFineTranslationService
 from reader.protocol_support.repository import ProtocolSupportRepository
 from reader.protocol_support.service import BotProfile, ProtocolSupportService
@@ -226,6 +227,9 @@ async def run() -> None:
         default_gib_check_factory, default_avrasya_check_factory,
         kgm_check_factory_from_env(os.environ, direct_factory=default_kgm_check_factory),
         gib_translator=translator,
+        # Один ограничитель GİB на процесс: паузы между попытками, Retry-After,
+        # пауза после HTTP 429 (см. reader/turkey_bot/gib/rate_limit.py).
+        gib_rate_limiter=GibRateLimiter(),
     )
     # Trusted-manager "🔄 Проверить авто с задолженностью" (см. задачу
     # "manual Turkey debt refresh") — переиспользует ТЕ ЖЕ garage_repository/

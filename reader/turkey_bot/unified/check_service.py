@@ -68,7 +68,8 @@ from reader.turkey_bot.avrasya.session import (
 )
 from reader.turkey_bot.gib.models import GibFineRecord, GibSubmitOutcome
 from reader.turkey_bot.gib.provider import GibProvider
-from reader.turkey_bot.gib.session import GibSession, GibTransportError
+from reader.turkey_bot.gib.rate_limit import GibRateLimiter
+from reader.turkey_bot.gib.session import GibRateLimitedError, GibSession, GibTransportError
 from reader.turkey_bot.gib.translation import FineTranslationError
 from reader.turkey_bot.kgm.models import KgmDebtItem, KgmSubmitOutcome
 from reader.turkey_bot.kgm.provider import KgmProvider
@@ -399,12 +400,18 @@ class UnifiedTurkeyCheckService:
         *,
         captcha_resolver: CaptchaResolver | None = None,
         gib_translator: GibFineTranslatorLike | None = None,
+        gib_rate_limiter: GibRateLimiter | None = None,
     ):
         self._gib_check_factory = gib_check_factory
         self._avrasya_check_factory = avrasya_check_factory
         self._kgm_check_factory = kgm_check_factory
         self._captcha_resolver = captcha_resolver or DefaultCaptchaResolver()
         self._gib_translator = gib_translator
+        # Общий ограничитель GİB (см. reader/turkey_bot/gib/rate_limit.py):
+        # ВСЕ обращения процесса к GİB идут через _check_gib этого instance
+        # (плановый проход, его повтор, ручная проверка, массовое обновление
+        # менеджера). None — без ограничителя (тесты, тестовый клон).
+        self._gib_rate_limiter = gib_rate_limiter
         # См. задачу "reduce Turkey OCR memory pressure" — READ-ONLY
         # диагностика production OOM установила: manual check, plановый
         # monitoring и manager mass refresh все делят ОДИН и тот же
@@ -518,12 +525,21 @@ class UnifiedTurkeyCheckService:
     async def _check_gib(
         self, plate: str, *, max_attempts: int, mode: str,
     ) -> ProviderCheckResult:
+        limiter = self._gib_rate_limiter
         client, provider = self._gib_check_factory()
         try:
             last_error_type = "captcha_unavailable"
             for attempt in range(1, max_attempts + 1):
+                if limiter is not None and not await limiter.before_attempt():
+                    # Пауза после HTTP 429: GİB не запрашивается вовсе. Это
+                    # ERROR (не "долга нет"), без повтора; Avrasya и KGM этой
+                    # же проверки идут как обычно.
+                    _log_attempt(plate, "gib", mode, attempt, max_attempts, "rate_limited")
+                    return _error_result("gib", "rate_limited", checked_at=_now())
                 try:
                     challenge = await provider.start() if attempt == 1 else await provider.refresh_captcha()
+                except GibRateLimitedError as exc:
+                    return self._gib_rate_limited(plate, mode, attempt, max_attempts, exc)
                 except GibTransportError:
                     _log_attempt(plate, "gib", mode, attempt, max_attempts, "transport_error")
                     return _error_result("gib", "transport_error", checked_at=_now())
@@ -536,13 +552,19 @@ class UnifiedTurkeyCheckService:
                     _log_attempt(plate, "gib", mode, attempt, max_attempts, last_error_type)
                     continue
 
+                if limiter is not None:
+                    limiter.note_submit()
                 try:
                     outcome = await provider.submit(
                         plate=plate, image_id=challenge.image_id, captcha_code=captcha_code,
                     )
+                except GibRateLimitedError as exc:
+                    return self._gib_rate_limited(plate, mode, attempt, max_attempts, exc)
                 except GibTransportError:
                     _log_attempt(plate, "gib", mode, attempt, max_attempts, "transport_error")
                     return _error_result("gib", "transport_error", checked_at=_now())
+                if limiter is not None:
+                    limiter.note_not_rate_limited()
 
                 if outcome.kind == "rejected":
                     last_error_type = "captcha_rejected"
@@ -560,6 +582,16 @@ class UnifiedTurkeyCheckService:
             return _error_result("gib", last_error_type, checked_at=_now())
         finally:
             await client.aclose()
+
+    def _gib_rate_limited(
+        self, plate: str, mode: str, attempt: int, max_attempts: int, exc: GibRateLimitedError,
+    ) -> ProviderCheckResult:
+        """HTTP 429 от GİB: ERROR "rate_limited" (не "долга нет", не повтор)
+        и общая пауза GİB для всех следующих проверок процесса."""
+        _log_attempt(plate, "gib", mode, attempt, max_attempts, "rate_limited")
+        if self._gib_rate_limiter is not None:
+            self._gib_rate_limiter.on_rate_limited(exc.retry_after)
+        return _error_result("gib", "rate_limited", checked_at=_now())
 
     async def _check_avrasya(
         self, plate: str, *, max_attempts: int, mode: str,

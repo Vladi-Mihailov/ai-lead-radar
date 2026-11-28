@@ -1170,10 +1170,16 @@ def _format_unified_provider_line(result: ProviderCheckResult) -> str:
             f"не проверено: {_unchecked_sections_display(unchecked)}"
         )
     if result.status == ProviderStatus.ERROR:
+        if result.provider == "gib" and result.error_type == "rate_limited":
+            # HTTP 429 / пауза GİB (см. reader/turkey_bot/gib/rate_limit.py).
+            return f"{name} — {GIB_RATE_LIMITED_LINE}"
         return f"{name} — ⚠️ временно не удалось проверить"
     if result.status == ProviderStatus.NO_DEBT:
         return f"{name} — задолженностей нет"
     return f"{name} — {_format_try_amount(result.total_amount)}"
+
+
+GIB_RATE_LIMITED_LINE = "⚠️ сайт временно ограничил число проверок, повторите позже"
 
 
 def _format_unified_provider_detail_block(result: ProviderCheckResult) -> str | None:
