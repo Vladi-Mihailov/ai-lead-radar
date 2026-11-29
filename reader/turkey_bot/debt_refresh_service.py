@@ -120,6 +120,10 @@ class TurkeyRefreshOutcome:
     error_car_numbers: tuple[str, ...] = ()
     partial_failed_providers: tuple[tuple[str, ...], ...] = ()
     partial_last_success_at: tuple[tuple[datetime | None, ...], ...] = ()
+    # GİB в этом прогоне не запрашивался (суточная очередь GİB, см.
+    # reader/turkey_bot/gib/daily_queue.py): суммы GİB в списке — по
+    # последней успешной плановой проверке.
+    gib_not_requested: bool = False
 
 
 class TurkeyRefreshAlreadyInProgressError(Exception):
@@ -139,6 +143,7 @@ class TurkeyDebtRefreshService:
         *,
         inter_car_delay_seconds: float = _INTER_CAR_DELAY_SECONDS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        gib_scheduled_only: bool = False,
     ):
         self._garage = garage_repository
         self._runs = run_repository
@@ -147,6 +152,10 @@ class TurkeyDebtRefreshService:
         self._in_progress = False
         self._inter_car_delay_seconds = inter_car_delay_seconds
         self._sleep = sleep
+        # True (production, см. main.py) — GİB только плановой очередью:
+        # массовое обновление проверяет Avrasya и KGM, известные суммы GİB
+        # остаются (список считается по последнему успешному результату).
+        self._gib_scheduled_only = gib_scheduled_only
 
     def is_in_progress(self) -> bool:
         return self._in_progress
@@ -206,9 +215,14 @@ class TurkeyDebtRefreshService:
                     # пауза МЕЖДУ РАЗНЫМИ машинами, не после последней.
                     await self._sleep(self._inter_car_delay_seconds)
 
-                result = await self._check_service.check(
-                    plate, max_attempts=_REFRESH_MAX_ATTEMPTS, mode="manual",
-                )
+                if self._gib_scheduled_only:
+                    result = await self._check_service.check(
+                        plate, max_attempts=_REFRESH_MAX_ATTEMPTS, mode="manual", providers=("avrasya", "kgm"),
+                    )
+                else:
+                    result = await self._check_service.check(
+                        plate, max_attempts=_REFRESH_MAX_ATTEMPTS, mode="manual",
+                    )
                 is_failed = result.overall_status in (OverallStatus.ERROR, OverallStatus.PARTIAL)
                 if is_failed:
                     failed += len(rows)
@@ -256,6 +270,7 @@ class TurkeyDebtRefreshService:
                 partial_car_numbers=tuple(partial_car_numbers), error_car_numbers=tuple(error_car_numbers),
                 partial_failed_providers=tuple(partial_failed_providers),
                 partial_last_success_at=tuple(partial_last_success_at),
+                gib_not_requested=self._gib_scheduled_only,
             )
         finally:
             self._in_progress = False

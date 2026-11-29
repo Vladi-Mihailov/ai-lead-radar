@@ -25,15 +25,37 @@ checks" п.2/п.3/п.5) — ДВА уровня:
      UnifiedCheckResult.providers, см. check_service.py::check(providers=...)).
      После этого retry — НИКАКОГО третьего прохода, независимо от
      результата (см. _run_retry — никогда не вызывает
-     _maybe_enqueue_retry повторно)."""
+     _maybe_enqueue_retry повторно).
+
+ОЧЕРЕДЬ GİB (см. reader/turkey_bot/gib/daily_queue.py — решение владельца
+"100 запросов GİB в сутки"; включается, когда переданы gib_queue и
+gib_budget, как в reader/turkey_bot/main.py):
+  - подписки одного номера проверяются подряд, GİB — один раз на номер:
+    результат первой подписки (успех или ошибка) подставляется в проверки
+    остальных подписок этого номера, у каждой — своя база сравнения и свои
+    уведомления, как раньше;
+  - номера идут в порядке очереди; GİB запрашивается, пока не исчерпан
+    суточный лимит, не больше SCHEDULED_MAX_ATTEMPTS_PER_CAR попыток на
+    номер; остальным номерам этого прохода GİB не запрашивается вовсе
+    (строки GİB в их проверке нет — сохранённые суммы и база сравнения не
+    меняются, уведомлений нет), Avrasya и KGM проверяются у всех;
+  - GİB не входит в +5-минутный повтор: номер с ошибкой GİB завтра идёт в
+    начале очереди;
+  - итог прохода — одна строка лога "Turkey GİB queue" (только числа)."""
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
+from reader.turkey_bot.gib.daily_queue import (
+    SCHEDULED_MAX_ATTEMPTS_PER_CAR,
+    GibCheckQueue,
+    GibDailyBudget,
+)
 from reader.turkey_bot.monitoring.change_detector import detect_changes
 from reader.turkey_bot.monitoring.notification_texts import (
     format_change_notification,
@@ -44,7 +66,13 @@ from reader.turkey_bot.monitoring.subscription_repository import (
     TurkeyMonitoringSubscriptionRepository,
 )
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService
-from reader.turkey_bot.unified.models import ProviderStatus, UnifiedCheckResult
+from reader.turkey_bot.unified.models import (
+    ProviderCheckResult,
+    ProviderStatus,
+    UnifiedCheckResult,
+    derive_overall_status,
+    total_amount_for,
+)
 from reader.turkey_bot.unified.run_repository import TurkeyCheckRunRepository
 
 logger = logging.getLogger(__name__)
@@ -62,6 +90,11 @@ _SCHEDULED_MAX_ATTEMPTS = 25
 # принцип, что и retry-цикл внутри check_service.py).
 _RETRY_DELAY = timedelta(minutes=5)
 _CAPTCHA_RETRY_ERROR_TYPES = frozenset({"captcha_unavailable", "captcha_rejected"})
+
+_PROVIDERS_WITHOUT_GIB = ("avrasya", "kgm")
+# Ошибки GİB, которые не говорят ничего о самой машине: пауза после HTTP 429
+# и исчерпанный суточный лимит. Номер сохраняет место в очереди.
+_GIB_DEFERRED_ERROR_TYPES = frozenset({"rate_limited", "daily_quota"})
 
 
 class NotifierLike(Protocol):
@@ -86,6 +119,19 @@ class _PendingRetry:
     retry_at: datetime
 
 
+@dataclass
+class _GibBatchStats:
+    """Итог очереди GİB одного прохода — только числа (без номеров)."""
+
+    plates: int = 0
+    requested: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    deferred: int = 0
+    no_budget: int = 0
+    already_today: int = 0
+
+
 class TurkeyMonitoringService:
     def __init__(
         self,
@@ -95,6 +141,9 @@ class TurkeyMonitoringService:
         notifier: NotifierLike,
         *,
         linked_clients=None,
+        gib_queue: GibCheckQueue | None = None,
+        gib_budget: GibDailyBudget | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ):
         self._check_service = check_service
         self._runs = run_repository
@@ -105,14 +154,24 @@ class TurkeyMonitoringService:
         # TurkeyLinkedClientNotifier) — получают изменения из ЭТОЙ ЖЕ
         # проверки подписки якоря, без второй проверки номера. None — фичи нет.
         self._linked_clients = linked_clients
+        # Очередь и суточный бюджет GİB (см. модуль docstring) — только вместе;
+        # None — прежний проход (GİB у каждой подписки, тесты).
+        if (gib_queue is None) != (gib_budget is None):
+            raise ValueError("gib_queue и gib_budget передаются только вместе")
+        self._gib_queue = gib_queue
+        self._gib_budget = gib_budget
+        self._clock = clock
 
     async def run_scheduled_batch(self, slot_label: str) -> None:
-        now = datetime.now(timezone.utc)
+        now = self._clock()
         subscriptions = self._subscriptions.list_due(now=now)
         logger.info(
             "Turkey monitoring batch (slot=%s): %d активных подписок к проверке",
             slot_label, len(subscriptions),
         )
+        if self._gib_queue is not None:
+            await self._run_queue_batch(subscriptions, slot_label=slot_label, now=now)
+            return
         for subscription in subscriptions:
             try:
                 await self._check_one(subscription, slot_label=slot_label, now=now)
@@ -131,7 +190,109 @@ class TurkeyMonitoringService:
         отдельным методом, чтобы его можно было вызвать и вне планового
         батча (например, из ручного теста), не дублируя save/detect/notify
         логику."""
-        return await self._check_one(subscription, slot_label=initiator, now=datetime.now(timezone.utc))
+        now = self._clock()
+        if self._gib_queue is not None:
+            # Те же правила очереди GİB, что и у планового прохода.
+            stats = _GibBatchStats(plates=1)
+            queued = {entry.plate for entry in self._plan_gib([subscription.plate], now=now)}
+            return await self._check_plate(
+                subscription.plate, [subscription],
+                request_gib=self._may_request_gib(subscription.plate, queued, stats),
+                slot_label=initiator, now=now, stats=stats,
+            )
+        return await self._check_one(subscription, slot_label=initiator, now=now)
+
+    # ---- Очередь GİB (см. модуль docstring) ----
+
+    def _last_gib_success_at(self, plate: str) -> datetime | None:
+        """Последняя успешная проверка GİB номера по уже сохранённой истории —
+        начальное место номера, впервые попавшего в очередь."""
+        _last_attempt, last_success = self._runs.get_latest_provider_results_for_plate(plate, "gib")
+        return last_success.finished_at if last_success is not None else None
+
+    def _plan_gib(self, plates, *, now: datetime):
+        return self._gib_queue.plan(plates, now=now, seed_last_success=self._last_gib_success_at)
+
+    def _may_request_gib(self, plate: str, queued: set[str], stats: _GibBatchStats) -> bool:
+        if plate not in queued:
+            stats.already_today += 1
+            return False
+        if self._gib_budget.remaining_today() <= 0:
+            stats.no_budget += 1
+            return False
+        stats.requested += 1
+        return True
+
+    async def _run_queue_batch(self, subscriptions, *, slot_label: str, now: datetime) -> None:
+        by_plate: dict[str, list[TurkeyMonitoringSubscription]] = {}
+        for subscription in subscriptions:
+            by_plate.setdefault(subscription.plate, []).append(subscription)
+        queue = [entry.plate for entry in self._plan_gib(by_plate, now=now)]
+        queued = set(queue)
+        # Сначала номера в порядке очереди GİB, затем уже пробованные сегодня
+        # (им — только Avrasya и KGM).
+        ordered = queue + [plate for plate in by_plate if plate not in queued]
+        stats = _GibBatchStats(plates=len(by_plate))
+        for plate in ordered:
+            try:
+                await self._check_plate(
+                    plate, by_plate[plate], request_gib=self._may_request_gib(plate, queued, stats),
+                    slot_label=slot_label, now=now, stats=stats,
+                )
+            except Exception:
+                logger.exception("Turkey monitoring: ошибка при проверке номера в очереди GİB")
+        logger.info(
+            "Turkey GİB queue (slot=%s): номеров=%d, запрошено=%d, успешно=%d, ошибка=%d, отложено=%d, "
+            "не хватило лимита=%d, уже пробовали сегодня=%d, запросов за сутки=%d/%d",
+            slot_label, stats.plates, stats.requested, stats.succeeded, stats.failed, stats.deferred,
+            stats.no_budget, stats.already_today, self._gib_budget.used_today(), self._gib_budget.daily_limit,
+        )
+
+    async def _check_plate(
+        self, plate: str, subscriptions: list[TurkeyMonitoringSubscription], *, request_gib: bool,
+        slot_label: str, now: datetime, stats: _GibBatchStats,
+    ) -> UnifiedCheckResult | None:
+        """Подписки одного номера подряд; GİB — один раз на номер (см. модуль
+        docstring). Возвращает результат первой подписки."""
+        first_result = None
+        gib_result: ProviderCheckResult | None = None
+        for index, subscription in enumerate(subscriptions):
+            try:
+                if index == 0:
+                    result = await self._check_one(
+                        subscription, slot_label=slot_label, now=now,
+                        providers=None if request_gib else _PROVIDERS_WITHOUT_GIB,
+                        gib_max_attempts=SCHEDULED_MAX_ATTEMPTS_PER_CAR,
+                    )
+                    first_result = result
+                    if request_gib:
+                        gib_result = result.provider_result("gib")
+                        self._record_gib_outcome(plate, gib_result, at=self._clock(), stats=stats)
+                else:
+                    await self._check_one(
+                        subscription, slot_label=slot_label, now=now,
+                        providers=_PROVIDERS_WITHOUT_GIB, reuse_gib=gib_result,
+                    )
+            except Exception:
+                logger.exception(
+                    "Turkey monitoring: ошибка при проверке подписки (subscription_id=%s)", subscription.id,
+                )
+        return first_result
+
+    def _record_gib_outcome(
+        self, plate: str, gib_result: ProviderCheckResult | None, *, at: datetime, stats: _GibBatchStats,
+    ) -> None:
+        if gib_result is None:
+            return
+        if gib_result.status != ProviderStatus.ERROR:
+            self._gib_queue.record_success(plate, at=at)
+            stats.succeeded += 1
+        elif gib_result.error_type in _GIB_DEFERRED_ERROR_TYPES:
+            # Не ошибка машины: место в очереди сохраняется.
+            stats.deferred += 1
+        else:
+            self._gib_queue.record_failure(plate, at=at)
+            stats.failed += 1
 
     def has_due_retries(self, now: datetime) -> bool:
         """См. reader/turkey_bot/monitoring/scheduler_job.py::
@@ -160,6 +321,8 @@ class TurkeyMonitoringService:
 
     async def _check_one(
         self, subscription: TurkeyMonitoringSubscription, *, slot_label: str, now: datetime,
+        providers: tuple[str, ...] | None = None, gib_max_attempts: int | None = None,
+        reuse_gib: ProviderCheckResult | None = None,
     ) -> UnifiedCheckResult:
         # Baseline — ПО ПОДПИСЧИКУ, а не по всему номеру (см.
         # TurkeyCheckRunRepository.get_last_successful_provider_result_for_
@@ -174,9 +337,18 @@ class TurkeyMonitoringService:
             for provider in _PROVIDERS
         }
 
-        result = await self._check_service.check(
-            subscription.plate, max_attempts=_SCHEDULED_MAX_ATTEMPTS, mode="scheduled",
-        )
+        if providers is None and gib_max_attempts is None:
+            result = await self._check_service.check(
+                subscription.plate, max_attempts=_SCHEDULED_MAX_ATTEMPTS, mode="scheduled",
+            )
+        else:
+            result = await self._check_service.check(
+                subscription.plate, max_attempts=_SCHEDULED_MAX_ATTEMPTS, mode="scheduled",
+                providers=providers, gib_max_attempts=gib_max_attempts,
+            )
+        if reuse_gib is not None:
+            # Результат GİB этого номера из этого же прохода (см. _check_plate).
+            result = _with_provider_result(result, reuse_gib)
 
         run_id = self._runs.save(
             result, telegram_user_id=subscription.telegram_user_id,
@@ -295,6 +467,8 @@ class TurkeyMonitoringService:
         failed_providers = tuple(
             p.provider for p in result.providers
             if p.status == ProviderStatus.ERROR and p.error_type in _CAPTCHA_RETRY_ERROR_TYPES
+            # С очередью GİB не повторяется: номер завтра в начале очереди.
+            and not (self._gib_queue is not None and p.provider == "gib")
         )
         if not failed_providers:
             return
@@ -311,3 +485,16 @@ class TurkeyMonitoringService:
             "Turkey monitoring: запланирован retry через 5 минут plate=%s providers=%s slot=%s",
             subscription.plate, failed_providers, slot_label,
         )
+
+
+def _with_provider_result(result: UnifiedCheckResult, provider_result: ProviderCheckResult) -> UnifiedCheckResult:
+    """result с подставленным результатом провайдера (тот же расчёт статуса
+    и суммы, что и в check_service.py)."""
+    providers = tuple(sorted(
+        (*(p for p in result.providers if p.provider != provider_result.provider), provider_result),
+        key=lambda p: _PROVIDERS.index(p.provider),
+    ))
+    return replace(
+        result, providers=providers, overall_status=derive_overall_status(providers),
+        total_amount=total_amount_for(providers),
+    )

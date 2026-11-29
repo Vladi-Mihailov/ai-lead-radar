@@ -26,6 +26,7 @@ from pathlib import Path
 
 import httpx
 
+from reader.turkey_bot.gib.daily_queue import refuse_standalone_gib_requests
 from reader.turkey_bot_test.captcha_solver import CaptchaSolver
 from reader.turkey_bot_test.gib.provider import GibProvider
 from reader.turkey_bot_test.gib.session import GibSession, GibTransportError
@@ -39,6 +40,7 @@ _DEBUG_DIR = Path(tempfile.gettempdir()) / "turkey_bot_test_captcha_ocr_debug"
 
 
 async def _run() -> int:
+    refuse_standalone_gib_requests(__name__)
     _DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 
     async with httpx.AsyncClient(timeout=30.0, headers={"User-Agent": _USER_AGENT}) as client:

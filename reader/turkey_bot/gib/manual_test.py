@@ -30,6 +30,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import httpx  # noqa: E402
 
+from reader.turkey_bot.gib.daily_queue import refuse_standalone_gib_requests  # noqa: E402
 from reader.turkey_bot.gib.provider import GibProvider  # noqa: E402
 from reader.turkey_bot.gib.session import GibSession, GibTransportError  # noqa: E402
 
@@ -57,6 +58,7 @@ def _print_outcome(outcome) -> None:
 
 
 async def _run(plate: str) -> int:
+    refuse_standalone_gib_requests(__name__)
     async with httpx.AsyncClient(
         timeout=30.0, headers={"User-Agent": _USER_AGENT},
     ) as client:

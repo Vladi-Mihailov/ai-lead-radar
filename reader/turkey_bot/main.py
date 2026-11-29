@@ -71,6 +71,7 @@ from reader.turkey_bot.conversation_state_repository import (
     TurkeyConversationStateRepository,
 )
 from reader.turkey_bot.debt_refresh_service import TurkeyDebtRefreshService
+from reader.turkey_bot.gib.daily_queue import GibCheckQueue, GibDailyBudget
 from reader.turkey_bot.gib.rate_limit import GibRateLimiter
 from reader.turkey_bot.gib.translation import TurkeyFineTranslationService
 from reader.protocol_support.repository import ProtocolSupportRepository
@@ -223,6 +224,10 @@ async def run() -> None:
     # reader/turkey_bot/kgm/route.py и docs/kgm-relay.md. Окружение уже
     # загружено (load_settings/read_bot_token вызывают load_dotenv()), а
     # значения из systemd drop-in .env не перекрывает.
+    # Решение владельца: до 100 запросов GİB в сутки, только плановая очередь;
+    # ручные проверки GİB не запрашивают (см. reader/turkey_bot/gib/daily_queue.py).
+    gib_daily_budget = GibDailyBudget(db_path)
+    gib_check_queue = GibCheckQueue(db_path)
     check_service = UnifiedTurkeyCheckService(
         default_gib_check_factory, default_avrasya_check_factory,
         kgm_check_factory_from_env(os.environ, direct_factory=default_kgm_check_factory),
@@ -230,6 +235,7 @@ async def run() -> None:
         # Один ограничитель GİB на процесс: паузы между попытками, Retry-After,
         # пауза после HTTP 429 (см. reader/turkey_bot/gib/rate_limit.py).
         gib_rate_limiter=GibRateLimiter(),
+        gib_daily_budget=gib_daily_budget,
     )
     # Trusted-manager "🔄 Проверить авто с задолженностью" (см. задачу
     # "manual Turkey debt refresh") — переиспользует ТЕ ЖЕ garage_repository/
@@ -237,6 +243,7 @@ async def run() -> None:
     # выше, никакой отдельной GİB/Avrasya/KGM реализации не заводит.
     debt_refresh_service = TurkeyDebtRefreshService(
         garage_repository, run_repository, check_service, statistics_service,
+        gib_scheduled_only=True,
     )
 
     support_repository = None
@@ -253,6 +260,7 @@ async def run() -> None:
             debt_refresh_service=debt_refresh_service,
             client_link_service=client_link_service,
             admin_user_ids=frozenset(settings.fine_monitor.allowed_user_ids),
+            gib_scheduled_only=True,
         )
 
         client = TelegramClient(str(_SESSION_PATH), api_id, api_hash)
@@ -271,6 +279,7 @@ async def run() -> None:
         monitoring_service = TurkeyMonitoringService(
             check_service, run_repository, subscription_repository, notifier,
             linked_clients=TurkeyLinkedClientNotifier(client_link_repository, run_repository, subscription_repository),
+            gib_queue=gib_check_queue, gib_budget=gib_daily_budget,
         )
         monitoring_job = TurkeyMonitoringJob(monitoring_service)
         # См. задачу "Retry orchestration Unified Turkey checks" п.3 —
@@ -301,6 +310,8 @@ async def run() -> None:
         run_repository.close()
         subscription_repository.close()
         client_link_repository.close_db()
+        gib_daily_budget.close()
+        gib_check_queue.close()
 
 
 def main() -> None:

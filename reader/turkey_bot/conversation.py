@@ -53,8 +53,8 @@ from reader.turkey_bot.monitoring.subscription_repository import (
 )
 from reader.turkey_bot.statistics_service import TurkeyStatisticsService
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService
-from reader.turkey_bot.unified.models import OverallStatus
-from reader.turkey_bot.unified.run_repository import TurkeyCheckRunRepository
+from reader.turkey_bot.unified.models import OverallStatus, ProviderStatus
+from reader.turkey_bot.unified.run_repository import ProviderResultAt, TurkeyCheckRunRepository
 from reader.turkey_bot.user_cars_repository import TurkeyUserCarsRepository
 from reader.turkey_bot.validation import normalize_client_name, normalize_plate
 
@@ -90,6 +90,11 @@ _CAR_ACTIONS_REQUIRING_CHECK = {"check"}
 # check — вся orchestration retry живёт там, здесь только выбор
 # max_attempts для режима "manual").
 _MANUAL_MAX_ATTEMPTS = 35
+
+# Без GİB: с суточной очередью GİB (см. reader/turkey_bot/gib/daily_queue.py)
+# ручная проверка запрашивает только Avrasya и KGM, а GİB показывает по
+# последнему сохранённому результату.
+_PROVIDERS_WITHOUT_GIB = ("avrasya", "kgm")
 
 # manager/trusted-operator "🚗 Мои автомобили" (см. задачу "Реализуем
 # manager/trusted 'Мои автомобили' для Turkey bot", референс — Georgian
@@ -253,6 +258,7 @@ class ConversationController:
         debt_refresh_service: TurkeyDebtRefreshService | None = None,
         client_link_service: TurkeyClientLinkService | None = None,
         admin_user_ids: frozenset[int] = frozenset(),
+        gib_scheduled_only: bool = False,
     ):
         self._states = conversation_state_repository
         self._garage = garage_repository
@@ -278,6 +284,10 @@ class ConversationController:
         self._admin_user_ids = frozenset(admin_user_ids)
         # Одноразовые токены подтверждений: (admin, link_id) -> (action, manager_id, token).
         self._orphan_tokens: dict[tuple[int, int], tuple[str, int | None, str]] = {}
+        # True (production, см. main.py) — GİB запрашивается только плановой
+        # очередью: «🔎 Проверить сейчас» GİB не запрашивает и показывает
+        # последний сохранённый результат с датой успешной проверки.
+        self._gib_scheduled_only = gib_scheduled_only
 
     def _debt_cta_buttons(self) -> tuple[tuple[str, str], ...]:
         """Та же destination (payment_help_contact_username), что и
@@ -699,9 +709,15 @@ class ConversationController:
         провайдера при captcha_unavailable/captcha_rejected (см.
         _MANUAL_MAX_ATTEMPTS) — вся retry-логика в check_service, здесь
         только выбор режима/лимита."""
-        result = await self._check_service.check(
-            car.car_number, max_attempts=_MANUAL_MAX_ATTEMPTS, mode="manual",
-        )
+        if self._gib_scheduled_only:
+            result = await self._check_service.check(
+                car.car_number, max_attempts=_MANUAL_MAX_ATTEMPTS, mode="manual",
+                providers=_PROVIDERS_WITHOUT_GIB,
+            )
+        else:
+            result = await self._check_service.check(
+                car.car_number, max_attempts=_MANUAL_MAX_ATTEMPTS, mode="manual",
+            )
 
         self._runs.save(
             result, telegram_user_id=telegram_user_id, telegram_chat_id=chat_id,
@@ -712,11 +728,25 @@ class ConversationController:
             overall_status=result.overall_status.value, total_amount=result.total_amount,
         )
 
-        cta = self._debt_cta_buttons() if result.overall_status == OverallStatus.HAS_DEBT else None
-        return BotReply(
-            text=texts.format_unified_check_result(result), cta_buttons=cta,
-            show_main_menu=True, back_to_car_id=car.id,
+        saved_gib = self._saved_gib(car.car_number) if self._gib_scheduled_only else None
+        has_debt = result.overall_status == OverallStatus.HAS_DEBT or (
+            saved_gib is not None and saved_gib.result.status == ProviderStatus.HAS_DEBT
         )
+        cta = self._debt_cta_buttons() if has_debt else None
+        return BotReply(
+            text=texts.format_unified_check_result(
+                result, gib_not_requested=self._gib_scheduled_only, saved_gib=saved_gib,
+            ),
+            cta_buttons=cta, show_main_menu=True, back_to_car_id=car.id,
+        )
+
+    def _saved_gib(self, plate: str) -> ProviderResultAt | None:
+        """Последний сохранённый УСПЕШНЫЙ результат GİB номера (любая проверка
+        номера — GİB проверяется один раз на номер, см. reader/turkey_bot/
+        monitoring/monitoring_service.py) — только чтение, без запроса к GİB.
+        Это ровно то, что GİB отдаёт любому по номеру, на момент проверки."""
+        _last_attempt, last_success = self._runs.get_latest_provider_results_for_plate(plate, "gib")
+        return last_success
 
     def _enable_monitoring(
         self, car: TurkeyUserCar, *, chat_id: int, telegram_user_id: int,
@@ -1508,9 +1538,14 @@ class ConversationController:
         unified_result = self._runs.get_latest_for_owner(
             plate=hit.car_number, telegram_user_id=hit.owner_telegram_user_id,
         )
+        gib_not_requested = (
+            self._gib_scheduled_only and unified_result is not None and unified_result.provider_result("gib") is None
+        )
         return texts.format_search_block(
             owner_display=owner_display, car_number=hit.car_number,
             monitoring_active=monitoring_active, unified_result=unified_result,
+            gib_not_requested=gib_not_requested,
+            saved_gib=self._saved_gib(hit.car_number) if gib_not_requested else None,
         )
 
     def _format_search_results_reply(self, query_type: str, query: str, page: int) -> BotReply:
