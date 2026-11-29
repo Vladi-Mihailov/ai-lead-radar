@@ -288,7 +288,24 @@ class TurkeyCheckRunRepository:
         GİB в «🔎 Проверить сейчас»): так же, как прежде его ручная проверка,
         это входит в его базу сравнения мониторинга (см.
         get_last_successful_provider_result_for_subscriber) — первая плановая
-        проверка не пришлёт виденный долг как новый."""
+        проверка не пришлёт виденный долг как новый.
+
+        Отметка только растёт: более старый результат (например, после
+        отвязки клиента пользователь видит свою давнюю проверку) её не
+        заменяет — иначе виденный долг снова пришёл бы как изменение."""
+        new = self._conn.execute(
+            "SELECT checked_at FROM turkey_provider_results WHERE id = ?", (provider_result_id,),
+        ).fetchone()
+        if new is None:
+            return
+        current = self._conn.execute(
+            "SELECT pr.checked_at FROM turkey_seen_provider_results s "
+            "JOIN turkey_provider_results pr ON pr.id = s.provider_result_id "
+            "WHERE s.telegram_user_id = ? AND s.plate = ? AND s.provider = ?",
+            (telegram_user_id, plate, provider),
+        ).fetchone()
+        if current is not None and datetime.fromisoformat(current[0]) >= datetime.fromisoformat(new[0]):
+            return
         self._conn.execute(
             "INSERT INTO turkey_seen_provider_results (telegram_user_id, plate, provider, provider_result_id) "
             "VALUES (?, ?, ?, ?) ON CONFLICT(telegram_user_id, plate, provider) DO UPDATE SET "
@@ -494,13 +511,14 @@ class TurkeyCheckRunRepository:
         результат. None — у номера ещё не было ни одной попытки / ни одного
         успешного ответа этого провайдера.
 
-        ТОЛЬКО для manager-статистики (см. reader/turkey_bot/
-        statistics_service.py::get_debt_rows, вызывается исключительно из
-        trusted-путей): результат собран по всем владельцам номера и
-        НИКОГДА не должен попадать в self-service ответы обычного
-        пользователя (сохранённый GİB в «🔎 Проверить сейчас» — см.
-        latest_successful_provider_result с фильтром по пользователям).
-        Только чтение."""
+        Для manager-статистики (см. reader/turkey_bot/
+        statistics_service.py::get_debt_rows, trusted-пути) и внутренних
+        расчётов без показа обычному пользователю (место номера в очереди
+        GİB, итог "🔄 Проверить авто с задолженностью"): результат собран по
+        всем владельцам номера и НИКОГДА не должен попадать в self-service
+        ответы обычного пользователя (сохранённый GİB в «🔎 Проверить
+        сейчас» — см. latest_successful_provider_result с фильтром по
+        пользователям). Только чтение."""
         last_attempt = self._conn.execute(
             _LATEST_PROVIDER_RESULT_FOR_PLATE_SQL.format(status_filter=""), (plate, provider),
         ).fetchone()

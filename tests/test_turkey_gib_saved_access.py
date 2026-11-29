@@ -202,3 +202,91 @@ async def test_a_linked_client_who_saw_the_saved_debt_does_not_get_it_after_unmu
         assert _CLIENT not in [chat for chat, _ in fx.notifier.sent]  # виденный долг не пришёл как изменение
     finally:
         fx.close()
+
+
+# ---- Отозванная и неподтверждённая привязка, порядок баз сравнения ----
+
+def _gib_controller(fx):
+    return ConversationController(
+        fx.states, fx.garage, fx.runs, fx.subscriptions,
+        TurkeyStatisticsService(fx.known, fx.runs, fx.subscriptions), _ProvidersAwareCheck(fx.check),
+        trusted_operator_user_ids=frozenset({_MANAGER}), client_link_service=fx.service, gib_scheduled_only=True,
+    )
+
+
+async def test_after_unlinking_the_client_no_longer_sees_the_manager_checks(tmp_path):
+    fx = _LinkFixture(tmp_path)
+    try:
+        car, _ = await fx.manager_car()  # долг GİB 500 у машины менеджера
+        await fx.controller.handle_text(_LINK_PLATE, chat_id=_CLIENT, telegram_user_id=_CLIENT)  # своя строка
+        await fx.link_client(car)
+        fx.action("unlink_yes", car)
+        client_car = fx.garage.get_owned_car_by_number(_CLIENT, _LINK_PLATE)
+        controller = _gib_controller(fx)
+        fx.check.results.append(_linked_result(ProviderStatus.NO_DEBT, Decimal(0), _LINK_T0))
+
+        reply = await controller.handle_car_action("check", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT)
+        assert "❔ сохранённых данных нет" in reply.text
+        history = await controller.handle_car_action("history", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT)
+        assert "500" not in "\n".join((history.text, *history.extra_texts))
+    finally:
+        fx.close()
+
+
+async def test_an_opened_but_unconfirmed_invite_gives_no_access(tmp_path):
+    fx = _LinkFixture(tmp_path)
+    try:
+        car, _ = await fx.manager_car()
+        await fx.controller.handle_text(_LINK_PLATE, chat_id=_CLIENT, telegram_user_id=_CLIENT)
+        token, _ = await fx.invite_token(car)
+        await fx.controller.handle_text(f"/start trlink_{token}", chat_id=_CLIENT, telegram_user_id=_CLIENT)
+        client_car = fx.garage.get_owned_car_by_number(_CLIENT, _LINK_PLATE)
+        fx.check.results.append(_linked_result(ProviderStatus.NO_DEBT, Decimal(0), _LINK_T0))
+
+        reply = await _gib_controller(fx).handle_car_action(
+            "check", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT,
+        )
+        assert "❔ сохранённых данных нет" in reply.text
+    finally:
+        fx.close()
+
+
+def _runs_with_two_gib_results(tmp_path):
+    repos = _Repos(tmp_path)
+    _seed_gib_run(repos.runs, _PLATE, _OWNER, status=ProviderStatus.HAS_DEBT, amount=Decimal("2000.00"),
+                  at=_DAY1 - timedelta(days=5), initiator="manager_refresh")
+    _seed_gib_run(repos.runs, _PLATE, _OWNER, status=ProviderStatus.HAS_DEBT, amount=Decimal("3000.00"),
+                  at=_DAY1 - timedelta(days=1), initiator="manager_refresh")
+    ids = [row[0] for row in repos.runs._conn.execute(
+        "SELECT pr.id FROM turkey_provider_results pr ORDER BY pr.checked_at",
+    )]
+    return repos, ids
+
+
+def test_the_seen_mark_never_moves_back_to_an_older_result(tmp_path):
+    repos, (older, newer) = _runs_with_two_gib_results(tmp_path)
+    repos.runs.mark_seen(telegram_user_id=_OWNER, plate=_PLATE, provider="gib", provider_result_id=newer)
+    repos.runs.mark_seen(telegram_user_id=_OWNER, plate=_PLATE, provider="gib", provider_result_id=older)
+    baseline = repos.runs.get_last_successful_provider_result_for_subscriber(_PLATE, "gib", telegram_user_id=_OWNER)
+    assert baseline.total_amount == Decimal("3000.00")
+
+
+def test_a_newer_own_check_beats_an_older_seen_result(tmp_path):
+    repos, (older, _newer) = _runs_with_two_gib_results(tmp_path)
+    repos.runs.mark_seen(telegram_user_id=_OWNER, plate=_PLATE, provider="gib", provider_result_id=older)
+    _seed_gib_run(repos.runs, _PLATE, _OWNER, status=ProviderStatus.HAS_DEBT, amount=Decimal("3800.00"),
+                  at=_DAY1, initiator="monitoring_21:00")
+    baseline = repos.runs.get_last_successful_provider_result_for_subscriber(_PLATE, "gib", telegram_user_id=_OWNER)
+    assert baseline.total_amount == Decimal("3800.00")
+
+
+async def test_a_failed_seen_mark_still_answers_the_user(tmp_path):
+    repos, service = _owner_with_saved_debt(tmp_path)
+    car = repos.garage.get_owned_car_by_number(_OWNER, _PLATE)
+
+    def broken(**_kwargs):
+        raise RuntimeError("database is locked")
+
+    repos.runs.mark_seen = broken
+    reply = await _controller(repos, service).handle_car_action("check", car.id, chat_id=_OWNER, telegram_user_id=_OWNER)
+    assert "3 000 ₺ (данные на" in reply.text

@@ -735,10 +735,14 @@ class ConversationController:
                 result_id, saved_gib = saved
                 # Пользователь видит этот долг GİB — он входит в базу сравнения
                 # его мониторинга (как прежде результат его ручной проверки).
-                self._runs.mark_seen(
-                    telegram_user_id=telegram_user_id, plate=car.car_number, provider="gib",
-                    provider_result_id=result_id,
-                )
+                # Сбой записи отметки не должен оставить его без ответа.
+                try:
+                    self._runs.mark_seen(
+                        telegram_user_id=telegram_user_id, plate=car.car_number, provider="gib",
+                        provider_result_id=result_id,
+                    )
+                except Exception:
+                    logger.exception("Turkey manual check: не удалось отметить показанный результат GİB")
         has_debt = result.overall_status == OverallStatus.HAS_DEBT or (
             saved_gib is not None and saved_gib.result.status == ProviderStatus.HAS_DEBT
         )
