@@ -66,6 +66,7 @@ from reader.turkey_bot.avrasya.session import (
     AvrasyaSession,
     AvrasyaTransportError,
 )
+from reader.turkey_bot.gib.daily_queue import GibDailyBudget
 from reader.turkey_bot.gib.models import GibFineRecord, GibSubmitOutcome
 from reader.turkey_bot.gib.provider import GibProvider
 from reader.turkey_bot.gib.rate_limit import GibRateLimiter
@@ -97,6 +98,11 @@ _ALL_PROVIDERS: tuple[str, ...] = ("gib", "avrasya", "kgm")
 # терминальными с первой попытки, как и раньше (см. задачу: retry только
 # "после captcha_unavailable / captcha_rejected").
 _RETRYABLE_ERROR_TYPES = frozenset({"captcha_unavailable", "captcha_rejected"})
+
+# С суточным бюджетом (см. reader/turkey_bot/gib/daily_queue.py) GİB
+# запрашивается ТОЛЬКО плановым проходом: ручные проверки и массовое
+# обновление менеджера показывают сохранённый результат (0 запросов).
+_GIB_SCHEDULED_MODES = frozenset({"scheduled"})
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -401,6 +407,7 @@ class UnifiedTurkeyCheckService:
         captcha_resolver: CaptchaResolver | None = None,
         gib_translator: GibFineTranslatorLike | None = None,
         gib_rate_limiter: GibRateLimiter | None = None,
+        gib_daily_budget: GibDailyBudget | None = None,
     ):
         self._gib_check_factory = gib_check_factory
         self._avrasya_check_factory = avrasya_check_factory
@@ -412,6 +419,11 @@ class UnifiedTurkeyCheckService:
         # (плановый проход, его повтор, ручная проверка, массовое обновление
         # менеджера). None — без ограничителя (тесты, тестовый клон).
         self._gib_rate_limiter = gib_rate_limiter
+        # Суточный бюджет GİB (см. reader/turkey_bot/gib/daily_queue.py):
+        # каждая попытка списывается до первого HTTP-обращения; вне режима
+        # "scheduled" GİB не запрашивается вовсе. None — без бюджета (тесты,
+        # тестовый клон).
+        self._gib_daily_budget = gib_daily_budget
         # См. задачу "reduce Turkey OCR memory pressure" — READ-ONLY
         # диагностика production OOM установила: manual check, plановый
         # monitoring и manager mass refresh все делят ОДИН и тот же
@@ -440,6 +452,7 @@ class UnifiedTurkeyCheckService:
         max_attempts: int = 1,
         mode: str = "manual",
         providers: tuple[str, ...] | None = None,
+        gib_max_attempts: int | None = None,
     ) -> UnifiedCheckResult:
         """max_attempts — сколько раз ПОВТОРИТЬ (получить новую captcha +
         новую попытку резолвера) один провайдер, если он упирается в
@@ -454,6 +467,9 @@ class UnifiedTurkeyCheckService:
         reader/turkey_bot/monitoring/monitoring_service.py) — успешные
         провайдеры повторно НЕ запрашиваются вообще, ни как HTTP-запрос,
         ни как отдельная строка в UnifiedCheckResult.providers.
+        `gib_max_attempts` — меньший лимит попыток только для GİB (плановая
+        очередь, см. reader/turkey_bot/gib/daily_queue.py::
+        SCHEDULED_MAX_ATTEMPTS_PER_CAR), Avrasya и KGM — max_attempts.
 
         Весь метод целиком сериализован через self._check_lock (см.
         __init__ докстрок про "reduce Turkey OCR memory pressure") — в
@@ -479,8 +495,12 @@ class UnifiedTurkeyCheckService:
                     "avrasya": self._check_avrasya,
                     "kgm": self._check_kgm,
                 }
+                gib_attempts = min(max_attempts, gib_max_attempts) if gib_max_attempts else max_attempts
                 results = await asyncio.gather(
-                    *(checkers[name](plate, max_attempts=max_attempts, mode=mode) for name in provider_names),
+                    *(
+                        checkers[name](plate, max_attempts=gib_attempts if name == "gib" else max_attempts, mode=mode)
+                        for name in provider_names
+                    ),
                     return_exceptions=True,
                 )
                 providers_result = tuple(
@@ -526,6 +546,13 @@ class UnifiedTurkeyCheckService:
         self, plate: str, *, max_attempts: int, mode: str,
     ) -> ProviderCheckResult:
         limiter = self._gib_rate_limiter
+        budget = self._gib_daily_budget
+        if budget is not None and mode not in _GIB_SCHEDULED_MODES:
+            # 0 ручных запросов GİB: вызывающий код показывает сохранённый
+            # результат. Это ERROR (не "долга нет") — без сравнения и
+            # уведомлений; HTTP-клиент даже не создаётся.
+            logger.warning("Turkey unified GIB: mode=%s — GİB запрашивается только плановой очередью", mode)
+            return _error_result("gib", "not_requested", checked_at=_now())
         client, provider = self._gib_check_factory()
         try:
             last_error_type = "captcha_unavailable"
@@ -536,6 +563,14 @@ class UnifiedTurkeyCheckService:
                     # же проверки идут как обычно.
                     _log_attempt(plate, "gib", mode, attempt, max_attempts, "rate_limited")
                     return _error_result("gib", "rate_limited", checked_at=_now())
+                if budget is not None and not budget.try_consume():
+                    # Суточный лимит GİB исчерпан: попытка не делается вовсе
+                    # (ERROR, не "долга нет"; сохранённые суммы не меняются).
+                    logger.info(
+                        "Turkey unified check attempt: provider=gib mode=%s attempt=%d/%d result=daily_quota",
+                        mode, attempt, max_attempts,
+                    )
+                    return _error_result("gib", "daily_quota", checked_at=_now())
                 try:
                     challenge = await provider.start() if attempt == 1 else await provider.refresh_captcha()
                 except GibRateLimitedError as exc:

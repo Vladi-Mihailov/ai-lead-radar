@@ -589,11 +589,12 @@ async def test_duplicate_plate_multiple_owners_one_check_two_saved_runs(fx):
 def test_debt_refresh_service_has_no_notification_dependency():
     """inter_car_delay_seconds/sleep (см. задачу "reduce Turkey OCR
     memory pressure") — технический throttle между машинами, не
-    notification-механизм."""
+    notification-механизм; gib_scheduled_only — GİB только плановой
+    очередью (см. reader/turkey_bot/gib/daily_queue.py), тоже не уведомления."""
     params = list(inspect.signature(TurkeyDebtRefreshService.__init__).parameters)
     assert params == [
         "self", "garage_repository", "run_repository", "check_service", "statistics_service",
-        "inter_car_delay_seconds", "sleep",
+        "inter_car_delay_seconds", "sleep", "gib_scheduled_only",
     ]
 
     import reader.turkey_bot.debt_refresh_service as module

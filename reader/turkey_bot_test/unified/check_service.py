@@ -33,7 +33,7 @@ from reader.turkey_bot_test.avrasya.session import (
 )
 from reader.turkey_bot_test.gib.models import GibSubmitOutcome
 from reader.turkey_bot_test.gib.provider import GibProvider
-from reader.turkey_bot_test.gib.session import GibSession, GibTransportError
+from reader.turkey_bot_test.gib.session import GibTransportError
 from reader.turkey_bot_test.kgm.models import KgmSubmitOutcome
 from reader.turkey_bot_test.kgm.provider import KgmProvider
 from reader.turkey_bot_test.kgm.session import KgmSession, KgmTransportError
@@ -63,9 +63,35 @@ def _build_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS, headers={"User-Agent": _USER_AGENT})
 
 
-def default_gib_check_factory() -> tuple[httpx.AsyncClient, GibProvider]:
-    client = _build_client()
-    return client, GibProvider(GibSession(client))
+_GIB_DISABLED_MESSAGE = (
+    "GİB в тестовом клоне отключён: GİB запрашивается только плановой очередью production "
+    "turkeybot (суточный лимит, см. reader/turkey_bot/gib/daily_queue.py)"
+)
+
+
+class _DisabledGibProvider:
+    """Тестовый клон — отдельный процесс с того же IP мимо общего суточного
+    лимита GİB, поэтому к GİB он не обращается вовсе: каждая попытка сразу
+    GibTransportError (ERROR "transport_error", не "долга нет")."""
+
+    async def start(self):
+        raise GibTransportError(_GIB_DISABLED_MESSAGE)
+
+    async def refresh_captcha(self):
+        raise GibTransportError(_GIB_DISABLED_MESSAGE)
+
+    async def submit(self, **_kwargs):
+        raise GibTransportError(_GIB_DISABLED_MESSAGE)
+
+
+class _NoNetworkClient:
+    async def aclose(self) -> None:
+        return None
+
+
+def default_gib_check_factory() -> tuple[_NoNetworkClient, GibProvider]:
+    """Без сетевого клиента: см. _DisabledGibProvider."""
+    return _NoNetworkClient(), _DisabledGibProvider()
 
 
 def default_avrasya_check_factory() -> tuple[httpx.AsyncClient, AvrasyaProvider]:

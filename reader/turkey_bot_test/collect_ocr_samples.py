@@ -24,6 +24,7 @@ from pathlib import Path
 
 import httpx
 
+from reader.turkey_bot.gib.daily_queue import refuse_standalone_gib_requests
 from reader.turkey_bot_test.gib.provider import GibProvider
 from reader.turkey_bot_test.gib.session import GibSession, GibTransportError
 
@@ -51,6 +52,7 @@ async def _fetch_one() -> tuple[str, bytes] | None:
 
 
 async def _run() -> int:
+    refuse_standalone_gib_requests(__name__)
     _OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     rows: list[tuple[str, str, str]] = []

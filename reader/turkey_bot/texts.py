@@ -34,6 +34,7 @@ from reader.turkey_bot.statistics_service import (
     TurkeyProviderFreshness,
     TurkeyStatistics,
 )
+from reader.turkey_bot.unified.run_repository import ProviderResultAt
 from reader.turkey_bot.unified.models import (
     OverallStatus,
     ProviderCheckResult,
@@ -1048,6 +1049,11 @@ DEBT_REFRESH_BUTTON_LABEL = "🔄 Проверить авто с задолже�
 DEBT_REFRESH_NONE_TEXT = "✅ Автомобилей с задолженностью нет."
 DEBT_REFRESH_IN_PROGRESS_TEXT = "⚠️ Проверка автомобилей уже выполняется."
 DEBT_REFRESH_CANCELLED_TEXT = "Отменено."
+# Суточная очередь GİB (см. reader/turkey_bot/gib/daily_queue.py): массовое
+# обновление GİB не запрашивает.
+DEBT_REFRESH_GIB_NOT_REQUESTED_LINE = (
+    "ℹ️ GİB не запрашивался: суммы GİB — по последней успешной плановой проверке."
+)
 
 
 def format_debt_refresh_prompt(car_count: int) -> str:
@@ -1080,10 +1086,11 @@ def format_debt_refresh_summary(outcome: TurkeyRefreshOutcome) -> str:
     проверенных номеров в скобках — какие провайдеры не ответили (см.
     TurkeyRefreshOutcome.partial_failed_providers)."""
     lines = ["🔄 Проверка завершена", ""]
+    gib_note = [DEBT_REFRESH_GIB_NOT_REQUESTED_LINE] if outcome.gib_not_requested else []
 
     if outcome.partial_plates == 0 and outcome.error_plates == 0:
         lines.append(f"✅ Проверено: {outcome.successful_plates}")
-        return "\n".join(lines)
+        return "\n".join(lines + gib_note)
 
     lines.append(f"✅ Проверено полностью: {outcome.successful_plates}")
     if outcome.partial_plates:
@@ -1102,7 +1109,7 @@ def format_debt_refresh_summary(outcome: TurkeyRefreshOutcome) -> str:
         lines.append("")
         lines.extend(detail_lines)
 
-    return "\n".join(lines)
+    return "\n".join(lines + gib_note)
 
 
 def _format_partial_plates(outcome: TurkeyRefreshOutcome) -> list[str]:
@@ -1220,7 +1227,52 @@ def _format_unified_total_line(result: UnifiedCheckResult) -> str:
     return f"Итого: {_format_try_amount(result.total_amount)}"
 
 
-def format_unified_check_result(result: UnifiedCheckResult) -> str:
+def _format_saved_moment(moment: datetime) -> str:
+    return moment.astimezone(_DISPLAY_TZ).strftime("%d.%m.%Y %H:%M")
+
+
+def _format_saved_gib_line(saved_gib: ProviderResultAt | None) -> str:
+    """Строка GİB, когда GİB в этой проверке не запрашивался (см.
+    reader/turkey_bot/gib/daily_queue.py): последний сохранённый успешный
+    результат с его датой или честное "данных нет" — никогда не 0 ₺."""
+    name = _UNIFIED_PROVIDER_DISPLAY["gib"]
+    if saved_gib is None:
+        return f"{name} — ❔ сохранённых данных нет"
+    stamp = _format_saved_moment(saved_gib.result.checked_at)
+    if saved_gib.result.status == ProviderStatus.HAS_DEBT:
+        return f"{name} — {_format_try_amount(saved_gib.result.total_amount)} (данные на {stamp})"
+    return f"{name} — задолженностей нет (данные на {stamp})"
+
+
+def _format_saved_gib_note(saved_gib: ProviderResultAt | None) -> str:
+    if saved_gib is None:
+        return (
+            "ℹ️ GİB в этой проверке не запрашивался, сохранённых данных GİB нет. "
+            "GİB проверяется только плановым проходом по очереди — для автомобилей с включённым мониторингом."
+        )
+    return (
+        "ℹ️ GİB в этой проверке не запрашивался: показан последний сохранённый результат, "
+        f"последняя успешная проверка GİB — {_format_saved_moment(saved_gib.result.checked_at)}. "
+        "Данные GİB не обновлялись в реальном времени."
+    )
+
+
+def _format_total_line_with_saved_gib(result: UnifiedCheckResult, saved_gib: ProviderResultAt | None) -> str:
+    """Как _format_unified_total_line, но долг GİB — по сохранённому
+    результату: без него итог честно "может быть неполной"."""
+    if result.overall_status == OverallStatus.ERROR:
+        return "Итоговая сумма не определена"
+    if result.overall_status == OverallStatus.PARTIAL or saved_gib is None:
+        return "Итоговая сумма может быть неполной"
+    gib_amount = (
+        saved_gib.result.total_amount if saved_gib.result.status == ProviderStatus.HAS_DEBT else Decimal(0)
+    )
+    return f"Итого: {_format_try_amount(result.total_amount + gib_amount)}"
+
+
+def format_unified_check_result(
+    result: UnifiedCheckResult, *, gib_not_requested: bool = False, saved_gib: ProviderResultAt | None = None,
+) -> str:
     """Новый layout (см. задачу "Улучшить формат unified Turkey check и
     расчёт итоговой суммы"): "Итого" сразу после заголовка — см.
     _format_unified_total_line, total_amount берётся из
@@ -1236,11 +1288,32 @@ def format_unified_check_result(result: UnifiedCheckResult) -> str:
     построчная расшифровка каждого найденного долга (см.
     _format_unified_provider_detail_block), только для provider'ов, у
     которых реально есть items — раздел целиком опускается, если
-    детализировать нечего (все NO_DEBT/ERROR)."""
-    lines = [f"🚗 {format_plate_for_telegram(result.plate)}", "", _format_unified_total_line(result)]
+    детализировать нечего (все NO_DEBT/ERROR).
+
+    gib_not_requested — GİB в этой проверке не запрашивался (суточная
+    очередь GİB, см. reader/turkey_bot/gib/daily_queue.py): если строки GİB
+    в result нет, GİB показывается по saved_gib — последнему сохранённому
+    успешному результату с датой и временем, с пометкой, что данные не
+    обновлялись в реальном времени; saved_gib=None — "данных нет"."""
+    show_saved_gib = gib_not_requested and result.provider_result("gib") is None
+    total_line = (
+        _format_total_line_with_saved_gib(result, saved_gib) if show_saved_gib else _format_unified_total_line(result)
+    )
+    lines = [f"🚗 {format_plate_for_telegram(result.plate)}", "", total_line]
+    if show_saved_gib:
+        lines.append(_format_saved_gib_line(saved_gib))
     lines.extend(_format_unified_provider_line(p) for p in result.providers)
+    if show_saved_gib:
+        lines.append(_format_saved_gib_note(saved_gib))
 
     detail_blocks = []
+    if show_saved_gib and saved_gib is not None:
+        saved_block = _format_unified_provider_detail_block(saved_gib.result)
+        if saved_block is not None:
+            name = _UNIFIED_PROVIDER_DISPLAY["gib"]
+            detail_blocks.append(saved_block.replace(
+                name, f"{name} — данные на {_format_saved_moment(saved_gib.result.checked_at)}", 1,
+            ))
     for provider_result in result.providers:
         block = _format_unified_provider_detail_block(provider_result)
         if block is not None:
@@ -1341,6 +1414,10 @@ def _format_history_line(run: UnifiedCheckResult) -> str:
         value = f"частично проверено ({_format_try_amount(run.total_amount)}, не все службы ответили)"
     else:
         value = "не удалось проверить (ошибка)"
+    if run.provider_result("gib") is None:
+        # Проверка без GİB (суточная очередь GİB, повтор Avrasya/KGM):
+        # её итог не говорит ничего о штрафах GİB.
+        value = f"без GİB (не запрашивался): {value}"
     return f"{stamp} — {value}"
 
 
@@ -1430,6 +1507,7 @@ def format_search_monitoring_line(*, monitoring_active: bool) -> str:
 
 def format_search_block(
     *, owner_display: str, car_number: str, monitoring_active: bool, unified_result: UnifiedCheckResult | None,
+    gib_not_requested: bool = False, saved_gib: ProviderResultAt | None = None,
 ) -> str:
     """Один блок Search-результата (одна машина/владелец) — ВСЕГДА
     начинается с "👤 {owner_display}" (см. задачу "add name search to
@@ -1453,7 +1531,9 @@ def format_search_block(
         lines.append(f"🚗 {format_plate_for_telegram(car_number)}")
         lines.append("Ещё не проверялось")
     else:
-        lines.append(format_unified_check_result(unified_result))
+        lines.append(format_unified_check_result(
+            unified_result, gib_not_requested=gib_not_requested, saved_gib=saved_gib,
+        ))
     lines.append(format_search_monitoring_line(monitoring_active=monitoring_active))
     return "\n".join(lines)
 

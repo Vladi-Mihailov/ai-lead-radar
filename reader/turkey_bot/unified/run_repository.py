@@ -398,11 +398,15 @@ class TurkeyCheckRunRepository:
         результат. None — у номера ещё не было ни одной попытки / ни одного
         успешного ответа этого провайдера.
 
-        ТОЛЬКО для manager-статистики (см. reader/turkey_bot/
-        statistics_service.py::get_debt_rows, вызывается исключительно из
-        trusted-путей): результат собран по всем владельцам номера и
-        НИКОГДА не должен попадать в self-service ответы обычного
-        пользователя. Только чтение."""
+        Для manager-статистики (см. reader/turkey_bot/
+        statistics_service.py::get_debt_rows, вызывается из trusted-путей):
+        результат собран по всем владельцам номера и не должен попадать в
+        self-service ответы обычного пользователя. Единственное исключение —
+        GİB в «🔎 Проверить сейчас» (reader/turkey_bot/conversation.py::
+        _saved_gib): с суточной очередью GİB проверяется один раз на номер,
+        и ручная проверка показывает последний успешный ответ GİB по номеру
+        с его датой — то же, что GİB отдаёт любому по этому номеру. Только
+        чтение."""
         last_attempt = self._conn.execute(
             _LATEST_PROVIDER_RESULT_FOR_PLATE_SQL.format(status_filter=""), (plate, provider),
         ).fetchone()

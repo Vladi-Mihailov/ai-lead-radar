@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 
+from reader.turkey_bot.gib.daily_queue import refuse_standalone_gib_requests
 from reader.turkey_bot_test.captcha_solver import CaptchaSolver
 from reader.turkey_bot_test.gib.provider import GibProvider
 from reader.turkey_bot_test.gib.session import GibSession
@@ -12,6 +13,7 @@ from reader.turkey_bot_test.gib.session import GibSession
 logging.basicConfig(level=logging.INFO)
 
 async def test_captcha_solver():
+    refuse_standalone_gib_requests(__name__)
     async with httpx.AsyncClient() as client:
         session = GibSession(client)
         provider = GibProvider(session)
