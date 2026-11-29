@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -63,6 +64,18 @@ CREATE INDEX IF NOT EXISTS idx_turkey_provider_results_run
     ON turkey_provider_results(run_id);
 CREATE INDEX IF NOT EXISTS idx_turkey_provider_results_provider
     ON turkey_provider_results(provider, status);
+
+-- Что пользователь видел на экране без сохранения собственного результата
+-- провайдера (сейчас — сохранённый результат GİB в «🔎 Проверить сейчас»,
+-- см. mark_seen): входит в базу сравнения мониторинга этого пользователя.
+CREATE TABLE IF NOT EXISTS turkey_seen_provider_results (
+    telegram_user_id    INTEGER NOT NULL,
+    plate               TEXT NOT NULL,
+    provider            TEXT NOT NULL,
+    provider_result_id  INTEGER NOT NULL REFERENCES turkey_provider_results(id),
+    seen_at             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (telegram_user_id, plate, provider)
+);
 """
 
 # Initiator'ы runs, результат которых считается показанным подписчику (см.
@@ -91,6 +104,23 @@ _LATEST_PROVIDER_RESULT_FOR_PLATE_SQL = (
     "WHERE r.plate = ? AND pr.provider = ? {status_filter}"
     "ORDER BY r.finished_at DESC, r.id DESC, pr.id DESC LIMIT 1"
 )
+
+
+_PROVIDER_RESULT_COLUMNS = (
+    "pr.provider, pr.status, pr.debt_count, pr.principal_amount, pr.penalty_amount, "
+    "pr.total_amount, pr.error_type, pr.items_snapshot, pr.checked_at"
+)
+
+
+def _user_filter(telegram_user_ids: Iterable[int] | None) -> tuple[str, tuple[int, ...]]:
+    """SQL-условие "run сохранён под одним из этих пользователей"; None — без
+    фильтра (по всему номеру, только для trusted-путей)."""
+    if telegram_user_ids is None:
+        return "", ()
+    ids = tuple(dict.fromkeys(int(user_id) for user_id in telegram_user_ids))
+    if not ids:
+        return "AND 0 ", ()
+    return f"AND r.telegram_user_id IN ({', '.join('?' * len(ids))}) ", ids
 
 
 @dataclass(frozen=True)
@@ -214,6 +244,76 @@ class TurkeyCheckRunRepository:
         results = [self.get_run(run_id) for run_id in run_ids]
         return [r for r in results if r is not None]
 
+    def list_by_plate_for_users(
+        self, plate: str, telegram_user_ids: Iterable[int], *, limit: int = 10,
+    ) -> list[UnifiedCheckResult]:
+        """Как list_by_plate, но только runs, сохранённые под этими
+        пользователями (сам пользователь и якоря его подтверждённых
+        привязок) — 📜 История обычного пользователя не показывает чужие
+        проверки того же номера."""
+        user_filter, ids = _user_filter(telegram_user_ids)
+        run_ids = [
+            row[0] for row in self._conn.execute(
+                f"SELECT r.id FROM turkey_check_runs r WHERE r.plate = ? {user_filter}"
+                "ORDER BY r.finished_at DESC, r.id DESC LIMIT ?",
+                (plate, *ids, limit),
+            ).fetchall()
+        ]
+        results = [self.get_run(run_id) for run_id in run_ids]
+        return [r for r in results if r is not None]
+
+    def latest_successful_provider_result(
+        self, plate: str, provider: str, *, telegram_user_ids: Iterable[int] | None,
+    ) -> tuple[int, ProviderResultAt] | None:
+        """(id, результат) последнего УСПЕШНОГО ответа провайдера по номеру
+        среди runs этих пользователей (None — по всему номеру, только
+        trusted-пути); порядок — как у get_latest_provider_results_for_plate.
+        Для сохранённого результата GİB в «🔎 Проверить сейчас»."""
+        user_filter, ids = _user_filter(telegram_user_ids)
+        row = self._conn.execute(
+            f"SELECT pr.id, {_PROVIDER_RESULT_COLUMNS}, r.finished_at "
+            "FROM turkey_check_runs r CROSS JOIN turkey_provider_results pr ON pr.run_id = r.id "
+            f"WHERE r.plate = ? AND pr.provider = ? AND pr.status != 'error' {user_filter}"
+            "ORDER BY r.finished_at DESC, r.id DESC, pr.id DESC LIMIT 1",
+            (plate, provider, *ids),
+        ).fetchone()
+        if row is None:
+            return None
+        result_id, *rest = row
+        return result_id, self._row_to_result_at(rest)
+
+    def mark_seen(self, *, telegram_user_id: int, plate: str, provider: str, provider_result_id: int) -> None:
+        """Пользователь увидел этот результат провайдера на экране, хотя его
+        собственная проверка результата провайдера не сохранила (сохранённый
+        GİB в «🔎 Проверить сейчас»): так же, как прежде его ручная проверка,
+        это входит в его базу сравнения мониторинга (см.
+        get_last_successful_provider_result_for_subscriber) — первая плановая
+        проверка не пришлёт виденный долг как новый.
+
+        Отметка только растёт: более старый результат (например, после
+        отвязки клиента пользователь видит свою давнюю проверку) её не
+        заменяет — иначе виденный долг снова пришёл бы как изменение."""
+        new = self._conn.execute(
+            "SELECT checked_at FROM turkey_provider_results WHERE id = ?", (provider_result_id,),
+        ).fetchone()
+        if new is None:
+            return
+        current = self._conn.execute(
+            "SELECT pr.checked_at FROM turkey_seen_provider_results s "
+            "JOIN turkey_provider_results pr ON pr.id = s.provider_result_id "
+            "WHERE s.telegram_user_id = ? AND s.plate = ? AND s.provider = ?",
+            (telegram_user_id, plate, provider),
+        ).fetchone()
+        if current is not None and datetime.fromisoformat(current[0]) >= datetime.fromisoformat(new[0]):
+            return
+        self._conn.execute(
+            "INSERT INTO turkey_seen_provider_results (telegram_user_id, plate, provider, provider_result_id) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(telegram_user_id, plate, provider) DO UPDATE SET "
+            "provider_result_id = excluded.provider_result_id, seen_at = CURRENT_TIMESTAMP",
+            (telegram_user_id, plate, provider, provider_result_id),
+        )
+        self._conn.commit()
+
     def get_latest_for_owner(
         self, *, plate: str, telegram_user_id: int,
     ) -> UnifiedCheckResult | None:
@@ -318,6 +418,9 @@ class TurkeyCheckRunRepository:
         упал, изменение всё равно считается показанным — это отдельная
         задача (надёжная доставка с повторами).
 
+        Плюс результат, который пользователь видел на экране без собственной
+        проверки провайдера (см. mark_seen) — берётся более новый из двух.
+
         Только чтение; схема/данные turkey_check_runs не меняются."""
         row = self._conn.execute(
             "SELECT pr.provider, pr.status, pr.debt_count, pr.principal_amount, pr.penalty_amount, "
@@ -334,7 +437,17 @@ class TurkeyCheckRunRepository:
                 provider,
             ),
         ).fetchone()
-        return self._row_to_provider_result(row) if row is not None else None
+        seen = self._conn.execute(
+            f"SELECT {_PROVIDER_RESULT_COLUMNS} FROM turkey_seen_provider_results s "
+            "JOIN turkey_provider_results pr ON pr.id = s.provider_result_id "
+            "WHERE s.telegram_user_id = ? AND s.plate = ? AND s.provider = ? AND pr.status != 'error'",
+            (telegram_user_id, plate, provider),
+        ).fetchone()
+        candidates = [self._row_to_provider_result(r) for r in (row, seen) if r is not None]
+        if not candidates:
+            return None
+        # max() берёт первый из равных — при равном времени остаётся собственный run.
+        return max(candidates, key=lambda result: result.checked_at)
 
     # ---- Точка отсчёта привязанного клиента (см. reader/turkey_bot/
     # client_links.py) — только чтение, по id строк turkey_provider_results ----
@@ -399,14 +512,13 @@ class TurkeyCheckRunRepository:
         успешного ответа этого провайдера.
 
         Для manager-статистики (см. reader/turkey_bot/
-        statistics_service.py::get_debt_rows, вызывается из trusted-путей):
-        результат собран по всем владельцам номера и не должен попадать в
-        self-service ответы обычного пользователя. Единственное исключение —
-        GİB в «🔎 Проверить сейчас» (reader/turkey_bot/conversation.py::
-        _saved_gib): с суточной очередью GİB проверяется один раз на номер,
-        и ручная проверка показывает последний успешный ответ GİB по номеру
-        с его датой — то же, что GİB отдаёт любому по этому номеру. Только
-        чтение."""
+        statistics_service.py::get_debt_rows, trusted-пути) и внутренних
+        расчётов без показа обычному пользователю (место номера в очереди
+        GİB, итог "🔄 Проверить авто с задолженностью"): результат собран по
+        всем владельцам номера и НИКОГДА не должен попадать в self-service
+        ответы обычного пользователя (сохранённый GİB в «🔎 Проверить
+        сейчас» — см. latest_successful_provider_result с фильтром по
+        пользователям). Только чтение."""
         last_attempt = self._conn.execute(
             _LATEST_PROVIDER_RESULT_FOR_PLATE_SQL.format(status_filter=""), (plate, provider),
         ).fetchone()
