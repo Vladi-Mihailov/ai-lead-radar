@@ -684,7 +684,7 @@ class ConversationController:
         if action == "monitor_off":
             return self._disable_monitoring(car, telegram_user_id=telegram_user_id)
         if action == "history":
-            return self._show_history(car)
+            return self._show_history(car, telegram_user_id=telegram_user_id)
         if action == "delete_prompt":
             return self._prompt_delete_car(car)
         if action == "delete_confirm":
@@ -728,7 +728,17 @@ class ConversationController:
             overall_status=result.overall_status.value, total_amount=result.total_amount,
         )
 
-        saved_gib = self._saved_gib(car.car_number) if self._gib_scheduled_only else None
+        saved_gib = None
+        if self._gib_scheduled_only:
+            saved = self._saved_gib(car.car_number, telegram_user_id=telegram_user_id)
+            if saved is not None:
+                result_id, saved_gib = saved
+                # Пользователь видит этот долг GİB — он входит в базу сравнения
+                # его мониторинга (как прежде результат его ручной проверки).
+                self._runs.mark_seen(
+                    telegram_user_id=telegram_user_id, plate=car.car_number, provider="gib",
+                    provider_result_id=result_id,
+                )
         has_debt = result.overall_status == OverallStatus.HAS_DEBT or (
             saved_gib is not None and saved_gib.result.status == ProviderStatus.HAS_DEBT
         )
@@ -740,13 +750,28 @@ class ConversationController:
             cta_buttons=cta, show_main_menu=True, back_to_car_id=car.id,
         )
 
-    def _saved_gib(self, plate: str) -> ProviderResultAt | None:
-        """Последний сохранённый УСПЕШНЫЙ результат GİB номера (любая проверка
-        номера — GİB проверяется один раз на номер, см. reader/turkey_bot/
-        monitoring/monitoring_service.py) — только чтение, без запроса к GİB.
-        Это ровно то, что GİB отдаёт любому по номеру, на момент проверки."""
-        _last_attempt, last_success = self._runs.get_latest_provider_results_for_plate(plate, "gib")
-        return last_success
+    def _visible_owner_ids(self, plate: str, *, telegram_user_id: int) -> tuple[int, ...] | None:
+        """Чьи сохранённые проверки номера видит пользователь: свои и якорей
+        его подтверждённых привязок (менеджер привязал его к этой машине).
+        None — все проверки номера (manager/trusted, как в 📊 Статистике).
+        Посторонний, просто добавивший номер, чужих проверок не видит."""
+        if self._is_trusted(telegram_user_id):
+            return None
+        owners = [telegram_user_id]
+        if self._client_links is not None:
+            owners.extend(
+                link.owner_telegram_user_id
+                for link in self._client_links.links.active_links_for_client(telegram_user_id, plate)
+            )
+        return tuple(owners)
+
+    def _saved_gib(self, plate: str, *, telegram_user_id: int) -> tuple[int, ProviderResultAt] | None:
+        """(id, результат) последнего сохранённого УСПЕШНОГО ответа GİB по
+        номеру среди проверок, которые пользователь вправе видеть (см.
+        _visible_owner_ids) — только чтение, без запроса к GİB."""
+        return self._runs.latest_successful_provider_result(
+            plate, "gib", telegram_user_ids=self._visible_owner_ids(plate, telegram_user_id=telegram_user_id),
+        )
 
     def _enable_monitoring(
         self, car: TurkeyUserCar, *, chat_id: int, telegram_user_id: int,
@@ -786,8 +811,15 @@ class ConversationController:
             self._client_links.set_client_muted(telegram_user_id=telegram_user_id, plate=car.car_number, muted=True)
         return self._render_car_card(car, telegram_user_id=telegram_user_id)
 
-    def _show_history(self, car: TurkeyUserCar) -> BotReply:
-        runs = self._runs.list_by_plate(car.car_number, limit=10)
+    def _show_history(self, car: TurkeyUserCar, *, telegram_user_id: int) -> BotReply:
+        """Только проверки, которые пользователь вправе видеть (см.
+        _visible_owner_ids): посторонний, добавивший тот же номер, не видит
+        чужих проверок, их дат и сумм."""
+        owners = self._visible_owner_ids(car.car_number, telegram_user_id=telegram_user_id)
+        if owners is None:
+            runs = self._runs.list_by_plate(car.car_number, limit=10)
+        else:
+            runs = self._runs.list_by_plate_for_users(car.car_number, owners, limit=10)
         messages = texts.format_history_messages(car.car_number, runs)
         return BotReply(
             text=messages[0], extra_texts=tuple(messages[1:]),
@@ -1541,11 +1573,14 @@ class ConversationController:
         gib_not_requested = (
             self._gib_scheduled_only and unified_result is not None and unified_result.provider_result("gib") is None
         )
+        saved = (
+            self._runs.latest_successful_provider_result(hit.car_number, "gib", telegram_user_ids=None)
+            if gib_not_requested else None
+        )
         return texts.format_search_block(
             owner_display=owner_display, car_number=hit.car_number,
             monitoring_active=monitoring_active, unified_result=unified_result,
-            gib_not_requested=gib_not_requested,
-            saved_gib=self._saved_gib(hit.car_number) if gib_not_requested else None,
+            gib_not_requested=gib_not_requested, saved_gib=saved[1] if saved is not None else None,
         )
 
     def _format_search_results_reply(self, query_type: str, query: str, page: int) -> BotReply:
