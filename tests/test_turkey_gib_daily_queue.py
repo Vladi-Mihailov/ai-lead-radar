@@ -250,6 +250,7 @@ class _Gib:
         self.answers = {plate: list(items) for plate, items in answers.items()}
         self.submits: list[str] = []
         self.factory_calls = 0
+        self.after_submit = {}  # plate -> callable, вызывается после отправки формы
 
     def factory(self):
         self.factory_calls += 1
@@ -268,6 +269,8 @@ class _GibProvider:
 
     async def submit(self, *, plate, image_id, captcha_code):
         self._gib.submits.append(plate)
+        if plate in self._gib.after_submit:
+            self._gib.after_submit[plate]()
         answers = self._gib.answers[plate]
         answer = answers.pop(0) if len(answers) > 1 else answers[0]
         if answer == "raise":
@@ -504,6 +507,73 @@ async def test_a_restart_does_not_recheck_plates_already_tried_today(tmp_path):
     assert fx.avrasya.submits[-2:] == [_PLATES[0], _PLATES[1]]  # Avrasya и KGM — как обычно
 
 
+async def test_a_pass_running_past_istanbul_midnight_stops_gib_and_leaves_the_next_budget(tmp_path):
+    """Review: проход, затянувшийся за 00:00 по Стамбулу, не продолжает GİB на
+    бюджет следующих суток — оставшиеся номера ждут следующего прохода."""
+    fx = _Fixture(tmp_path, {plate: [_NO_DEBT] for plate in _PLATES[:4]}, limit=10)
+    for index, plate in enumerate(_PLATES[:4]):
+        fx.subscribe(100 + index, plate)
+
+    def midnight():
+        fx.clock.now = datetime(2026, 11, 29, 21, 0, 30, tzinfo=timezone.utc)  # 00:00:30 Стамбула, 30.11
+
+    fx.gib.after_submit[_PLATES[1]] = midnight
+    await fx.run_day()
+    assert fx.gib.submits == _PLATES[:2]
+    assert fx.avrasya.submits == _PLATES[:4] and fx.kgm.submits == _PLATES[:4]
+    assert fx.budget.used_today() == 0  # бюджет 30.11 не тронут
+
+    fx.gib.after_submit.clear()
+    fx.clock.now = datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc)  # плановый проход 30.11
+    fx.gib.submits.clear()
+    await fx.run_day()
+    assert fx.gib.submits == [_PLATES[2], _PLATES[3], _PLATES[0], _PLATES[1]]
+    assert fx.budget.used_today() == 4
+
+
+async def test_a_failed_save_of_the_first_subscription_does_not_lose_the_gib_result(tmp_path):
+    """Review: сбой сохранения первой подписки номера — запрос GİB не
+    теряется: исход записан в очередь, вторая подписка получает результат."""
+    plate = _PLATES[0]
+    fx = _Fixture(tmp_path, {plate: [_borclar("3800.00")]})
+    fx.subscribe(101, plate)
+    fx.subscribe(102, plate)
+    fx.seed_gib(101, plate, Decimal("3000.00"), _DAY1 - timedelta(days=1))
+    fx.seed_gib(102, plate, Decimal("3000.00"), _DAY1 - timedelta(days=1))
+    original_save = fx.runs.save
+    calls = []
+
+    def flaky_save(result, **kwargs):
+        calls.append(kwargs["telegram_user_id"])
+        if len(calls) == 1:
+            raise RuntimeError("database is locked")
+        return original_save(result, **kwargs)
+
+    fx.runs.save = flaky_save
+    await fx.run_day()
+
+    assert fx.gib.submits == [plate] and fx.budget.used_today() == 1
+    (entry,) = fx.queue.entries([plate])
+    assert entry.failures_in_row == 0 and entry.last_attempt_day == "2026-11-29"
+    run = fx.runs.get_latest_for_owner(plate=plate, telegram_user_id=102)
+    assert run.provider_result("gib").total_amount == Decimal("3800.00")
+    assert [chat for chat, _text in fx.notifier.sent] == [102]
+
+
+async def test_a_queue_planning_failure_still_checks_avrasya_and_kgm_for_everyone(tmp_path):
+    fx = _Fixture(tmp_path, {plate: [_NO_DEBT] for plate in _PLATES[:3]})
+    for index, plate in enumerate(_PLATES[:3]):
+        fx.subscribe(100 + index, plate)
+
+    def broken_plan(*_args, **_kwargs):
+        raise RuntimeError("database is locked")
+
+    fx.queue.plan = broken_plan
+    await fx.run_day()
+    assert fx.gib.submits == [] and fx.budget.used_today() == 0
+    assert sorted(fx.avrasya.submits) == _PLATES[:3] and sorted(fx.kgm.submits) == _PLATES[:3]
+
+
 async def test_one_gib_request_per_plate_and_one_notification_per_subscriber(tmp_path):
     plate = _PLATES[0]
     fx = _Fixture(tmp_path, {plate: [_NO_DEBT]})
@@ -528,22 +598,25 @@ async def test_one_gib_request_per_plate_and_one_notification_per_subscriber(tmp
 
 
 async def test_a_failed_gib_check_is_not_retried_today_and_goes_first_tomorrow(tmp_path):
-    fx = _Fixture(tmp_path, {_PLATES[0]: [_REJECTED], _PLATES[1]: [_NO_DEBT], _PLATES[2]: [_NO_DEBT]}, limit=7)
+    fx = _Fixture(tmp_path, {_PLATES[0]: [_REJECTED], _PLATES[1]: [_borclar("3000.00")],
+                             _PLATES[2]: [_borclar("3000.00")]}, limit=7)
+    # Самая давняя успешная проверка — у BB, проблемная AA — вторая.
+    seeded = {_PLATES[0]: 4, _PLATES[1]: 5, _PLATES[2]: 3}
     for index, plate in enumerate(_PLATES[:3]):
         fx.subscribe(100 + index, plate)
-        fx.seed_gib(100 + index, plate, Decimal("3000.00"), _DAY1 - timedelta(days=5 - index))
-    fx.gib.answers[_PLATES[1]] = [_borclar("3000.00")]
-    fx.gib.answers[_PLATES[2]] = [_borclar("3000.00")]
+        fx.seed_gib(100 + index, plate, Decimal("3000.00"), _DAY1 - timedelta(days=seeded[plate]))
 
     await fx.run_day()
 
-    assert fx.gib.submits == [_PLATES[0]] * 5 + [_PLATES[1], _PLATES[2]]  # 5 попыток на машину, не 25
+    assert fx.gib.submits == [_PLATES[1]] + [_PLATES[0]] * 5 + [_PLATES[2]]  # 5 попыток на машину, не 25
     assert not fx.monitoring.has_due_retries(_DAY1 + timedelta(days=365))  # GİB не в +5-минутном повторе
     assert fx.notifier.sent == []
+    (entry,) = fx.queue.entries([_PLATES[0]])
+    assert entry.failures_in_row == 1 and entry.last_success_at == _DAY1 - timedelta(days=4)
 
     fx.next_day()
     await fx.run_day()
-    assert fx.gib.submits[0] == _PLATES[0]
+    assert fx.gib.submits[0] == _PLATES[0]  # ошибка — не успешная проверка: завтра первой
 
 
 async def test_a_new_car_joins_the_queue_without_an_immediate_request_and_goes_first(tmp_path):
@@ -568,6 +641,8 @@ async def test_budget_exhausted_mid_car_keeps_its_place(tmp_path):
     assert fx.gib.submits == [_PLATES[0], _PLATES[0]]
     _attempt, success = fx.runs.get_latest_provider_results_for_plate(_PLATES[0], "gib")
     assert success.result.total_amount == Decimal("3000.00") and fx.notifier.sent == []
+    (entry,) = fx.queue.entries([_PLATES[0]])
+    assert entry.failures_in_row == 0 and entry.last_attempt_day is None  # не ошибка машины
 
     fx.next_day()
     await fx.run_day()
@@ -680,7 +755,7 @@ def test_history_marks_checks_without_gib():
     run = UnifiedCheckResult(plate=_PLATE, started_at=at, finished_at=at, overall_status=OverallStatus.NO_DEBT,
                              total_amount=Decimal(0), providers=(kgm,))
     text = format_history_messages(_PLATE, [run])[0]
-    assert "задолженностей не найдено · GİB не запрашивался" in text
+    assert "без GİB (не запрашивался): задолженностей не найдено" in text
 
 
 # ---- Тестовый клон и разработческие скрипты не обращаются к GİB ----

@@ -231,22 +231,24 @@ class GibCheckQueue:
         self.ensure(plates, seed_last_success=seed_last_success)
         return order_queue(self.entries(plates), today=quota_day(now))
 
-    def record_success(self, plate: str, *, at: datetime) -> None:
+    def record_success(self, plate: str, *, at: datetime, day: str | None = None) -> None:
+        """day — стамбульские сутки прохода (по умолчанию — сутки at): попытка
+        относится к суткам, из чьего лимита она списана."""
         moment = at.astimezone(timezone.utc).isoformat()
         with self._conn:
             self._conn.execute(
                 "UPDATE turkey_gib_queue SET last_success_at = ?, last_attempt_at = ?, last_attempt_day = ?, "
                 "failures_in_row = 0, updated_at = CURRENT_TIMESTAMP WHERE plate = ?",
-                (moment, moment, quota_day(at), plate),
+                (moment, moment, day or quota_day(at), plate),
             )
 
-    def record_failure(self, plate: str, *, at: datetime) -> None:
+    def record_failure(self, plate: str, *, at: datetime, day: str | None = None) -> None:
         """Ошибка проверки — не успешная проверка: время успеха не меняется."""
         with self._conn:
             self._conn.execute(
                 "UPDATE turkey_gib_queue SET last_attempt_at = ?, last_attempt_day = ?, "
                 "failures_in_row = failures_in_row + 1, updated_at = CURRENT_TIMESTAMP WHERE plate = ?",
-                (at.astimezone(timezone.utc).isoformat(), quota_day(at), plate),
+                (at.astimezone(timezone.utc).isoformat(), day or quota_day(at), plate),
             )
 
     def close(self) -> None:

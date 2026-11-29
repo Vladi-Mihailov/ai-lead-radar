@@ -1238,7 +1238,7 @@ def _format_saved_gib_line(saved_gib: ProviderResultAt | None) -> str:
     name = _UNIFIED_PROVIDER_DISPLAY["gib"]
     if saved_gib is None:
         return f"{name} — ❔ сохранённых данных нет"
-    stamp = _format_saved_moment(saved_gib.finished_at)
+    stamp = _format_saved_moment(saved_gib.result.checked_at)
     if saved_gib.result.status == ProviderStatus.HAS_DEBT:
         return f"{name} — {_format_try_amount(saved_gib.result.total_amount)} (данные на {stamp})"
     return f"{name} — задолженностей нет (данные на {stamp})"
@@ -1252,7 +1252,7 @@ def _format_saved_gib_note(saved_gib: ProviderResultAt | None) -> str:
         )
     return (
         "ℹ️ GİB в этой проверке не запрашивался: показан последний сохранённый результат, "
-        f"последняя успешная проверка GİB — {_format_saved_moment(saved_gib.finished_at)}. "
+        f"последняя успешная проверка GİB — {_format_saved_moment(saved_gib.result.checked_at)}. "
         "Данные GİB не обновлялись в реальном времени."
     )
 
@@ -1312,7 +1312,7 @@ def format_unified_check_result(
         if saved_block is not None:
             name = _UNIFIED_PROVIDER_DISPLAY["gib"]
             detail_blocks.append(saved_block.replace(
-                name, f"{name} — данные на {_format_saved_moment(saved_gib.finished_at)}", 1,
+                name, f"{name} — данные на {_format_saved_moment(saved_gib.result.checked_at)}", 1,
             ))
     for provider_result in result.providers:
         block = _format_unified_provider_detail_block(provider_result)
@@ -1417,7 +1417,7 @@ def _format_history_line(run: UnifiedCheckResult) -> str:
     if run.provider_result("gib") is None:
         # Проверка без GİB (суточная очередь GİB, повтор Avrasya/KGM):
         # её итог не говорит ничего о штрафах GİB.
-        value += " · GİB не запрашивался"
+        value = f"без GİB (не запрашивался): {value}"
     return f"{stamp} — {value}"
 
 

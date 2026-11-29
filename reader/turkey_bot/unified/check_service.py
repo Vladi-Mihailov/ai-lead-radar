@@ -566,7 +566,10 @@ class UnifiedTurkeyCheckService:
                 if budget is not None and not budget.try_consume():
                     # Суточный лимит GİB исчерпан: попытка не делается вовсе
                     # (ERROR, не "долга нет"; сохранённые суммы не меняются).
-                    _log_attempt(plate, "gib", mode, attempt, max_attempts, "daily_quota")
+                    logger.info(
+                        "Turkey unified check attempt: provider=gib mode=%s attempt=%d/%d result=daily_quota",
+                        mode, attempt, max_attempts,
+                    )
                     return _error_result("gib", "daily_quota", checked_at=_now())
                 try:
                     challenge = await provider.start() if attempt == 1 else await provider.refresh_captcha()
