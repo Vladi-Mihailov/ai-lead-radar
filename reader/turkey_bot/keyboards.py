@@ -654,6 +654,50 @@ def debt_refresh_confirm_keyboard(car_count: int) -> list[list[Button]]:
     ]]
 
 
+# Листание ОДНОГО отчёта 📊 Статистика (см. reader/turkey_bot/debt_report.py
+# и ConversationController.handle_debt_report_page): report_id — случайный
+# код отчёта, страницы которого бот запомнил при формировании, поэтому
+# старый отчёт листается своими данными, а не текущими. report_id и page
+# публичны, НЕ доказательство авторизации — is_trusted() перепроверяется
+# на каждом нажатии.
+_DEBT_REPORT_PAGE_PREFIX = b"turkeydebtpg:"
+_DEBT_REPORT_ID_RE = re.compile(r"[0-9a-f]{8,16}")
+
+
+def encode_debt_report_page_callback(report_id: str, page: int) -> bytes:
+    return _DEBT_REPORT_PAGE_PREFIX + f"{report_id}:{page}".encode("ascii")
+
+
+def decode_debt_report_page_callback(data: bytes | None) -> tuple[str, int] | None:
+    if not data or not data.startswith(_DEBT_REPORT_PAGE_PREFIX):
+        return None
+    report_id, _, raw_page = data[len(_DEBT_REPORT_PAGE_PREFIX):].decode("ascii", "replace").partition(":")
+    if not _DEBT_REPORT_ID_RE.fullmatch(report_id) or not raw_page.isdigit():
+        return None
+    return report_id, int(raw_page)
+
+
+def debt_report_keyboard(
+    *, report_id: str, page: int | None, total_pages: int | None, refresh_button: bool,
+) -> list[list[Button]] | None:
+    """Клавиатура под отчётом статистики (тот же вид, что у Georgia-бота):
+    [◀️ Назад][N / M][Вперёд ▶️] — только если страниц больше одной; ниже
+    [🔄 Проверить авто с задолженностью], если проверка доступна. None —
+    кнопок нет."""
+    rows: list[list[Button]] = []
+    if total_pages is not None and total_pages > 1 and page is not None:
+        back_page = max(0, page - 1)
+        next_page = min(total_pages - 1, page + 1)
+        rows.append([
+            Button.inline("◀️ Назад", encode_debt_report_page_callback(report_id, back_page)),
+            Button.inline(f"{page + 1} / {total_pages}", encode_debt_report_page_callback(report_id, page)),
+            Button.inline("Вперёд ▶️", encode_debt_report_page_callback(report_id, next_page)),
+        ])
+    if refresh_button:
+        rows.append([Button.inline(DEBT_REFRESH_BUTTON_LABEL, _DEBT_REFRESH_PICK_CALLBACK)])
+    return rows or None
+
+
 
 # ---- 🔗 Привязки без менеджера (администратор) — id в callback_data публичны:
 # права администратора и одноразовый токен подтверждения проверяются в

@@ -202,11 +202,22 @@ def _debt_block(car_number: str, amount: str, *owner_lines: str) -> str:
     ])
 
 
+def _report_pages(fx, reply, telegram_user_id: int = _TRUSTED_ID) -> list[str]:
+    """Все страницы отчёта статистики (листание его же кнопками)."""
+    if reply.debt_list_total_pages is None:
+        return [reply.text]
+    return [
+        fx.controller.handle_debt_report_page(reply.debt_report_id, page, telegram_user_id=telegram_user_id).text
+        for page in range(reply.debt_list_total_pages)
+    ]
+
+
 async def _statistics_text(fx, telegram_user_id: int = _TRUSTED_ID) -> str:
     reply = await fx.controller.handle_text(
         texts.STATISTICS_LABEL, chat_id=telegram_user_id, telegram_user_id=telegram_user_id,
     )
-    return "\n".join((reply.text, *reply.extra_texts))
+    assert not reply.extra_texts  # одно сообщение с листанием, без хвоста сообщений
+    return "\n".join(_report_pages(fx, reply, telegram_user_id))
 
 
 async def test_debt_owner_shown_with_name_only(fx):
@@ -279,7 +290,7 @@ async def test_sums_order_and_totals_unchanged_with_owner_lines(fx):
     fx.save_run(telegram_user_id=2, plate="34BBB222", providers=_full_check(Decimal("1200.50")))
 
     reply = await fx.controller.handle_text(texts.STATISTICS_LABEL, chat_id=_TRUSTED_ID, telegram_user_id=_TRUSTED_ID)
-    debt_list = "\n".join(reply.extra_texts)
+    debt_list = reply.text.split("Общая сумма:", 1)[1]
 
     assert "Автомобилей: 2" in reply.text
     assert "Общая сумма: 1 500,50 ₺" in reply.text
@@ -298,10 +309,8 @@ async def test_owner_text_from_profile_cannot_inject_telegram_markdown(fx):
 
     reply = await fx.controller.handle_text(texts.STATISTICS_LABEL, chat_id=_TRUSTED_ID, telegram_user_id=_TRUSTED_ID)
 
-    for message in reply.extra_texts:
-        plain_text, entities = markdown.parse(message)
-        assert all(isinstance(entity, MessageEntityBold) for entity in entities)
-    plain_text, entities = markdown.parse("\n".join(reply.extra_texts))
+    plain_text, entities = markdown.parse(reply.text)
+    assert all(isinstance(entity, MessageEntityBold) for entity in entities)
     assert len(entities) == 1  # только буквы госномера ABC
     visible = plain_text.replace("​", "")
     assert "👤 Пользователь: **Мехмет** [Нажми](http://evil.example)" in visible
@@ -387,7 +396,7 @@ async def test_client_screens_never_show_other_owners_of_the_same_car(fx):
 # ---- Telegram message limit (см. задачу п.11) ----
 
 
-async def test_large_debt_list_splits_into_multiple_messages_without_truncation():
+async def test_large_debt_list_is_paged_in_one_message_without_truncation():
     fx = _Fixture()
     for i in range(500):
         fx.add_car(telegram_user_id=1000 + i, car_number=f"P{i:04d}AA01")
@@ -398,15 +407,16 @@ async def test_large_debt_list_splits_into_multiple_messages_without_truncation(
         )
 
     reply = await fx.controller.handle_text(texts.STATISTICS_LABEL, chat_id=_TRUSTED_ID, telegram_user_id=_TRUSTED_ID)
+    pages = _report_pages(fx, reply)
 
-    assert len(reply.extra_texts) > 1
-    for message in (reply.text, *reply.extra_texts):
-        assert len(message) <= 4096
-
-    full_text = "\n".join((reply.text, *reply.extra_texts))
+    assert not reply.extra_texts
+    assert reply.debt_list_total_pages == len(pages) == 100  # по 5 машин
+    for page in pages:
+        assert len(page) <= 3900  # одно сообщение Telegram, handlers его не режет
+        assert "Автомобилей: 500" in page  # сводка над списком на каждой странице
+    full_text = "\n".join(pages)
     for i in range(500):
-        assert format_plate_for_telegram(f"P{i:04d}AA01") in full_text  # никто не потерян/не обрезан
-    assert "Автомобилей: 500" in reply.text
+        assert full_text.count(format_plate_for_telegram(f"P{i:04d}AA01")) == 1  # никто не потерян и не повторён
 
 
 # ---- число неоплаченных штрафов в строке машины (задача "показывать по

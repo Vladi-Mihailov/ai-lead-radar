@@ -10,9 +10,9 @@ ConversationController перепроверяет заново на КАЖДОМ
 import logging
 
 from telethon import Button, TelegramClient, events
-from telethon.errors.rpcerrorlist import QueryIdInvalidError
+from telethon.errors.rpcerrorlist import MessageNotModifiedError, QueryIdInvalidError
 
-from reader.turkey_bot.conversation import BotReply, ConversationController
+from reader.turkey_bot.conversation import DEBT_REPORT_EXPIRED, BotReply, ConversationController
 from reader.turkey_bot.keyboards import (
     BACK_TO_MY_CARS_CALLBACK_DATA,
     CANCEL_CALLBACK_DATA,
@@ -32,6 +32,7 @@ from reader.turkey_bot.keyboards import (
     check_now_picker_keyboard,
     debt_refresh_button_keyboard,
     debt_refresh_confirm_keyboard,
+    debt_report_keyboard,
     decode_car_action_callback,
     decode_car_open_by_plate_callback,
     decode_car_open_callback,
@@ -42,6 +43,7 @@ from reader.turkey_bot.keyboards import (
     decode_debt_refresh_cancel_callback,
     decode_debt_refresh_confirm_callback,
     decode_debt_refresh_pick_callback,
+    decode_debt_report_page_callback,
     decode_help_callback,
     decode_manager_car_open_callback,
     decode_manager_car_toggle_callback,
@@ -63,7 +65,13 @@ from reader.turkey_bot.keyboards import (
 from reader.turkey_bot.known_users_repository import TurkeyBotKnownUsersRepository
 from reader.protocol_support.service import ProtocolSupportService
 from reader.protocol_support.telethon_gateway import handle_private_support
-from reader.turkey_bot.texts import BACK_LABEL, MAIN_MENU_TEXT, UNKNOWN_BUTTON_TEXT
+from reader.turkey_bot.texts import (
+    BACK_LABEL,
+    DEBT_REFRESH_STARTED_TEXT,
+    DEBT_REPORT_EXPIRED_TEXT,
+    MAIN_MENU_TEXT,
+    UNKNOWN_BUTTON_TEXT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -353,7 +361,10 @@ def register(
         if decode_debt_refresh_pick_callback(event.data):
             reply = controller.handle_debt_refresh_pick(telegram_user_id=event.sender_id)
             await event.answer()
-            await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=True)
+            # Подтверждение — отдельным сообщением: отчёт статистики, под
+            # которым нажата кнопка, остаётся в чате, чтобы сравнить его с
+            # отчётом после проверки (как у Georgia-бота).
+            await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=False)
             return
 
         if decode_debt_refresh_confirm_callback(event.data):
@@ -365,12 +376,39 @@ def register(
             # ждать этого перед снятием спиннера кнопки означало бы риск
             # "зависшего" индикатора загрузки у менеджера.
             await event.answer()
+            if is_trusted:
+                # Кнопки подтверждения снимаются сразу: повторное нажатие ✅
+                # на этом сообщении — и во время проверки, и после неё —
+                # вторую массовую проверку не запустит (во время проверки её
+                # и так не даёт TurkeyDebtRefreshService). Итог придёт
+                # отдельным сообщением — новым отчётом статистики.
+                try:
+                    await event.edit(DEBT_REFRESH_STARTED_TEXT, buttons=None)
+                except MessageNotModifiedError:
+                    pass
+                except Exception:
+                    logger.warning("Turkey debt refresh: не удалось снять кнопки подтверждения", exc_info=True)
             reply = await controller.handle_debt_refresh_confirm(telegram_user_id=event.sender_id)
             await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=False)
             return
 
         if decode_debt_refresh_cancel_callback(event.data):
             reply = controller.handle_debt_refresh_cancel(telegram_user_id=event.sender_id)
+            await event.answer()
+            await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=True)
+            return
+
+        debt_report_page = decode_debt_report_page_callback(event.data)
+        if debt_report_page is not None:
+            report_id, page = debt_report_page
+            reply = controller.handle_debt_report_page(report_id, page, telegram_user_id=event.sender_id)
+            if reply is None:
+                await event.answer(UNKNOWN_BUTTON_TEXT, alert=True)
+                return
+            if reply is DEBT_REPORT_EXPIRED:
+                # Отчёт уже не листается — сообщение остаётся как есть.
+                await event.answer(DEBT_REPORT_EXPIRED_TEXT, alert=True)
+                return
             await event.answer()
             await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=True)
             return
@@ -406,8 +444,9 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
     my_cars/check-picker > manager_cars_page_options > manager_car_detail_page >
     car_delete_confirm > car_card > check_now_confirmation > cta_buttons
     (+ back_to_car_id, если задан) > back_to_car_id (один) >
-    show_georgian_bot_link > help_keyboard > show_main_menu (если нет
-    extra_texts). manager_cars_page_options/manager_car_detail_page — см.
+    show_georgian_bot_link > help_keyboard > отчёт статистики (листание +
+    🔄, см. debt_report_keyboard) > подтверждение проверки > 🔄 >
+    show_main_menu (если нет extra_texts). manager_cars_page_options/manager_car_detail_page — см.
     задачу "Реализуем manager/trusted 'Мои автомобили' для Turkey bot" —
     ОТДЕЛЬНЫЕ поля от my_cars выше, никогда не заданы одновременно с ним
     (см. ConversationController: self-service и manager — разные ветки
@@ -480,6 +519,13 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
         return help_menu_keyboard()
     if reply.help_keyboard == "section":
         return help_section_keyboard()
+    if reply.debt_report_id is not None and not has_extra:
+        report_buttons = debt_report_keyboard(
+            report_id=reply.debt_report_id, page=reply.debt_list_page, total_pages=reply.debt_list_total_pages,
+            refresh_button=reply.debt_refresh_available,
+        )
+        if report_buttons is not None:
+            return report_buttons
     if reply.debt_refresh_confirm_car_count is not None:
         return debt_refresh_confirm_keyboard(reply.debt_refresh_confirm_car_count)
     if reply.debt_refresh_available and not has_extra:
@@ -571,6 +617,11 @@ async def _send_reply(
     if prefer_edit:
         try:
             await event.edit(main_chunks[0], buttons=first_buttons if main_last_index == 0 else None)
+            send_from = 1
+        except MessageNotModifiedError:
+            # Сообщение уже показывает ровно этот текст и кнопки (например,
+            # кнопка текущей страницы «2 / 5» или «◀️ Назад» на первой
+            # странице) — копия новым сообщением не нужна.
             send_from = 1
         except Exception:
             # Как и у event.respond ниже — редактирование могло стать
