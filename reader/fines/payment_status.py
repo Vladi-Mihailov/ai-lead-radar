@@ -1015,9 +1015,10 @@ class FineStatusTracker:
             self._repository.record_full_check_time(car_number, now)
             return summary
 
-        # last_listed_at хранится с точностью до секунды — сравниваем так же
-        # (листинг в ту же секунду, что и запрос ответа, считается более новым).
-        answered = _as_naive_utc(answered_at).replace(microsecond=0) if answered_at is not None else None
+        # last_listed_at хранится с точностью до секунды: листинг в ту же
+        # секунду, но после запроса ответа, сюда не попадает (известный
+        # остаток, доли секунды).
+        answered = _as_naive_utc(answered_at) if answered_at is not None else None
         for status in self._repository.list_for_car(car_number, include_gone=False):
             if status.protocol_no in listed:
                 continue
