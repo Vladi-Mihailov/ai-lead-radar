@@ -227,3 +227,17 @@ def test_backfill_skips_a_receipt_found_again_after_it_was_read(db):
     )
     assert db.tracker.get(status.id).presence == PRESENCE_LISTED
     assert db.tracker.get(status.id).payment_status == PAYMENT_UNPAID
+
+
+def test_guard_rejects_a_changed_presence_even_with_the_same_last_listing(db):
+    status = db.tracker.get(db.ids["unverified_absent"])
+
+    assert not db.repository.mark_paid_by_absence(
+        status.id, absent_at=_NOW, at=_NOW, note="x", details="{}",
+        expected_presence=PRESENCE_LISTED, expected_last_listed_at=status.last_listed_at,
+    )
+    assert db.tracker.get(status.id).payment_status == PAYMENT_UNPAID
+    assert db.repository.mark_paid_by_absence(
+        status.id, absent_at=_NOW, at=_NOW, note="x", details="{}",
+        expected_presence=status.presence, expected_last_listed_at=status.last_listed_at,
+    )
