@@ -194,3 +194,17 @@ def test_absence_mark_never_overwrites_a_paid_receipt_or_repeats_its_event(db):
     assert not db.repository.mark_paid_by_absence(listed_id, absent_at=_NOW, at=_NOW, note="y", details="{}")
     assert [e["event"] for e in db.tracker.events(listed_id)] == ["listed", "paid_absent"]
     assert db.tracker.get(listed_id).payment_note == "x"
+
+
+def test_revert_touches_only_receipts_paid_by_absence(db):
+    manager_id = db.ids["manager_paid"]
+    assert not db.repository.revert_absence_payment(manager_id, at=_NOW, source="check")
+    assert db.tracker.get(manager_id).payment_status == PAYMENT_PAID
+
+    db.tracker.backfill_absence_payments(presences=("missing",), execute=True, at=_NOW)
+    paid_id = db.ids["missing"]
+    assert db.repository.revert_absence_payment(paid_id, at=_NOW, source="feed")
+    assert not db.repository.revert_absence_payment(paid_id, at=_NOW, source="feed")  # второй раз — ничего
+    status = db.tracker.get(paid_id)
+    assert (status.payment_status, status.payment_source, status.payment_note) == (PAYMENT_UNPAID, "feed", None)
+    assert [e["event"] for e in db.tracker.events(paid_id)][-2:] == ["paid_absent", "absence_payment_reverted"]
