@@ -1629,6 +1629,10 @@ class ConversationController:
                 continue
             rows.append((car_number, snapshot, breakdown))
             totals = totals.add(breakdown)
+        # «🟢 Оплачено» в итогах — и квитанции, которых уже нет в базе
+        # полиции (в т.ч. оплаченные по правилу «нет в полной проверке»):
+        # в список машин они не попадают, долга в нём не меняют.
+        totals = totals.add(self._fine_status.gone_paid_breakdown())
         rows.sort(key=lambda row: (
             -(row[2].unpaid_amount + row[2].needs_review_amount), -row[2].paid_amount, row[0],
         ))

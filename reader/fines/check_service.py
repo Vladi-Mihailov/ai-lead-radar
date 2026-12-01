@@ -349,7 +349,7 @@ class FineCheckService:
             return self._suppressed_result()
 
         try:
-            search_result, zero_confirmed = await self._fetch_trusted(task.car_number, [task])
+            search_result, zero_confirmed, contradicted = await self._fetch_trusted(task.car_number, [task])
         except FineProviderError as exc:
             # Ошибка первого ИЛИ подтверждающего запроса — предыдущее
             # достоверное состояние (last_successful_*) остаётся
@@ -361,7 +361,9 @@ class FineCheckService:
         # (перевод/detected_fines), см. _persist_snapshot.
         self._persist_snapshot(task, records)
         result = await self._finalize(task, records, started_at)
-        self._track_full_check(task.car_number, search_result, zero_confirmed=zero_confirmed)
+        self._track_full_check(
+            task.car_number, search_result, zero_confirmed=zero_confirmed, contradicted=contradicted,
+        )
         return result
 
     async def check_plate_for_tasks(
@@ -421,7 +423,7 @@ class FineCheckService:
         # и уведомлений — новый штраф уходит оператору ровно по задачам из
         # tasks. Они же — свидетельство долга для false-zero guard.
         try:
-            search_result, zero_confirmed = await self._fetch_trusted(
+            search_result, zero_confirmed, contradicted = await self._fetch_trusted(
                 car_number, [*tasks, *snapshot_only_tasks], refresh_page=refresh_page,
             )
         except FineProviderError as exc:
@@ -439,7 +441,7 @@ class FineCheckService:
             for task in tasks
         }
         # Статусы — ОДИН раз на физический номер (одна внешняя проверка).
-        self._track_full_check(car_number, search_result, zero_confirmed=zero_confirmed)
+        self._track_full_check(car_number, search_result, zero_confirmed=zero_confirmed, contradicted=contradicted)
         return results
 
     async def check_plate_readonly(self, car_number: str) -> OneOffCheckResult:
@@ -518,7 +520,7 @@ class FineCheckService:
 
     async def _fetch_trusted(
         self, car_number: str, tasks: list[FineMonitoringTask], *, refresh_page: bool = False,
-    ) -> tuple[ProviderSearchResult, bool]:
+    ) -> tuple[ProviderSearchResult, bool, bool]:
         """Единственная реализация false-zero guard для check_task() и
         check_plate_for_tasks(): запрос к provider и, если результат —
         подозрительный ноль (см. _zero_needs_confirmation), ОДИН
@@ -527,7 +529,9 @@ class FineCheckService:
         поднимается — вызывающий код записывает error, НЕ трогая
         last_successful_*. Возвращает (весь ответ последнего запроса —
         records + count/дата обновления базы, см. ProviderSearchResult;
-        подтверждён ли пустой ответ повторным запросом). Квитанции номера,
+        подтверждён ли пустой ответ повторным запросом; опроверг ли повторный
+        запрос пустой ответ — тогда ответ недостоверен для отсутствия
+        квитанций, см. _track_full_check). Квитанции номера,
         ещё не признанные исчезнувшими (статусы оплаты), — тоже
         свидетельство долга: снимок задачи может быть нулевым (feed не
         обновляет снимок, а первый принятый пустой ответ обнуляет его),
@@ -553,7 +557,7 @@ class FineCheckService:
             "Georgia fine check plate=%s result_count=%d total=%s zero_confirmation=%s",
             car_number, len(records), _format_amount(total), confirmation,
         )
-        return search_result, confirmation and not records
+        return search_result, confirmation and not records, confirmation and bool(records)
 
     def _has_listed_receipts(self, car_number: str) -> bool:
         if self._status_tracker is None:
@@ -639,6 +643,7 @@ class FineCheckService:
 
     def _track_full_check(
         self, car_number: str, search_result: ProviderSearchResult, *, zero_confirmed: bool,
+        contradicted: bool = False,
     ) -> None:
         """Статусы оплаты после успешной полной проверки (см.
         reader/fines/payment_status.py). Это дополнительный слой поверх уже
@@ -652,9 +657,17 @@ class FineCheckService:
                 "absent receipts are not treated as gone",
                 search_result.reported_count, len(search_result.records),
             )
+        elif contradicted:
+            # Первый ответ был пустым, повторный нашёл штрафы: источник только
+            # что противоречил сам себе — найденные отмечаются, отсутствующие
+            # оплаченными по правилу отсутствия не считаются.
+            logger.warning(
+                "Georgia fine check: an empty answer was contradicted by the confirmation — "
+                "absent receipts are not treated as paid",
+            )
         try:
             self._status_tracker.record_full_check(
-                car_number, search_result.records, complete=search_result.complete,
+                car_number, search_result.records, complete=search_result.complete and not contradicted,
                 empty_confirmed=zero_confirmed,
             )
             if search_result.source_updated_on is not None:

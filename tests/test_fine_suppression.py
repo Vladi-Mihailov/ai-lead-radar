@@ -215,8 +215,8 @@ def test_canary_amount_never_appears_in_check_now_result_text():
 
     assert str(_CANARY_AMOUNT) not in text
     assert "98765" not in text
-    # Не должно быть лжи "штрафов не найдено".
-    assert "не найдено" not in text
+    # Не должно быть лжи "неоплаченных штрафов нет".
+    assert "не найдено" not in text and "неоплаченных штрафов нет" not in text
 
 
 def test_canary_amount_never_appears_in_search_money_line_when_check_failed():

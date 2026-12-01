@@ -674,7 +674,7 @@ async def test_plate_sent_again_during_running_check_hits_guard_not_add_car(tmp_
 
         provider.gate.set()
         result = await running
-        assert "штрафов не найдено" in result.text
+        assert "неоплаченных штрафов нет." in result.text
         assert provider.calls == [_PLATE, _PLATE]  # запрос + подтверждение, без третьего
         assert fx.conversation_state_repository.get(_TRUSTED_ID) is None
     finally:
@@ -735,7 +735,7 @@ async def test_one_off_error_says_check_not_performed_and_keeps_buttons(tmp_path
         reply = await fx.controller.handle_trusted_one_off_check(_PLATE, telegram_user_id=_TRUSTED_ID)
 
         assert reply.text.startswith("❌ Проверка не выполнена")
-        assert "штрафов не найдено" not in reply.text
+        assert "неоплаченных штрафов нет." not in reply.text
         assert _labels(reply) == [texts.TRUSTED_ONE_OFF_ANOTHER_LABEL, texts.TRUSTED_ONE_OFF_ADD_LABEL]
     finally:
         fx.close()
@@ -756,7 +756,7 @@ async def test_one_off_for_denylisted_plate_looks_like_no_fines(tmp_path):
     try:
         reply = await fx.controller.handle_trusted_one_off_check(_DENYLISTED_PLATE, telegram_user_id=_TRUSTED_ID)
 
-        assert "штрафов не найдено" in reply.text
+        assert "неоплаченных штрафов нет." in reply.text
         assert fx.provider.calls == []
     finally:
         fx.close()
@@ -903,7 +903,7 @@ async def test_one_off_choice_button_acks_shows_hourglass_and_edits_result(tmp_p
         await pending
 
         assert [call[0] for call in event.calls] == ["answer", "respond", "message_edit"]
-        assert "штрафов не найдено" in event.calls[2][1]
+        assert "неоплаченных штрафов нет." in event.calls[2][1]
     finally:
         fx.close()
 

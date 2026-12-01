@@ -90,12 +90,53 @@ receipt number (not by monitoring task). It has two independent dimensions:
 | | meaning |
 |---|---|
 | `payment_status = unpaid` | 🔴 Не оплачен (default) |
-| `payment_status = paid` | 🟢 Оплачен — a manager confirmed it with a receipt or an explicit official message |
+| `payment_status = paid` | 🟢 Оплачен — a manager confirmed it with a receipt or an explicit official message, or (`payment_source = absent_in_complete_police_ge_check`) the receipt was absent from a reliable complete police.ge check |
 | `payment_status = needs_review` | 🟡 Оплата требует проверки — payment failed for an unknown reason |
 | `presence = listed` | in the last successful full check |
-| `presence = missing` | absent once, waiting for confirmation (keeps its status and stays in debt) |
-| `presence = gone` | ⚪ Больше не отображается в базе полиции — absent in two successful full checks at least `fine_disappearance_min_gap_hours` apart |
-| `presence = unverified` | ⏳ Ждёт повторной проверки police.ge — a receipt from history that was absent from police.ge's last answer *before* this change; see "First start" |
+| `presence = missing` | a 🟢 receipt absent once, waiting for confirmation |
+| `presence = gone` | not in police.ge any more: 🟢 if paid, otherwise ⚪ Больше не отображается в базе полиции |
+| `presence = unverified` | ⏳ a receipt from history that was absent from police.ge's last answer *before* the statuses; see "First start" |
+
+### Rule since 01.12.2026: absent from a complete check = paid
+
+Owner decision: a previously detected receipt that is not paid (🔴, 🟡 or
+⏳) and is absent from a successful complete police.ge check becomes 🟢 at
+once, with `payment_source = absent_in_complete_police_ge_check`, and its
+presence becomes `gone`. A second absence 12 h later is no longer needed.
+
+- **Reliable answers only.** An error, a circuit-breaker read from the
+  database, an incomplete answer (`count` ≠ number of records) and an empty
+  answer that the second request did not confirm change nothing. An empty
+  answer contradicted by the confirmation request (it found fines) is not
+  trusted either: the found receipts are recorded, the absent ones stay as
+  they are.
+- **History.** The status row keeps the amount and the last time police.ge
+  listed the receipt. The 🧾 screen shows «🟢 Оплачен · нет в полной проверке
+  police.ge DD.MM.YYYY» and the basis «по данным police.ge, не банковское
+  подтверждение». The `paid_absent` event stores, as JSON: the original
+  amount, the last amount to pay (Georgian Card, not below the original),
+  the last listing, the time of the check and the previous status.
+- **Reappearance.** If a check or the feed finds such a receipt again, it is
+  🔴 again (`absence_payment_reverted`). Receipts marked 🟢 by a receipt, the
+  payment page or a manager keep the old lifecycle (`missing`, then ⚪ after
+  `fine_disappearance_min_gap_hours`) and are never reverted.
+- **Notifications.** There are no "fine paid" messages at all, so nothing is
+  sent; new-fine and amount-increase messages are unchanged.
+- **Statistics.** The car list and «🔴 Неоплачено» lose the receipt. The
+  header «🟢 Оплачено» also counts 🟢 receipts that are no longer in police.ge.
+- **Check frequency.** A plate whose receipt was paid by absence is not
+  followed up in the evening re-check.
+
+**Closing the ⏳ backlog:**
+- `scripts/georgia_absence_paid_backfill.py` (dry-run by default, `--only
+  unverified|missing|gone`, `--execute`) applies the rule to receipts already
+  absent from a reliable complete check before 01.12. It makes no requests
+  and is idempotent.
+- `fine_monitor.daily_recheck_unverified_backlog: true` adds ⏳ plates
+  without a new complete check to the evening re-check. They take only the
+  places left free within `daily_recheck_max_plates` after the debt plates,
+  only plates with an active monitoring task are taken, and one successful
+  check takes a plate out of the queue.
 
 Rules:
 
@@ -108,9 +149,9 @@ Rules:
   (the false-zero guard). That guard now always fires for a plate that still
   has non-⚪ receipts, even when the task's saved total is 0. So a ⚪ that
   rests on empty results takes four empty answers on two different days.
-- A plate stays in the evening re-check for 3 days after a receipt went ⚪.
-  If the receipt shows up again it returns to its previous status, without a
-  "new fine" message.
+- A plate stays in the evening re-check for 3 days after a 🟢 receipt of a
+  manager went ⚪. If the receipt shows up again it returns to its previous
+  status, without a "new fine" message.
 - Every change is written to `georgia_fine_status_events`: what changed, the
   source, the manager's Telegram id and the reason.
 

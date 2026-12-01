@@ -109,7 +109,7 @@ async def test_unsuppressed_transient_zero_with_previous_positive_is_confirmed(f
     text = await _check_now_text(fx, _NORMAL)
 
     assert fx.provider.requested_plates == [_NORMAL, _NORMAL]  # подтверждающий запрос
-    assert "штрафов не найдено" not in text
+    assert "неоплаченных штрафов нет." not in text
     assert fx.tasks.get(task.id).last_successful_total_amount == 150.0
 
 

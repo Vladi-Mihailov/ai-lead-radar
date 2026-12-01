@@ -187,7 +187,7 @@ def test_turn_off_success_text_does_not_imply_fines_are_deleted():
 
 def test_no_fines_found_wording():
     text = format_no_fines_found("O127PX62")
-    assert "штрафов не найдено" in text
+    assert "неоплаченных штрафов нет." in text
     assert "неоплаченных" in text
     assert "мониторинг" not in text.lower()
     for banned in ("старые штрафы", "история штрафов", "штрафы за прошлый период"):

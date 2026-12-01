@@ -125,7 +125,7 @@ async def test_p099xo36_race_manual_check_during_slow_first_check_keeps_positive
     assert len(fx.provider.requested_plates) == 3          # guard сделал подтверждающий запрос
     assert fx.sleep_log.calls == [fx.service._zero_confirmation_delay_seconds]
     assert manual.status == "ok" and len(manual.current_fines) == 12
-    assert "штрафов не найдено" not in texts.format_check_now_result(outcome)
+    assert "неоплаченных штрафов нет." not in texts.format_check_now_result(outcome)
     assert fx.snapshot(task) == (750.0, "ok")
 
     translator.release.set()

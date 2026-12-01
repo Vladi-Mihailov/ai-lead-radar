@@ -1302,7 +1302,7 @@ async def test_check_now_lists_own_car_and_returns_result(fx):
     result_reply = await fx.controller.handle_check_now_choice(subscription_id, telegram_user_id=1)
     assert result_reply is not None
     assert format_plate_for_telegram("M295YB196") in result_reply.text
-    assert "штрафов не найдено" in result_reply.text
+    assert "неоплаченных штрафов нет." in result_reply.text
     assert "новых штрафов нет" not in result_reply.text
     assert result_reply.cta_buttons is None  # штрафов нет — CTA нечего показывать
 
@@ -1421,7 +1421,7 @@ async def test_check_now_choice_runs_live_check_for_legacy_expired_subscription(
     reply = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=1)
 
     assert reply is not None
-    assert "штрафов не найдено" in reply.text
+    assert "неоплаченных штрафов нет." in reply.text
     assert "Срок" not in reply.text
     assert (_today() - timedelta(days=30)).strftime("%d.%m.%Y") not in reply.text
     # Проверка мониторинг не включает.
@@ -1444,7 +1444,7 @@ async def test_check_now_choice_still_does_immediate_check_for_stopped_not_expir
     reply = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=1)
 
     assert reply is not None
-    assert "штрафов не найдено" in reply.text
+    assert "неоплаченных штрафов нет." in reply.text
 
 
 async def test_my_car_check_now_once_performs_real_live_check(tmp_path):
@@ -1588,7 +1588,7 @@ async def test_check_now_shows_existing_fine_found_by_earlier_check(tmp_path):
         reply = await fixture.controller.handle_check_now_choice(subscription.id, telegram_user_id=1)
 
         assert "новых штрафов нет" not in reply.text
-        assert "штрафов не найдено" not in reply.text
+        assert "неоплаченных штрафов нет." not in reply.text
         assert "🚨 Обнаружен штраф" in reply.text
         assert f"🚗 Автомобиль: {format_plate_for_telegram('M295YB196')}" in reply.text
         assert "📄 Штраф №: AB123456" in reply.text
@@ -2427,7 +2427,7 @@ async def test_trusted_check_now_works_for_task_without_subscription(trusted_fx)
     )
 
     assert format_plate_for_telegram("E911EE95") in check_reply.text
-    assert "штрафов не найдено" in check_reply.text
+    assert "неоплаченных штрафов нет." in check_reply.text
     assert trusted_fx.subscription_repository.list_by_user(_TRUSTED_ID) == []
     # Диалог завершён — state очищен.
     assert trusted_fx.conversation_state_repository.get(_TRUSTED_ID) is None
@@ -2504,7 +2504,7 @@ async def test_trusted_check_now_unknown_plate_starts_one_off_check_without_crea
         "E911EE95", telegram_user_id=_TRUSTED_ID, chat_id=_TRUSTED_ID,
     )
 
-    assert "штрафов не найдено" in result.text
+    assert "неоплаченных штрафов нет." in result.text
     assert texts.ONE_OFF_CHECK_NOT_SAVED_LINE in result.text
     assert [label for row in result.inline_buttons for label, _ in row] == [
         texts.TRUSTED_ONE_OFF_ANOTHER_LABEL, texts.TRUSTED_ONE_OFF_ADD_LABEL,
@@ -2538,7 +2538,7 @@ async def test_trusted_check_now_expired_task_plate_gets_one_off_check_with_resu
     )
 
     expired_on = today - timedelta(days=30)
-    assert "штрафов не найдено" in result.text
+    assert "неоплаченных штрафов нет." in result.text
     assert result.text.endswith(texts.MONITORING_STILL_OFF_LINE)
     assert expired_on.strftime("%d.%m.%Y") not in result.text
     [[resume], [another]] = result.inline_buttons
@@ -2744,7 +2744,7 @@ async def test_trusted_check_now_once_works_for_stopped_task(trusted_fx):
 
     reply = await trusted_fx.controller.handle_trusted_check_now_once(task_id, telegram_user_id=_TRUSTED_ID)
 
-    assert "штрафов не найдено" in reply.text
+    assert "неоплаченных штрафов нет." in reply.text
 
 
 async def test_trusted_check_now_once_does_not_change_status_or_dates(trusted_fx):

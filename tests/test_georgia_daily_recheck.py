@@ -385,21 +385,26 @@ async def test_all_fines_paid_empty_answers_are_confirmed_and_followed_up(fx):
     assert "AA111BB" not in fx.make_service().select_plates()
 
 
-async def test_false_gone_returns_when_found_again(fx):
+async def test_receipt_paid_by_absence_is_not_rechecked_on_the_next_nights(fx):
+    """Одной достоверной полной проверки достаточно: номер, чей штраф
+    оплачен по правилу отсутствия, вечером больше не проверяется (лишних
+    запросов к police.ge нет), уведомлений нет."""
     fx.car_with_fines("AA111BB", "GE1")
     status_id = fx.tracker.statuses_by_protocol("AA111BB")["GE1"].id
     fx.provider.records["AA111BB"] = []
     await fx.service.tick()
-    fx.clock.now += timedelta(days=1)
-    await fx.make_service().tick()
-    assert fx.tracker.get(status_id).presence == PRESENCE_GONE
+    status = fx.tracker.get(status_id)
+    assert (status.presence, status.payment_status) == (PRESENCE_GONE, "paid")
+    calls_after_first_night = len(fx.provider.calls)
 
-    fx.provider.records["AA111BB"] = [_record("AA111BB", "GE1")]  # снова в базе полиции
-    fx.clock.now += timedelta(days=1)
-    await fx.make_service().tick()
+    for _ in range(3):
+        fx.clock.now += timedelta(days=1)
+        service = fx.make_service()
+        assert "AA111BB" not in service.select_plates()
+        await service.tick()
 
-    assert fx.tracker.get(status_id).presence == "listed"
-    assert fx.fines.list_pending_notifications() == []  # не "новый штраф"
+    assert len(fx.provider.calls) == calls_after_first_night
+    assert fx.fines.list_pending_notifications() == []
 
 
 async def test_yesterdays_failures_go_to_the_end_of_the_queue(fx):
@@ -584,9 +589,12 @@ async def test_debt_scope_cap_takes_the_least_recently_checked_debt_plates(tmp_p
     fixture.close()
 
 
-async def test_debt_scope_keeps_the_follow_up_of_receipts_that_went_gone(tmp_path):
+async def test_debt_scope_keeps_the_follow_up_of_manager_paid_receipts_that_went_gone(tmp_path):
     fixture = _Fixture(tmp_path, scope="debt")
     fixture.car_with_fines("AA111BB", "GE1")
+    fixture.tracker.mark_paid(
+        fixture.tracker.statuses_by_protocol("AA111BB")["GE1"].id, actor_user_id=1, note="TBC 1",
+    )
     fixture.provider.records["AA111BB"] = []
     await fixture.service.tick()
     fixture.clock.now += timedelta(days=1)
@@ -738,3 +746,95 @@ async def test_unknown_scope_is_rejected(fx):
     with pytest.raises(ValueError):
         DailyRecheckService(fx.repository, fx.tasks, fx.check_service, fx.tracker, gate=fx.gate, tz=_TBILISI,
                             scope="everything")
+
+
+# ---- ⏳ без новой полной проверки (правило «нет в полной проверке — оплачен») ----
+
+
+def _make_unverified(fixture, car: str, *, missing_since: str | None = None) -> None:
+    """Квитанции номера — ⏳, как после перехода на статусы: в последней
+    проверке до него их уже не было, поэтому её снимок суммы — 0 (иначе
+    номер был бы в долге по снимку)."""
+    fixture.status_repository._conn.execute(
+        "UPDATE georgia_fine_status SET presence = 'unverified', missing_since = ? WHERE car_number = ?",
+        (missing_since, car),
+    )
+    fixture.status_repository._conn.commit()
+    fixture.tasks._conn.execute(
+        "UPDATE fine_monitoring_tasks SET last_successful_total_amount = 0 WHERE car_number = ?", (car,),
+    )
+    fixture.tasks._conn.commit()
+
+
+def _backlog_fixture(tmp_path, **kwargs):
+    fixture = _Fixture(tmp_path, scope="debt", **kwargs)
+    fixture.car_with_fines("DEBT1", "D1", checked_at="2026-11-10 10:00:00")
+    fixture.car_with_fines("DEBT2", "D2", checked_at="2026-11-11 10:00:00")
+    for index, car in enumerate(["HIST1", "HIST2", "HIST3"]):
+        fixture.car_with_fines(car, f"H{index}A", f"H{index}B", checked_at=f"2026-10-0{index + 1} 10:00:00")
+        _make_unverified(fixture, car)
+    fixture.car_with_fines("HISTOFF", "HOA", checked_at="2026-09-01 10:00:00", status="stopped")
+    _make_unverified(fixture, "HISTOFF")
+    fixture.car_with_fines("HISTSEEN", "HSA", checked_at="2026-09-02 10:00:00")
+    _make_unverified(fixture, "HISTSEEN", missing_since="2026-11-17 10:00:00")
+    return fixture
+
+
+async def test_unverified_backlog_is_off_by_default(tmp_path):
+    fixture = _backlog_fixture(tmp_path, max_plates=10)
+
+    assert fixture.make_service().select_plates() == ["DEBT1", "DEBT2"]
+    fixture.close()
+
+
+async def test_unverified_backlog_uses_only_free_slots_after_the_debt_plates(tmp_path):
+    fixture = _backlog_fixture(tmp_path, max_plates=3, unverified_backlog=True)
+
+    plates = fixture.make_service().select_plates()
+
+    # машины с долгом — как раньше и первыми; ⏳ — только на свободное место,
+    # самый давний первым; без активного мониторинга и уже проверенные
+    # после перехода на статусы (missing_since) — никогда
+    assert plates == ["DEBT1", "DEBT2", "HIST1"]
+    fixture.service_kwargs["max_plates"] = 10
+    assert fixture.make_service().select_plates() == ["DEBT1", "DEBT2", "HIST1", "HIST2", "HIST3"]
+    fixture.close()
+
+
+async def test_unverified_backlog_never_displaces_debt_plates(tmp_path):
+    fixture = _backlog_fixture(tmp_path, max_plates=2, unverified_backlog=True)
+
+    assert fixture.make_service().select_plates() == ["DEBT1", "DEBT2"]
+    fixture.close()
+
+
+async def test_backlog_plate_is_checked_once_and_leaves_the_queue(tmp_path):
+    fixture = _backlog_fixture(tmp_path, max_plates=3, unverified_backlog=True)
+    fixture.provider.records["HIST1"] = [_record("HIST1", "H0A")]  # H0B больше нет в базе полиции
+
+    run = await fixture.service.tick()
+
+    assert run.status == RUN_COMPLETED and run.checked == 3
+    statuses = fixture.tracker.statuses_by_protocol("HIST1")
+    assert (statuses["H0A"].presence, statuses["H0A"].payment_status) == ("listed", "unpaid")
+    assert (statuses["H0B"].presence, statuses["H0B"].payment_status) == (PRESENCE_GONE, "paid")
+    assert fixture.fines.list_pending_notifications() == []  # известные штрафы не «новые»
+
+    # из очереди ⏳ номер ушёл; найденный штраф — настоящий долг, и номер
+    # теперь перепроверяется как машина с долгом
+    assert "HIST1" not in fixture.tracker.unverified_backlog_car_numbers()
+    fixture.clock.now += timedelta(days=1)
+    assert fixture.make_service().select_plates() == ["DEBT1", "DEBT2", "HIST1"]
+    fixture.close()
+
+
+async def test_backlog_plate_without_its_receipts_is_closed_and_not_checked_again(tmp_path):
+    fixture = _backlog_fixture(tmp_path, max_plates=3, unverified_backlog=True)
+    fixture.provider.records["HIST1"] = []  # обеих квитанций больше нет
+
+    await fixture.service.tick()
+
+    assert {s.payment_status for s in fixture.tracker.statuses_by_protocol("HIST1").values()} == {"paid"}
+    fixture.clock.now += timedelta(days=1)
+    assert fixture.make_service().select_plates() == ["DEBT1", "DEBT2", "HIST2"]
+    fixture.close()
