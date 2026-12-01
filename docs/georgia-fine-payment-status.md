@@ -233,10 +233,14 @@ Client delivery:
 - No such message for a ⏳ receipt either (history whose presence no new
   check has confirmed, whatever its manager mark). It goes out on the next
   tick after a check or the feed finds it again; after ⚪, never. The
-  subscriber sees ⏳ on its own line instead: «⏳ Ждут повторной проверки
-  police.ge: N ₾ (K шт.) — в сумму к оплате не входят», at the bottom of
+  subscriber sees ⏳ on its own line instead, without an amount: «ℹ️ Статус
+  одного ранее обнаруженного штрафа уточняется. В текущую задолженность он
+  не включён.» (several: «ℹ️ Статус ранее обнаруженных штрафов (K шт.)
+  уточняется. В текущую задолженность они не включены.»), at the bottom of
   the add-car summary (owner and trusted variants) and of «🔎 Проверить
-  сейчас», also under «штрафов не найдено». A ⏳ receipt that reaches
+  сейчас». With no fines in police.ge, «Проверить сейчас» then starts with
+  «✅ <номер>: новых неоплаченных штрафов не обнаружено.» instead of
+  «штрафов не найдено». A ⏳ receipt that reaches
   «Проверить сейчас» from the cache gets its ⏳ label, stays out of «К
   оплате» and alone brings no payment buttons. Suppressed plates show no ⏳
   line.

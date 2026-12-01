@@ -721,7 +721,7 @@ async def test_fallback_row_does_not_count_history_twice(fx):
 
     assert "🔴 Неоплачено: не менее 1 штрафа" in stats.splitlines()
     assert stats.splitlines().count("💰 Сумма к оплате: 30 ₾") == 2
-    assert "⏳ Ждут повторной проверки" not in stats
+    assert "уточняется" not in stats
 
 
 async def test_unverified_receipt_marked_failed_payment_stays_in_debt(fx):
@@ -735,7 +735,7 @@ async def test_unverified_receipt_marked_failed_payment_stays_in_debt(fx):
 
     assert "🟡 Из них требуют проверки: 1 штраф" in stats.splitlines()
     assert "🔴 Неоплачено: 1 штраф — 40 ₾" in stats and "🟡 Из них требуют проверки: 1 штраф — 40 ₾" in stats
-    assert "⏳ Ждут повторной проверки" not in stats
+    assert "уточняется" not in stats
 
 
 async def test_statistics_without_statuses_is_unchanged(tmp_path):
