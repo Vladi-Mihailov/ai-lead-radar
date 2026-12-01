@@ -292,7 +292,7 @@ _TRUSTED_STOP_CONFIRM_BUTTON_WITH_CLIENTS = "⛔ Остановить для в�
 
 
 def format_check_now_result(
-    outcome, *, statuses: dict[str, str] | None = None, unverified_count: int = 0, unverified_amount: float = 0.0,
+    outcome, *, statuses: dict[str, str] | None = None, unverified_count: int = 0,
     payable: dict[str, ReceiptAmount] | None = None, tz: ZoneInfo | None = None,
 ) -> str:
     """outcome: reader.public_bot.subscription_service.CheckNowOutcome.
@@ -326,10 +326,10 @@ def format_check_now_result(
         )
     # ⏳ машины (см. ClientDeliveryService: как новые штрафы они не
     # приходят) — отдельной строкой в самом низу, в "К оплате" не входят.
-    unverified_line = (
-        f"\n\n{format_unverified_line(unverified_count, unverified_amount)}" if unverified_count else ""
-    )
+    unverified_line = f"\n\n{format_unverified_line(unverified_count)}" if unverified_count else ""
     if not outcome.fines:
+        if unverified_count:
+            return format_no_new_unpaid_fines(outcome.car_number) + unverified_line
         return format_no_fines_found(outcome.car_number) + unverified_line
     if statuses is None:
         return format_check_now_fines_message(car_number=outcome.car_number, fines=outcome.fines)
@@ -384,13 +384,21 @@ def fine_status_label(display_status: str) -> str:
     return FINE_STATUS_LABELS.get(display_status, FINE_STATUS_LABELS[PAYMENT_UNPAID])
 
 
-def format_unverified_line(count: int, amount: float) -> str:
+def format_unverified_line(count: int) -> str:
     """⏳ подписчику — квитанции из истории, чьё присутствие police.ge ещё не
     подтвердил: новыми штрафами они не приходят (см. ClientDeliveryService),
-    поэтому показываются отдельно и в сумму к оплате не входят."""
+    поэтому показываются отдельно и в сумму к оплате не входят.
+
+    Без суммы и без «ждут проверки» (задача «давно оплаченный штраф
+    отображается как ⏳»): подтверждения оплаты нет, но и долгом такая
+    квитанция не считается — почти всегда она уже оплачена. Сумма и
+    «ждут повторной проверки» создавали впечатление, что её нужно
+    заплатить ещё раз."""
+    if count == 1:
+        return "ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён."
     return (
-        f"⏳ Ждут повторной проверки police.ge: {_format_search_amount(amount)} ({count} шт.) — "
-        "в сумму к оплате не входят"
+        f"ℹ️ Статус ранее обнаруженных штрафов ({count} шт.) уточняется. "
+        "В текущую задолженность они не включены."
     )
 
 
@@ -523,6 +531,14 @@ def format_no_fines_found(car_number: str) -> str:
     )
 
 
+def format_no_new_unpaid_fines(car_number: str) -> str:
+    """«Проверить сейчас» без штрафов в police.ge, когда у номера есть ⏳
+    (квитанции из истории со статусом «уточняется», см.
+    format_unverified_line): «неоплаченных штрафов нет» рядом с ними
+    читалось бы как противоречие, поэтому — «новых не обнаружено»."""
+    return f"✅ {format_plate_for_telegram(car_number)}: новых неоплаченных штрафов не обнаружено."
+
+
 def format_stop_success(car_number: str) -> str:
     return f"✅ Мониторинг для {format_plate_for_telegram(car_number)} остановлен."
 
@@ -540,7 +556,6 @@ def format_add_car_summary(
     new_fines_count: int,
     provider_unavailable: bool = False,
     unverified_count: int = 0,
-    unverified_amount: float = 0.0,
 ) -> str:
     """Итог Add Car flow, показываемый клиенту — не путать с операторским
     reader/commands/fine.py::_format_add_summary (другой текст/аудитория,
@@ -589,14 +604,14 @@ def format_add_car_summary(
         "",
         f"🚗 {formatted_car_number}",
         _format_add_car_check_line(new_fines_count),
-        *_unverified_lines(unverified_count, unverified_amount),
+        *_unverified_lines(unverified_count),
     ])
 
 
-def _unverified_lines(count: int, amount: float) -> list[str]:
+def _unverified_lines(count: int) -> list[str]:
     """⏳ номера в итоге добавления машины: новыми штрафами эти квитанции
     подписчику не приходят (см. ClientDeliveryService)."""
-    return [format_unverified_line(count, amount)] if count else []
+    return [format_unverified_line(count)] if count else []
 
 
 def _format_add_car_check_line(new_fines_count: int) -> str:
@@ -614,7 +629,6 @@ def format_delegated_add_car_summary(
     pending_claim: bool,
     claim_link: str | None,
     unverified_count: int = 0,
-    unverified_amount: float = 0.0,
     client_name: str | None = None,
 ) -> str:
     """Итог trusted-operator delegated Add Car flow — показывается
@@ -641,7 +655,7 @@ def format_delegated_add_car_summary(
             f"🚗 {formatted_car_number}",
             *client_lines,
             _format_add_car_check_line(new_fines_count),
-            *_unverified_lines(unverified_count, unverified_amount),
+            *_unverified_lines(unverified_count),
         ]
 
     if pending_claim and claim_link:
@@ -664,7 +678,6 @@ def format_delegated_add_car_without_client_summary(
     check_ok: bool,
     new_fines_count: int,
     unverified_count: int = 0,
-    unverified_amount: float = 0.0,
     client_name: str | None = None,
 ) -> str:
     """Итог trusted-operator delegated Add Car БЕЗ клиента ("Отмена" на
@@ -690,7 +703,7 @@ def format_delegated_add_car_without_client_summary(
         f"🚗 {formatted_car_number}",
         *client_lines,
         _format_add_car_check_line(new_fines_count),
-        *_unverified_lines(unverified_count, unverified_amount),
+        *_unverified_lines(unverified_count),
     ])
 
 

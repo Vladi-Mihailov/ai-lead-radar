@@ -193,8 +193,8 @@ async def test_check_now_shows_unverified_history_separately_not_in_amount_to_pa
     reply = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=_OWNER)
 
     assert "💰 К оплате: 50 ₾" in reply.text
-    assert "⏳ Ждут повторной проверки police.ge: 50 ₾ (2 шт.) — в сумму к оплате не входят" in reply.text
-    assert reply.text.rstrip().endswith("в сумму к оплате не входят")
+    assert "ℹ️ Статус ранее обнаруженных штрафов (2 шт.) уточняется. В текущую задолженность они не включены." in reply.text
+    assert reply.text.rstrip().endswith("В текущую задолженность они не включены.")
 
 
 async def test_check_now_without_fines_still_shows_unverified_history(fx):
@@ -203,9 +203,75 @@ async def test_check_now_without_fines_still_shows_unverified_history(fx):
 
     reply = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=_OWNER)
 
-    assert reply.text.startswith(texts.format_no_fines_found(_CAR))
-    assert "⏳ Ждут повторной проверки police.ge: 30 ₾ (1 шт.)" in reply.text
+    assert reply.text == f"{texts.format_no_new_unpaid_fines(_CAR)}\n\nℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён."
+    assert "30 ₾" not in reply.text  # сумма не создаёт впечатления, что платить ещё раз
     assert fx.status(_CAR, "OLD1").presence == "unverified"  # одна проверка — ещё не ⚪
+
+
+_PENDING_ONE = "ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён."
+
+
+async def test_confirmed_paid_history_receipt_is_not_shown_as_pending(fx):
+    """Оплата подтверждена (🟢) — квитанции из истории нет ни в разделе
+    ожидания, ни в сумме: обычное «неоплаченных штрафов нет»."""
+    task, subscription = fx.car(_CAR, [], owner=_OWNER)
+    paid = _make_unverified(fx, "OLD1", 50)
+    fx.tracker.mark_paid(paid.id, actor_user_id=_TRUSTED, note="TBC 1")
+
+    reply = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=_OWNER)
+
+    assert reply.text == texts.format_no_fines_found(_CAR)
+    assert "50 ₾" not in reply.text and "уточняется" not in reply.text and "⏳" not in reply.text
+    assert reply.cta_buttons is None
+
+
+async def test_long_stuck_history_receipt_stays_unknown_and_never_turns_paid(fx):
+    """Давно зависший ⏳ (квитанция из истории, police.ge её больше не
+    показывает): одна новая полная проверка — статус ещё неизвестен, текст
+    нейтральный и без суммы; повторная проверка раньше 12 ч ничего не
+    меняет; через ≥ 12 ч — ⚪ «больше не в базе полиции», но НЕ 🟢:
+    отсутствие в police.ge не доказательство оплаты."""
+    task, subscription = fx.car(_CAR, [], owner=_OWNER)
+    stuck = _make_unverified(fx, "OLD1", 50)  # в истории с 01.10.2026
+
+    first = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=_OWNER)
+    status = fx.status(_CAR, "OLD1")
+    assert (status.presence, status.payment_status) == ("unverified", "unpaid")
+    assert status.missing_since is not None
+    assert first.text == f"{texts.format_no_new_unpaid_fines(_CAR)}\n\n{_PENDING_ONE}"
+    assert "50 ₾" not in first.text and "₾" not in first.text
+    assert first.cta_buttons is None  # оплатить нечего
+
+    soon = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=_OWNER)
+    assert fx.status(_CAR, "OLD1").presence == "unverified"
+    assert soon.text == first.text
+
+    thirteen_hours_ago = (datetime.now(timezone.utc) - timedelta(hours=13)).strftime("%Y-%m-%d %H:%M:%S")
+    fx.tracker._repository._conn.execute(
+        "UPDATE georgia_fine_status SET missing_since = ? WHERE id = ?", (thirteen_hours_ago, stuck.id),
+    )
+    fx.tracker._repository._conn.commit()
+    later = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=_OWNER)
+
+    status = fx.status(_CAR, "OLD1")
+    assert status.presence == "gone"
+    assert status.payment_status == "unpaid"  # ни одной ложной отметки «Оплачено»
+    assert later.text == texts.format_no_fines_found(_CAR)
+
+
+async def test_unknown_status_line_never_repeats_the_amount_and_uses_the_plural(fx):
+    task, subscription = fx.car(_CAR, [("GE1", 70)], owner=_OWNER)
+    _make_unverified(fx, "OLD1", 30)
+    _make_unverified(fx, "OLD2", 20)
+
+    reply = await fx.controller.handle_check_now_choice(subscription.id, telegram_user_id=_OWNER)
+
+    assert reply.text.endswith(
+        "💰 К оплате: 70 ₾\n\n"
+        "ℹ️ Статус ранее обнаруженных штрафов (2 шт.) уточняется. В текущую задолженность они не включены."
+    )
+    assert "50 ₾" not in reply.text and "30 ₾" not in reply.text and "20 ₾" not in reply.text
+    assert reply.cta_buttons  # настоящий долг по-прежнему предлагается оплатить
 
 
 async def test_cached_unverified_receipt_is_labelled_and_not_offered_for_payment(fx):
@@ -222,14 +288,14 @@ async def test_cached_unverified_receipt_is_labelled_and_not_offered_for_payment
 
     assert "Статус: ⏳ Ждёт повторной проверки police.ge" in reply.text
     assert "💰 К оплате: 0 ₾" in reply.text
-    assert "⏳ Ждут повторной проверки police.ge: 30 ₾ (1 шт.)" in reply.text
+    assert "ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён." in reply.text
     assert reply.cta_buttons is None
 
 
 async def test_unverified_line_is_hidden_for_suppressed_plates_and_without_statuses(fx, tmp_path, monkeypatch):
     fx.car(_CAR, [])
     _make_unverified(fx, "OLD1", 30)
-    assert fx.controller._unverified_totals(_CAR) == {"unverified_count": 1, "unverified_amount": 30}
+    assert fx.controller._unverified_totals(_CAR) == {"unverified_count": 1}
 
     monkeypatch.setattr("reader.public_bot.conversation.is_fine_output_suppressed", lambda car: car == _CAR)
     assert fx.controller._unverified_totals(_CAR) == {}
@@ -253,7 +319,7 @@ async def test_manager_marks_on_unconfirmed_history_as_the_subscriber_sees_them(
     stats = fx.controller._format_statistics_reply().text
 
     assert "💰 К оплате: 50 ₾" in reply.text
-    assert "⏳ Ждут повторной проверки police.ge: 40 ₾ (1 шт.)" in reply.text
+    assert "ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён." in reply.text
     assert "🟡 Из них требуют проверки: 1 штраф" in stats.splitlines()
 
 
@@ -271,7 +337,7 @@ async def test_cached_unconfirmed_receipt_with_a_failed_payment_mark_is_not_offe
 
     assert "Статус: ⏳ Ждёт повторной проверки police.ge" in reply.text
     assert "💰 К оплате: 0 ₾" in reply.text
-    assert "⏳ Ждут повторной проверки police.ge: 40 ₾ (1 шт.)" in reply.text
+    assert "ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён." in reply.text
     assert reply.cta_buttons is None
 
 
@@ -290,7 +356,7 @@ async def test_cached_receipt_missing_once_is_still_debt_for_the_subscriber(fx):
 
     assert "Статус: 🔴 Не оплачен" in reply.text
     assert "💰 К оплате: 50 ₾" in reply.text
-    assert "повторной проверки" not in reply.text  # ни метки ⏳, ни строки ⏳
+    assert "повторной проверки" not in reply.text and "уточняется" not in reply.text  # ни метки ⏳, ни строки ⏳
     assert reply.cta_buttons
 
 
@@ -303,7 +369,7 @@ async def test_owner_add_car_summary_shows_unverified_history(fx):
         first_name=None, last_name=None,
     )
 
-    assert reply.text.endswith("⏳ Ждут повторной проверки police.ge: 30 ₾ (1 шт.) — в сумму к оплате не входят")
+    assert reply.text.endswith("ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён.")
 
 
 async def test_trusted_add_car_for_a_client_summary_shows_unverified_history(fx):
@@ -315,7 +381,7 @@ async def test_trusted_add_car_for_a_client_summary_shows_unverified_history(fx)
         telegram_user_id=_TRUSTED,
     )
 
-    assert "⏳ Ждут повторной проверки police.ge: 30 ₾ (1 шт.) — в сумму к оплате не входят" in reply.text
+    assert "ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён." in reply.text
 
 
 async def test_trusted_add_car_summary_shows_unverified_history(fx):
@@ -326,13 +392,13 @@ async def test_trusted_add_car_summary_shows_unverified_history(fx):
         car_number=_CAR, today=date(2026, 11, 19), chat_id=_CHAT, telegram_user_id=_TRUSTED,
     )
 
-    assert reply.text.endswith("⏳ Ждут повторной проверки police.ge: 30 ₾ (1 шт.) — в сумму к оплате не входят")
+    assert reply.text.endswith("ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён.")
 
 
 def test_add_car_summaries_show_unverified_history_on_its_own_line():
     common = {"car_number": _CAR, "check_ok": True, "new_fines_count": 1}
-    line = "⏳ Ждут повторной проверки police.ge: 30 ₾ (1 шт.) — в сумму к оплате не входят"
-    unverified = {"unverified_count": 1, "unverified_amount": 30.0}
+    line = "ℹ️ Статус одного ранее обнаруженного штрафа уточняется. В текущую задолженность он не включён."
+    unverified = {"unverified_count": 1}
 
     assert texts.format_add_car_summary(**common, **unverified).endswith(line)
     assert texts.format_delegated_add_car_without_client_summary(**common, **unverified).endswith(line)
@@ -655,7 +721,7 @@ async def test_fallback_row_does_not_count_history_twice(fx):
 
     assert "🔴 Неоплачено: не менее 1 штрафа" in stats.splitlines()
     assert stats.splitlines().count("💰 Сумма к оплате: 30 ₾") == 2
-    assert "⏳ Ждут повторной проверки" not in stats
+    assert "уточняется" not in stats
 
 
 async def test_unverified_receipt_marked_failed_payment_stays_in_debt(fx):
@@ -669,7 +735,7 @@ async def test_unverified_receipt_marked_failed_payment_stays_in_debt(fx):
 
     assert "🟡 Из них требуют проверки: 1 штраф" in stats.splitlines()
     assert "🔴 Неоплачено: 1 штраф — 40 ₾" in stats and "🟡 Из них требуют проверки: 1 штраф — 40 ₾" in stats
-    assert "⏳ Ждут повторной проверки" not in stats
+    assert "уточняется" not in stats
 
 
 async def test_statistics_without_statuses_is_unchanged(tmp_path):

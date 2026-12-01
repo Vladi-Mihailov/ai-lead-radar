@@ -831,8 +831,8 @@ class ConversationController:
         }
 
     def _unverified_totals(self, car_number: str) -> dict:
-        """⏳ номера для подписчика ({unverified_count, unverified_amount} —
-        kwargs текстов): квитанции из истории, чьё присутствие police.ge ещё
+        """⏳ номера для подписчика ({unverified_count} — kwargs текстов):
+        квитанции из истории, чьё присутствие police.ge ещё
         не подтвердил (см. _subscriber_display_status); новыми штрафами они
         не приходят (см. ClientDeliveryService), поэтому показываются
         отдельной строкой. Пусто без статусов и для скрытых номеров
@@ -845,10 +845,7 @@ class ConversationController:
         ]
         if not unconfirmed:
             return {}
-        return {
-            "unverified_count": len(unconfirmed),
-            "unverified_amount": sum(status.amount or 0.0 for status in unconfirmed),
-        }
+        return {"unverified_count": len(unconfirmed)}
 
     def _today(self) -> date:
         return datetime.now(timezone.utc).astimezone(self._tz).date()
