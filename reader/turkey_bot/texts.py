@@ -725,16 +725,29 @@ def format_has_debt_messages(plate: str, fines: tuple[GibFineRecord, ...]) -> li
     return _split_into_telegram_messages(blocks)
 
 
-def format_statistics_header(stats: TurkeyStatistics) -> str:
+def format_generated_at(moment: datetime, *, tz: ZoneInfo) -> str:
+    """«🕒 Сформировано: dd.mm в HH:MM» под заголовком отчёта статистики —
+    по ней менеджер отличает отчёт до проверки от отчёта после неё (тот же
+    текст, что и у Georgia-бота)."""
+    local = moment.astimezone(tz)
+    return f"🕒 Сформировано: {local:%d.%m} в {local:%H:%M}"
+
+
+def format_statistics_header(
+    stats: TurkeyStatistics, *, generated_at: datetime | None = None, tz: ZoneInfo | None = None,
+) -> str:
     """"👥 Пользователи" — верхняя часть "📊 Статистика", ПЕРЕД debt-блоком
     (см. format_debt_summary_block/format_statistics_footer ниже) —
     вынесена отдельно, чтобы ConversationController мог переиспользовать
     ТОЛЬКО debt-блок в результате "🔄 Проверить авто с задолженностью" (см.
     задачу "manager Statistics / refresh для обоих ботов" п.7 — там НЕ
     нужны 👥 Пользователи/🔎 Проверки, только сам факт проверки + актуальный
-    debt-блок)."""
+    debt-блок). generated_at — строка «🕒 Сформировано» под заголовком."""
+    lines = [STATISTICS_LABEL]
+    if generated_at is not None and tz is not None:
+        lines.append(format_generated_at(generated_at, tz=tz))
     return "\n".join([
-        STATISTICS_LABEL,
+        *lines,
         "",
         "👥 Пользователи",
         f"Всего: {stats.total_users}",
@@ -993,52 +1006,26 @@ def _format_debt_provider_state(state: TurkeyProviderDebtState) -> str:
     return f"❔ {name}: нет достоверных данных ({attempt_text})"
 
 
-# Строки debt-списка бывают многострочными (✅/⚠️/❔ по провайдерам, см.
-# format_debt_row), а reader/turkey_bot/handlers.py::_split_telegram_text
-# ЗАНОВО режет по границам строк любой текст длиннее своего
-# _TELEGRAM_SAFE_TEXT_LIMIT (3900) — при упаковке по 4096 строка провайдера
-# могла уехать в отдельное сообщение без номера машины. Поэтому список
-# пакуется по тому же безопасному пределу (тест следит, чтобы он не
-# превышал предел handlers).
-_DEBT_LIST_MESSAGE_LIMIT = 3900
+def format_debt_list_page(rows: list[str], *, page: int, total_pages: int) -> str:
+    """Одна страница списка автомобилей с задолженностью (см.
+    reader/turkey_bot/debt_report.py — страницы режутся по числу машин и
+    длине, блок машины никогда не разрывается). Блоки многострочные —
+    между ними пустая строка. БЕЗ отдельного заголовка: строки идут сразу
+    после сводки задолженности. «Страница N из M» — только когда страниц
+    больше одной (тот же текст, что у 🔎 Поиск и у Georgia-бота)."""
+    parts = ["\n\n".join(rows)]
+    if total_pages > 1:
+        parts.append(format_search_pagination_footer(page=page, total_pages=total_pages))
+    return "\n\n".join(parts)
 
-# Блоки машин многострочные (номер/сумма/владельцы, см. format_debt_row) —
-# между блоками пустая строка.
-_DEBT_ROW_SEPARATOR = "\n\n"
 
-
-def format_debt_list_messages(rows: list[str]) -> list[str]:
-    """Список ВСЕХ автомобилей с задолженностью (см. задачу п.7: "если
-    список большой — сохранить существующую pagination") — тот же
-    packing-приём, что и раньше: блок машины (вместе со строками
-    провайдеров и владельцев) — атомарная единица, не разрывается между
-    сообщениями (см. _DEBT_LIST_MESSAGE_LIMIT); исключение — блок, который
-    сам длиннее предела (десятки владельцев одной машины): он уходит
-    отдельным сообщением, и handlers режет его по строкам. БЕЗ отдельного заголовка
-    (см. задачу п.7 — пример показывает строки СРАЗУ после аггрегата, без
-    "Автомобили с задолженностью:"). [] — если задолженностей нет вовсе
-    (см. вызывающий код — тогда это сообщение не отправляется вообще)."""
-    if not rows:
-        return []
-
-    messages: list[str] = []
-    current: list[str] = []
-    current_len = 0
-    for row in rows:
-        # + разделитель перед блоком, кроме первого блока сообщения
-        addition = len(row) + (len(_DEBT_ROW_SEPARATOR) if current else 0)
-        if current and current_len + addition > _DEBT_LIST_MESSAGE_LIMIT:
-            messages.append(_DEBT_ROW_SEPARATOR.join(current))
-            current = []
-            current_len = 0
-            addition = len(row)
-        current.append(row)
-        current_len += addition
-
-    if current:
-        messages.append(_DEBT_ROW_SEPARATOR.join(current))
-
-    return messages
+# Ответ на листание отчёта статистики, которого бот уже не помнит (после
+# перезапуска бота или когда отчёт вытеснен более новыми): сообщение не
+# меняется — его данные остаются такими, какими были при формировании.
+DEBT_REPORT_EXPIRED_TEXT = (
+    "Этот отчёт больше нельзя листать — его данные остаются как есть. "
+    "Откройте «📊 Статистика» заново."
+)
 
 
 # ---- "🔄 Проверить авто с задолженностью" (см. задачу "manual Turkey
@@ -1064,7 +1051,9 @@ def debt_refresh_confirm_button_label(car_count: int) -> str:
     return f"✅ Проверить {car_count} авто"
 
 
-def format_debt_refresh_summary(outcome: TurkeyRefreshOutcome) -> str:
+def format_debt_refresh_summary(
+    outcome: TurkeyRefreshOutcome, *, generated_at: datetime | None = None, tz: ZoneInfo | None = None,
+) -> str:
     """См. задачу "manager Statistics / refresh для обоих ботов" п.7 —
     БЕЗ "Задолженность погашена"/"Задолженность осталась"/Было-Стало-
     аналитики: только факт проверки, актуальный список — заново
@@ -1084,8 +1073,12 @@ def format_debt_refresh_summary(outcome: TurkeyRefreshOutcome) -> str:
     частично" (часть провайдеров успешна), ERROR — "❌ Не удалось
     проверить" (полный провал), один не подменяет другой. У частично
     проверенных номеров в скобках — какие провайдеры не ответили (см.
-    TurkeyRefreshOutcome.partial_failed_providers)."""
-    lines = ["🔄 Проверка завершена", ""]
+    TurkeyRefreshOutcome.partial_failed_providers). generated_at — строка
+    «🕒 Сформировано» под заголовком (итог — новый отчёт статистики)."""
+    lines = ["🔄 Проверка завершена"]
+    if generated_at is not None and tz is not None:
+        lines.append(format_generated_at(generated_at, tz=tz))
+    lines.append("")
     gib_note = [DEBT_REFRESH_GIB_NOT_REQUESTED_LINE] if outcome.gib_not_requested else []
 
     if outcome.partial_plates == 0 and outcome.error_plates == 0:

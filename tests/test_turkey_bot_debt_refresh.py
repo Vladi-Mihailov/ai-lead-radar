@@ -355,7 +355,8 @@ async def test_confirm_display_aggregates_duplicate_plate_one_row_one_amount():
 
     reply = await fx.controller.handle_debt_refresh_confirm(telegram_user_id=_TRUSTED_ID)
 
-    full_text = "\n".join((reply.text, *reply.extra_texts))
+    full_text = reply.text
+    assert not reply.extra_texts
     assert "Автомобилей: 1" in full_text
     assert "Общая сумма: 1 800 ₺" in full_text
     # Оба owner без known-профиля — два разных пользователя, оба показаны;
@@ -366,7 +367,7 @@ async def test_confirm_display_aggregates_duplicate_plate_one_row_one_amount():
         *_NO_PROFILE_OWNER_LINES,
         *_NO_PROFILE_OWNER_LINES,
     ]) in full_text
-    assert "\n".join(reply.extra_texts).count("1 800 ₺") == 1
+    assert full_text.split("Общая сумма: 1 800 ₺", 1)[1].count("1 800 ₺") == 1
 
 
 async def test_refresh_performs_one_provider_check_per_unique_plate_not_per_owner():

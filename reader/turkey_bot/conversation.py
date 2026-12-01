@@ -41,6 +41,7 @@ from reader.turkey_bot.client_links import (
 from reader.turkey_bot.conversation_state_repository import (
     TurkeyConversationStateRepository,
 )
+from reader.turkey_bot.debt_report import DebtReport, DebtReportStore, page_char_budget, paginate_debt_blocks
 from reader.turkey_bot.debt_refresh_service import (
     TurkeyDebtRefreshService,
     TurkeyRefreshAlreadyInProgressError,
@@ -104,6 +105,11 @@ _MANAGER_CARS_PAGE_SIZE = 10
 # Manager/trusted Search (см. задачу "manager/trusted Search" п.11) — та
 # же величина страницы, что и _MANAGER_CARS_PAGE_SIZE выше.
 _SEARCH_PAGE_SIZE = 10
+
+# Ответ handle_debt_report_page, когда отчёта уже нет в памяти (перезапуск
+# бота или вытеснен более новыми): handlers отвечает алертом и сообщение не
+# меняет.
+DEBT_REPORT_EXPIRED = object()
 
 
 @dataclass(frozen=True)
@@ -211,6 +217,13 @@ class BotReply:
     # каждом шаге (см. handle_debt_refresh_pick/confirm/cancel).
     debt_refresh_available: bool = False
     debt_refresh_confirm_car_count: int | None = None
+    # Отчёт 📊 Статистика с листанием (см. reader/turkey_bot/debt_report.py):
+    # код отчёта и показанная страница — handlers строит под сообщением
+    # [◀️ Назад][N / M][Вперёд ▶️] (если страниц больше одной) и кнопку
+    # проверки (если debt_refresh_available).
+    debt_report_id: str | None = None
+    debt_list_page: int | None = None
+    debt_list_total_pages: int | None = None
 
     # 👤 Привязка клиента (см. reader/turkey_bot/client_links.py):
     # offer_client_link — менеджеру под «🚗 … добавлен» ещё «👤 Привязать
@@ -288,6 +301,8 @@ class ConversationController:
         # очередью: «🔎 Проверить сейчас» GİB не запрашивает и показывает
         # последний сохранённый результат с датой успешной проверки.
         self._gib_scheduled_only = gib_scheduled_only
+        # Отчёты 📊 Статистика для листания (см. reader/turkey_bot/debt_report.py).
+        self._debt_reports = DebtReportStore()
 
     def _debt_cta_buttons(self) -> tuple[tuple[str, str], ...]:
         """Та же destination (payment_help_contact_username), что и
@@ -1333,21 +1348,57 @@ class ConversationController:
         """См. задачу "доработать 📊 Статистика Turkey bot" — ТОЛЬКО SQL
         reads поверх уже сохранённых repositories (get_debt_rows/
         get_known_profiles), НИКАКИХ provider/network requests, НИКАКОГО
-        unified check (см. задачу "КРИТИЧЕСКИ ВАЖНО: НИКАКИХ LIVE CHECK")."""
+        unified check (см. задачу "КРИТИЧЕСКИ ВАЖНО: НИКАКИХ LIVE CHECK").
+
+        Одно сообщение с листанием (см. reader/turkey_bot/debt_report.py):
+        👥 Пользователи, 🔎 Проверки, сводка задолженности и страница списка
+        машин — сводка стоит прямо над списком, к которому относится."""
         self._states.clear(chat_id)
-        stats = self._statistics.get_statistics(now=datetime.now(timezone.utc), tz=self._tz)
-        debt_block, debt_messages = self._build_debt_section()
-        stats_text = (
-            f"{texts.format_statistics_header(stats)}\n\n{debt_block}\n\n{texts.format_statistics_footer(stats)}"
+        now = datetime.now(timezone.utc)
+        stats = self._statistics.get_statistics(now=now, tz=self._tz)
+        debt_block, debt_rows = self._build_debt_section()
+        head = "\n\n".join([
+            texts.format_statistics_header(stats, generated_at=now, tz=self._tz),
+            texts.format_statistics_footer(stats),
+            debt_block,
+        ])
+        return self._new_debt_report_reply(head, debt_rows)
+
+    def _new_debt_report_reply(self, head: str, debt_rows: list[str]) -> BotReply:
+        """Новый отчёт статистики (📊 Статистика или итог проверки): страницы
+        режутся сразу и запоминаются (см. DebtReportStore) — листание этого
+        сообщения потом показывает их же, даже если после него прошла
+        проверка и данные изменились."""
+        blocks_by_page = paginate_debt_blocks(debt_rows, char_budget=page_char_budget(head))
+        pages = tuple(
+            texts.format_debt_list_page(blocks, page=index, total_pages=len(blocks_by_page))
+            for index, blocks in enumerate(blocks_by_page)
+        )
+        report = DebtReport(head=head, pages=pages)
+        return self._debt_report_reply(self._debt_reports.add(report), report, 0, show_main_menu=True)
+
+    def _debt_report_reply(self, report_id: str, report: DebtReport, page: int, *, show_main_menu: bool) -> BotReply:
+        text, shown_page, total_pages = report.render(page)
+        return BotReply(
+            text=text, show_main_menu=show_main_menu, debt_refresh_available=self._debt_refresh is not None,
+            debt_report_id=report_id, debt_list_page=shown_page, debt_list_total_pages=total_pages,
         )
 
-        return BotReply(
-            text=stats_text, extra_texts=tuple(debt_messages), show_main_menu=True,
-            debt_refresh_available=self._debt_refresh is not None,
-        )
+    def handle_debt_report_page(self, report_id: str, page: int, *, telegram_user_id: int) -> BotReply | object | None:
+        """Листание отчёта статистики его же страницами (см. DebtReportStore)
+        — ни запроса к БД, ни к провайдерам. None — не trusted;
+        DEBT_REPORT_EXPIRED — отчёта уже нет в памяти: сообщение не меняется,
+        его данные остаются такими, какими были при формировании."""
+        if not self._is_trusted(telegram_user_id):
+            return None
+        report = self._debt_reports.get(report_id)
+        if report is None:
+            return DEBT_REPORT_EXPIRED
+        return self._debt_report_reply(report_id, report, page, show_main_menu=False)
 
     def _build_debt_section(self) -> tuple[str, list[str]]:
-        """ВСЕГДА заново перечитывает persisted state из БД (см. задачу
+        """(сводка задолженности, блоки машин по порядку) — ВСЕГДА заново
+        перечитывает persisted state из БД (см. задачу
         "manager Statistics / refresh для обоих ботов" п.8: "Statistics
         после refresh: заново query из DB, НЕ показывать старый cached
         UI") — переиспользуется И обычным открытием 📊 Статистика
@@ -1401,8 +1452,7 @@ class ConversationController:
                     provider_states=group.provider_states,
                 )
             )
-        debt_messages = texts.format_debt_list_messages(debt_lines)
-        return debt_block, debt_messages
+        return debt_block, debt_lines
 
     # ---- "🔄 Проверить авто с задолженностью" (см. задачу "manual Turkey
     # debt refresh") — trusted-manager-only, is_trusted() перепроверяется
@@ -1460,12 +1510,12 @@ class ConversationController:
         # persisted state ЗАНОВО (provider checks уже завершились и
         # персистентны к этому моменту, см. TurkeyDebtRefreshService.
         # refresh()), поэтому здесь виден РОВНО тот же список, что покажет
-        # следующее открытие 📊 Статистика.
-        debt_block, debt_messages = self._build_debt_section()
-        text = f"{texts.format_debt_refresh_summary(outcome)}\n\n{debt_block}"
-        return BotReply(
-            text=text, extra_texts=tuple(debt_messages), show_main_menu=True, debt_refresh_available=True,
-        )
+        # следующее открытие 📊 Статистика. Это новый отчёт отдельным
+        # сообщением (см. handlers.py) — отчёт до проверки остаётся в чате
+        # со своими данными и листается независимо.
+        debt_block, debt_rows = self._build_debt_section()
+        summary = texts.format_debt_refresh_summary(outcome, generated_at=datetime.now(timezone.utc), tz=self._tz)
+        return self._new_debt_report_reply(f"{summary}\n\n{debt_block}", debt_rows)
 
     def handle_stop_monitoring(self, *, chat_id: int) -> BotReply:
         """⛔ Остановить мониторинг — ТОЛЬКО Turkey test monitoring (своя

@@ -1,6 +1,6 @@
 """
 Тесты reader/turkey_bot/texts.py::format_statistics/format_debt_row/
-format_debt_list_messages (см. задачи "manager Statistics / refresh для
+format_debt_list_page (см. задачи "manager Statistics / refresh для
 обоих ботов" и "дополнить статистику штрафов информацией о
 пользователях") — блок машины "🚗 Госномер / 🔴 Неоплаченные записи / 👤
 Пользователь / 🔗 Telegram", БЕЗ даты/checked_at/"сегодня"/"вчера"/"≥"-
@@ -24,8 +24,6 @@ from reader.turkey_bot.statistics_service import (
     TurkeyProviderFreshness,
     TurkeyStatistics,
 )
-
-_TELEGRAM_LIMIT = 4096
 
 
 def _stats(**overrides) -> TurkeyStatistics:
@@ -219,39 +217,26 @@ def test_debt_row_valid_username_is_inserted_unchanged():
     assert block.splitlines()[-1] == "🔗 Telegram: @ivan_petrov_77"
 
 
-# ---- format_debt_list_messages ----
+# ---- format_debt_list_page (одна страница отчёта, см. reader/turkey_bot/debt_report.py) ----
 
 
-def test_debt_list_empty_returns_no_messages():
-    assert texts.format_debt_list_messages([]) == []
-
-
-def test_debt_list_has_no_separate_header_and_preserves_order():
-    """См. задачу п.7 — пример показывает строки СРАЗУ после аггрегата,
-    без отдельного "Автомобили с задолженностью:"."""
+def test_debt_list_page_has_no_separate_header_and_preserves_order():
+    """Строки идут СРАЗУ после сводки, без отдельного "Автомобили с
+    задолженностью:"; одна страница — без строки «Страница»."""
     rows = ["🚗 Госномер: A\n💰 Задолженность: 100 ₺", "🚗 Госномер: B\n💰 Задолженность: 50 ₺"]
 
-    messages = texts.format_debt_list_messages(rows)
+    page = texts.format_debt_list_page(rows, page=0, total_pages=1)
 
-    assert len(messages) == 1
-    assert not messages[0].startswith("Автомобили")
-    # Многострочные блоки машин разделены пустой строкой.
-    assert messages[0] == "🚗 Госномер: A\n💰 Задолженность: 100 ₺\n\n🚗 Госномер: B\n💰 Задолженность: 50 ₺"
-    assert messages[0].index("🚗 Госномер: A") < messages[0].index("🚗 Госномер: B")
+    assert page == "🚗 Госномер: A\n💰 Задолженность: 100 ₺\n\n🚗 Госномер: B\n💰 Задолженность: 50 ₺"
+    assert "Страница" not in page
 
 
-def test_long_debt_list_splits_safely_and_keeps_every_row():
-    rows = [f"🚗 CAR{i:04d}: @user{i}: {i} ₺" for i in range(500)]
+def test_debt_list_page_of_several_ends_with_the_page_line():
+    rows = ["🚗 Госномер: A", "🚗 Госномер: B"]
 
-    messages = texts.format_debt_list_messages(rows)
+    page = texts.format_debt_list_page(rows, page=1, total_pages=3)
 
-    assert len(messages) > 1
-    for message in messages:
-        assert len(message) <= _TELEGRAM_LIMIT
-
-    full_text = "\n".join(messages)
-    for i in range(500):
-        assert f"CAR{i:04d}" in full_text  # никто не потерян/не обрезан
+    assert page == "🚗 Госномер: A\n\n🚗 Госномер: B\n\nСтраница 2 из 3"
 
 
 # ---- подтверждённая / последняя известная / нет данных (см. задачу
@@ -440,40 +425,6 @@ def test_refresh_summary_shows_failed_provider_and_its_last_successful_check_dat
         f"{format_plate_for_telegram('06XYZ789')} "
         "(GİB — успешных проверок не было; KGM — последняя успешная проверка 06.11.2026)"
     ) in summary
-
-
-def test_debt_list_packs_multi_line_rows_so_handler_never_resplits():
-    """Ревью: строки стали многострочными, а reader/turkey_bot/handlers.py::
-    _split_telegram_text заново режет всё длиннее своего безопасного предела
-    по границам строк — строка провайдера не должна уехать в отдельное
-    сообщение без номера машины."""
-    from reader.turkey_bot.handlers import _TELEGRAM_SAFE_TEXT_LIMIT, _split_telegram_text
-
-    states = (
-        _state("gib", TurkeyProviderFreshness.CURRENT, Decimal(13336),
-               last_success_at=datetime(2026, 11, 11, 15, 55, tzinfo=timezone.utc),
-               last_attempt_at=datetime(2026, 11, 11, 15, 55, tzinfo=timezone.utc)),
-        _state("kgm", TurkeyProviderFreshness.STALE, Decimal("20192.50"),
-               last_success_at=datetime(2026, 11, 4, 15, 43, tzinfo=timezone.utc),
-               last_attempt_at=datetime(2026, 11, 11, 15, 55, tzinfo=timezone.utc), error_type="transport_error"),
-    )
-    rows = [
-        texts.format_debt_row(
-            car_number=f"34ABC{i:03d}",
-            owners=[texts.DebtOwner(name=f"Владелец{'я' * (i % 7)}", username=f"user{i}")] * (1 + i % 3),
-            total_amount=Decimal("33528.50"), provider_states=states,
-        )
-        for i in range(60)
-    ]
-
-    messages = texts.format_debt_list_messages(rows)
-
-    assert len(messages) > 1
-    assert texts._DEBT_LIST_MESSAGE_LIMIT <= _TELEGRAM_SAFE_TEXT_LIMIT
-    for message in messages:
-        assert _split_telegram_text(message) == [message]
-        assert message.startswith("🚗 Госномер:")
-    assert "\n\n".join(messages) == "\n\n".join(rows)
 
 
 def test_refresh_summary_without_failed_providers_lists_plates_only():
