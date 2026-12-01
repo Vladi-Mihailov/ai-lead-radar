@@ -76,7 +76,7 @@ class _Provider(FineProvider):
 
     async def search_by_plate_detailed(self, plate, *, refresh_page=False):
         records = await self.search_by_plate(plate)
-        reported = len(records) + 1 if plate in self.incomplete else None
+        reported = len(records) + 1 if plate in self.incomplete else len(records)
         return ProviderSearchResult(records=records, reported_count=reported)
 
 
@@ -957,11 +957,14 @@ async def test_cancel_and_clear(fx):
 
 async def test_receipt_paid_by_absence_is_shown_as_paid_with_its_basis(fx):
     """«🧾 Статусы оплаты»: 🟢 с основанием «по данным police.ge, не
-    банковское подтверждение»; менеджер может снять отметку."""
-    task, _ = fx.car(_CAR, [("GE1", 50)])
+    банковское подтверждение»; квитанции уже нет в базе полиции — только
+    просмотр."""
+    task, _ = fx.car(_CAR, [("GE1", 50), ("GE2", 70)])
     await fx.check(task)
     status_id = fx.status(_CAR, "GE1").id
-    fx.tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=datetime(2026, 11, 18, 19, 0))
+    fx.tracker.record_full_check(
+        _CAR, [_record(_CAR, "GE2", 70)], complete=True, at=datetime(2026, 11, 18, 19, 0),
+    )
 
     screen = await _open_car(fx)
     detail = fx.controller.handle_fine_status_open(status_id, chat_id=_CHAT, telegram_user_id=_TRUSTED)
@@ -969,22 +972,30 @@ async def test_receipt_paid_by_absence_is_shown_as_paid_with_its_basis(fx):
     assert "№GE1 — 50 ₾ — 🟢 Оплачен · нет в полной проверке police.ge 18.11.2026" in screen.text
     assert "Основание (по данным police.ge, не банковское подтверждение): нет в полной проверке police.ge " \
         "18.11.2026 19:00 UTC" in detail.text
+    # в базе полиции её уже нет — только просмотр, как у ⚪ (снова найдена —
+    # станет 🔴 сама); у GE2, которая в базе, кнопка есть
+    assert [label for row in screen.inline_buttons for label, _ in row] == ["№GE2 · 🔴"]
     labels = [label for row in detail.inline_buttons for label, _ in row]
-    assert texts.FINE_STATUS_ACTION_UNPAID_LABEL in labels
+    assert labels == [texts.FINE_STATUS_BACK_LABEL]
+    action = fx.controller.handle_fine_status_action(status_id, "unpaid", chat_id=_CHAT, telegram_user_id=_TRUSTED)
+    assert action.text == texts.FINE_STATUS_NOT_FOUND_TEXT
 
 
 async def test_gone_receipt_without_payment_is_shown_but_not_actionable(fx):
-    task, _ = fx.car(_CAR, [("GE1", 50)])
+    task, _ = fx.car(_CAR, [("GE1", 50), ("GE2", 70)])
     await fx.check(task)
     status_id = fx.status(_CAR, "GE1").id
-    fx.tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=datetime(2026, 11, 18, 19, 0))
-    fx.tracker.mark_unpaid(status_id, actor_user_id=_TRUSTED, note="ошибка")  # менеджер снял отметку
+    fx.tracker.record_full_check(
+        _CAR, [_record(_CAR, "GE2", 70)], complete=True, at=datetime(2026, 11, 18, 19, 0),
+    )
+    # отметку сняли в обход экрана (например, до этого изменения) — ⚪
+    fx.tracker.mark_unpaid(status_id, actor_user_id=_TRUSTED, note="ошибка")
 
     screen = await _open_car(fx)
     action = fx.controller.handle_fine_status_action(status_id, "paid", chat_id=_CHAT, telegram_user_id=_TRUSTED)
 
-    assert "⚪ Больше не отображается в базе полиции" in screen.text
-    assert screen.inline_buttons is None
+    assert "№GE1 — 50 ₾ — ⚪ Больше не отображается в базе полиции" in screen.text
+    assert [label for row in screen.inline_buttons for label, _ in row] == ["№GE2 · 🔴"]
     assert action.text == texts.FINE_STATUS_NOT_FOUND_TEXT
 
 
@@ -1587,6 +1598,16 @@ async def test_statistics_debt_drops_and_paid_grows_when_a_fine_is_absent(fx):
 
     fx.provider.records[_CAR] = []
     await fx.check(task)
+    empty = fx.controller._format_statistics_reply().text.splitlines()
+
+    # закрыт пустым ответом — 🟢 и вне долга, но до следующей проверки
+    # машина в списке как оплаченная (защита от ложного нуля)
+    assert "🔴 Неоплачено: 0 штрафов" in empty
+    assert "🟢 Оплачено: 150 ₾ (2 шт.)" in empty
+
+    fx.tracker.record_full_check(
+        _CAR, [], complete=True, empty_confirmed=True, at=datetime.now(timezone.utc) + timedelta(hours=13),
+    )
     last = fx.controller._format_statistics_reply().text
 
     assert "Автомобили со штрафами: 0" in last.splitlines()
@@ -1616,3 +1637,15 @@ async def test_history_receipt_closed_by_the_backfill_shows_the_plain_text_witho
     assert text == f"✅ {format_plate_for_telegram(_CAR)}: неоплаченных штрафов нет.\n\nНа данный момент неоплаченных штрафов нет."
     assert fx.provider.records.get(_CAR) == []  # проверок не было: провайдер не трогали
 
+
+
+
+async def test_one_off_check_shows_a_receipt_present_again_as_unpaid(fx):
+    """Разовая проверка статусы не пишет: квитанция, которую police.ge снова
+    показывает, не может быть «🟢 по отсутствию» — в сумме она есть."""
+    task, _ = fx.car(_CAR, [("GE1", 50)])
+    await fx.check(task)
+    fx.tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True)
+    assert fx.status(_CAR, "GE1").payment_status == "paid"
+
+    assert fx.controller._manager_statuses(_CAR) == {"GE1": "unpaid"}

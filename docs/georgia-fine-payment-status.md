@@ -104,18 +104,29 @@ Owner decision: a previously detected receipt that is not paid (🔴, 🟡 or
 once, with `payment_source = absent_in_complete_police_ge_check`, and its
 presence becomes `gone`. A second absence 12 h later is no longer needed.
 
-- **Reliable answers only.** An error, a circuit-breaker read from the
-  database, an incomplete answer (`count` ≠ number of records) and an empty
-  answer that the second request did not confirm change nothing. An empty
-  answer contradicted by the confirmation request (it found fines) is not
-  trusted either: the found receipts are recorded, the absent ones stay as
-  they are.
+- **Reliable answers only.** These change nothing:
+  - an error;
+  - a circuit-breaker read from the database;
+  - an incomplete answer (`count` ≠ number of records) or an answer without
+    `count`;
+  - an empty answer that the second request did not confirm;
+  - an empty answer contradicted by the confirmation request (the first
+    answer was empty, the second found fines): the found receipts are
+    recorded, the absent ones stay as they are.
+
+  A receipt that a check or the feed listed *after* the answer was fetched is
+  never closed by that answer.
+- **False zeros.** A receipt that was in police.ge (`listed`) and is closed
+  by an *empty* answer is 🟢 at once, but its presence is `missing`. The
+  plate stays in the evening re-check until the next complete check makes it
+  ⚪, or 🔴 again if police.ge lists it.
 - **History.** The status row keeps the amount and the last time police.ge
   listed the receipt. The 🧾 screen shows «🟢 Оплачен · нет в полной проверке
   police.ge DD.MM.YYYY» and the basis «по данным police.ge, не банковское
-  подтверждение». The `paid_absent` event stores, as JSON: the original
-  amount, the last amount to pay (Georgian Card, not below the original),
-  the last listing, the time of the check and the previous status.
+  подтверждение». A receipt no longer in police.ge is read-only there, as ⚪
+  was. The `paid_absent` event stores, as JSON: the original amount, the last
+  amount to pay (Georgian Card, not below the original), the last listing,
+  the time of the check, the previous status and the new presence.
 - **Reappearance.** If a check or the feed finds such a receipt again, it is
   🔴 again (`absence_payment_reverted`). Receipts marked 🟢 by a receipt, the
   payment page or a manager keep the old lifecycle (`missing`, then ⚪ after
@@ -125,7 +136,8 @@ presence becomes `gone`. A second absence 12 h later is no longer needed.
 - **Statistics.** The car list and «🔴 Неоплачено» lose the receipt. The
   header «🟢 Оплачено» also counts 🟢 receipts that are no longer in police.ge.
 - **Check frequency.** A plate whose receipt was paid by absence is not
-  followed up in the evening re-check.
+  followed up in the evening re-check after it went ⚪ (only the `missing`
+  case above waits for one more check).
 
 **Closing the ⏳ backlog:**
 - `scripts/georgia_absence_paid_backfill.py` (dry-run by default, `--only
@@ -147,8 +159,9 @@ Rules:
   Receipts absent from it are not counted as missing.
 - An empty result counts only if a second request 5 s later is empty too
   (the false-zero guard). That guard now always fires for a plate that still
-  has non-⚪ receipts, even when the task's saved total is 0. So a ⚪ that
-  rests on empty results takes four empty answers on two different days.
+  has non-⚪ receipts, even when the task's saved total is 0. A receipt from
+  police.ge closed by empty answers is ⚪ only after the next complete check
+  (see "False zeros" above).
 - A plate stays in the evening re-check for 3 days after a 🟢 receipt of a
   manager went ⚪. If the receipt shows up again it returns to its previous
   status, without a "new fine" message.
@@ -185,8 +198,9 @@ On its first start the bot creates statuses from the existing
     separate ⏳ line (see "Client delivery" below);
   - a manager mark wins: a ⏳ receipt marked 🟡 is counted as 🟡 debt, and
     one marked 🟢 as paid;
-  - ⚪ only after two *new* successful complete checks without it, at least
-    12 h apart;
+  - until 01.12.2026: ⚪ only after two *new* successful complete checks
+    without it, at least 12 h apart; since then one new reliable complete
+    check without it makes it 🟢 (see "Rule since 01.12.2026");
   - one new check that finds it turns it 🔴 again;
   - errors, unconfirmed empty answers, incomplete answers and cached reads
     change nothing;

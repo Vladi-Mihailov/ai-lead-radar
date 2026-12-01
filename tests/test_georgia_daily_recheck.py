@@ -89,7 +89,8 @@ class _Provider(FineProvider):
         self.calls.append((plate, refresh_page))
         if plate in self.errors:
             raise self.errors[plate]
-        return ProviderSearchResult(records=list(self.records.get(plate, [])))
+        records = list(self.records.get(plate, []))
+        return ProviderSearchResult(records=records, reported_count=len(records))
 
 
 class _Fixture:
@@ -385,17 +386,23 @@ async def test_all_fines_paid_empty_answers_are_confirmed_and_followed_up(fx):
     assert "AA111BB" not in fx.make_service().select_plates()
 
 
-async def test_receipt_paid_by_absence_is_not_rechecked_on_the_next_nights(fx):
-    """Одной достоверной полной проверки достаточно: номер, чей штраф
-    оплачен по правилу отсутствия, вечером больше не проверяется (лишних
-    запросов к police.ge нет), уведомлений нет."""
+async def test_receipt_closed_by_an_empty_answer_gets_one_follow_up_and_no_more(fx):
+    """Штраф из базы полиции закрыт пустым ответом: 🟢 сразу, номер
+    перепроверяется ещё одной вечерней проверкой (защита от ложного нуля),
+    после неё ⚪ — и больше не проверяется; уведомлений нет."""
     fx.car_with_fines("AA111BB", "GE1")
     status_id = fx.tracker.statuses_by_protocol("AA111BB")["GE1"].id
     fx.provider.records["AA111BB"] = []
     await fx.service.tick()
     status = fx.tracker.get(status_id)
-    assert (status.presence, status.payment_status) == (PRESENCE_GONE, "paid")
-    calls_after_first_night = len(fx.provider.calls)
+    assert (status.presence, status.payment_status) == (PRESENCE_MISSING, "paid")
+
+    fx.clock.now += timedelta(days=1)
+    follow_up = fx.make_service()
+    assert "AA111BB" in follow_up.select_plates()
+    await follow_up.tick()
+    assert fx.tracker.get(status_id).presence == PRESENCE_GONE
+    calls_after_follow_up = len(fx.provider.calls)
 
     for _ in range(3):
         fx.clock.now += timedelta(days=1)
@@ -403,8 +410,17 @@ async def test_receipt_paid_by_absence_is_not_rechecked_on_the_next_nights(fx):
         assert "AA111BB" not in service.select_plates()
         await service.tick()
 
-    assert len(fx.provider.calls) == calls_after_first_night
+    assert len(fx.provider.calls) == calls_after_follow_up
+    assert fx.tracker.get(status_id).payment_status == "paid"
     assert fx.fines.list_pending_notifications() == []
+
+
+async def test_receipt_closed_by_a_non_empty_answer_is_not_followed_up(fx):
+    fx.car_with_fines("AA111BB", "GE1", "GE2")
+    fx.provider.records["AA111BB"] = [_record("AA111BB", "GE2")]
+    await fx.service.tick()
+    status = fx.tracker.statuses_by_protocol("AA111BB")["GE1"]
+    assert (status.presence, status.payment_status) == (PRESENCE_GONE, "paid")
 
 
 async def test_yesterdays_failures_go_to_the_end_of_the_queue(fx):

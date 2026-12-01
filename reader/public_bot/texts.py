@@ -17,6 +17,7 @@ from reader.fines.payment_status import (
     PAYMENT_NEEDS_REVIEW,
     PAYMENT_PAID,
     PAYMENT_UNPAID,
+    PRESENCE_GONE,
     PRESENCE_MISSING,
     PRESENCE_UNVERIFIED,
     SOURCE_ABSENT,
@@ -1509,7 +1510,7 @@ def format_fine_status_car(*, car_number: str, statuses: list[FineStatus], sourc
         elif status.payment_source == SOURCE_ABSENT and status.gone_at is not None:
             line += f" · нет в полной проверке police.ge {status.gone_at:%d.%m.%Y}"
         lines.append(line)
-    if any(status.display_status != DISPLAY_GONE for status in statuses):
+    if any(status.presence != PRESENCE_GONE for status in statuses):
         lines.extend(["", "Нажмите на штраф, чтобы изменить статус оплаты."])
     return "\n".join(lines)
 

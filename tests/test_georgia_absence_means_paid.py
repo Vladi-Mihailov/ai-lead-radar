@@ -128,7 +128,7 @@ def test_stage_by_kind_applies_the_rule_with_history_and_is_idempotent(db):
         # сумма Georgian Card ниже исходной — к оплате, как её видел клиент, исходная
         "last_payable_amount": 50.0, "last_listed_at": "2026-11-16 11:46:00",
         "absent_check_at": "2026-12-01 14:05:52", "previous_presence": "unverified",
-        "previous_payment_status": "unpaid", "backfill": True,
+        "previous_payment_status": "unpaid", "presence": "gone", "backfill": True,
     }
     assert db.tracker.get(db.ids["missing"]).payment_status == PAYMENT_UNPAID  # другой вид — не в этом этапе
 
@@ -139,6 +139,8 @@ def test_stage_by_kind_applies_the_rule_with_history_and_is_idempotent(db):
     assert again == []  # повторный запуск ничего не находит и не пишет событий
     missing = db.tracker.get(db.ids["missing"])
     assert json.loads(db.tracker.events(missing.id)[-1]["note"])["last_payable_amount"] == 300.0
+    # «не найден один раз» — 🟢, но до следующей полной проверки 'missing'
+    assert (missing.presence, missing.payment_status) == (PRESENCE_MISSING, PAYMENT_PAID)
     gone = db.tracker.get(db.ids["gone"])
     assert gone.gone_at == datetime(2026, 11, 19, 3, 0)  # первое отсутствие, не второе
     assert db.tracker.get(db.ids["gone_review"]).payment_status == PAYMENT_PAID
@@ -158,8 +160,11 @@ def test_breakdown_and_backlog_after_the_backfill(db):
 
     gone_paid = db.tracker.gone_paid_breakdown()
 
-    assert (gone_paid.paid_count, gone_paid.paid_amount) == (5, 50 + 100 + 40 + 30)  # вкл. 🟢 менеджера
+    assert (gone_paid.paid_count, gone_paid.paid_amount) == (4, 50 + 40 + 30)  # вкл. 🟢 менеджера
     assert db.tracker.breakdown_for_cars(["EE005EE"])["EE005EE"].unpaid_amount == 70
+    # 'missing' 🟢 ещё в списке машин как оплаченный, но не в долге
+    cc = db.tracker.breakdown_for_cars(["CC003CC"])["CC003CC"]
+    assert (cc.unpaid_amount, cc.paid_amount) == (0, 100)
     assert db.tracker.recently_gone_car_numbers(at=_NOW) == []  # без перепроверок по отсутствию
 
 
@@ -208,3 +213,17 @@ def test_revert_touches_only_receipts_paid_by_absence(db):
     status = db.tracker.get(paid_id)
     assert (status.payment_status, status.payment_source, status.payment_note) == (PAYMENT_UNPAID, "feed", None)
     assert [e["event"] for e in db.tracker.events(paid_id)][-2:] == ["paid_absent", "absence_payment_reverted"]
+
+
+def test_backfill_skips_a_receipt_found_again_after_it_was_read(db):
+    """Гонка: скрипт прочитал кандидата, а бот тем временем снова нашёл
+    квитанцию — защищённый UPDATE её не трогает."""
+    status = db.tracker.get(db.ids["gone"])
+    db.tracker._note_listed(status.car_number, status.protocol_no, 50, at=_NOW, source="check")
+
+    assert not db.repository.mark_paid_by_absence(
+        status.id, absent_at=_NOW, at=_NOW, note="x", details="{}",
+        expected_presence=status.presence, expected_last_listed_at=status.last_listed_at,
+    )
+    assert db.tracker.get(status.id).presence == PRESENCE_LISTED
+    assert db.tracker.get(status.id).payment_status == PAYMENT_UNPAID

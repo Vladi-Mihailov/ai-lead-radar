@@ -348,6 +348,7 @@ class FineCheckService:
         if is_fine_output_suppressed(task.car_number):
             return self._suppressed_result()
 
+        answered_at = datetime.now(timezone.utc)
         try:
             search_result, zero_confirmed, contradicted = await self._fetch_trusted(task.car_number, [task])
         except FineProviderError as exc:
@@ -363,6 +364,7 @@ class FineCheckService:
         result = await self._finalize(task, records, started_at)
         self._track_full_check(
             task.car_number, search_result, zero_confirmed=zero_confirmed, contradicted=contradicted,
+            answered_at=answered_at,
         )
         return result
 
@@ -422,6 +424,7 @@ class FineCheckService:
         # навсегда осталась бы в статистике долга), без строк detected_fines
         # и уведомлений — новый штраф уходит оператору ровно по задачам из
         # tasks. Они же — свидетельство долга для false-zero guard.
+        answered_at = datetime.now(timezone.utc)
         try:
             search_result, zero_confirmed, contradicted = await self._fetch_trusted(
                 car_number, [*tasks, *snapshot_only_tasks], refresh_page=refresh_page,
@@ -441,7 +444,10 @@ class FineCheckService:
             for task in tasks
         }
         # Статусы — ОДИН раз на физический номер (одна внешняя проверка).
-        self._track_full_check(car_number, search_result, zero_confirmed=zero_confirmed, contradicted=contradicted)
+        self._track_full_check(
+            car_number, search_result, zero_confirmed=zero_confirmed, contradicted=contradicted,
+            answered_at=answered_at,
+        )
         return results
 
     async def check_plate_readonly(self, car_number: str) -> OneOffCheckResult:
@@ -557,7 +563,8 @@ class FineCheckService:
             "Georgia fine check plate=%s result_count=%d total=%s zero_confirmation=%s",
             car_number, len(records), _format_amount(total), confirmation,
         )
-        return search_result, confirmation and not records, confirmation and bool(records)
+        # Опровергнут — пустой первый ответ, а повторный нашёл записи.
+        return search_result, confirmation and not records, confirmation and first_count == 0 and bool(records)
 
     def _has_listed_receipts(self, car_number: str) -> bool:
         if self._status_tracker is None:
@@ -643,7 +650,7 @@ class FineCheckService:
 
     def _track_full_check(
         self, car_number: str, search_result: ProviderSearchResult, *, zero_confirmed: bool,
-        contradicted: bool = False,
+        contradicted: bool = False, answered_at: datetime | None = None,
     ) -> None:
         """Статусы оплаты после успешной полной проверки (см.
         reader/fines/payment_status.py). Это дополнительный слой поверх уже
@@ -657,6 +664,13 @@ class FineCheckService:
                 "absent receipts are not treated as gone",
                 search_result.reported_count, len(search_result.records),
             )
+        elif search_result.reported_count is None:
+            # Без data.count полноту ответа не проверить, а отсутствие
+            # штрафа в ответе теперь сразу значит «оплачен» — такой ответ
+            # квитанций не закрывает (найденные отмечаются).
+            logger.warning(
+                "Georgia fine check: police.ge answer without count — absent receipts are not treated as paid",
+            )
         elif contradicted:
             # Первый ответ был пустым, повторный нашёл штрафы: источник только
             # что противоречил сам себе — найденные отмечаются, отсутствующие
@@ -667,8 +681,9 @@ class FineCheckService:
             )
         try:
             self._status_tracker.record_full_check(
-                car_number, search_result.records, complete=search_result.complete and not contradicted,
-                empty_confirmed=zero_confirmed,
+                car_number, search_result.records,
+                complete=search_result.complete and search_result.reported_count is not None and not contradicted,
+                empty_confirmed=zero_confirmed, answered_at=answered_at,
             )
             if search_result.source_updated_on is not None:
                 self._status_tracker.record_source_updated_on(search_result.source_updated_on)

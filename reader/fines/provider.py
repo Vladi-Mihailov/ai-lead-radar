@@ -61,10 +61,10 @@ class ProviderSearchResult:
     @property
     def complete(self) -> bool:
         """False только когда источник сам сообщил другое число записей.
-        Без count (старый REDNET) ответ считается полным: searchByAuto
-        отдаёт все квитанции номера одним ответом (у нас максимум 9 при
-        странице в 30), а от разового усечённого ответа защищает правило
-        двух проверок с интервалом (см. FineStatusTracker)."""
+        Ответ без count (старый REDNET) статусы оплаты всё равно не
+        считают достаточным для «нет в ответе — оплачен» (см.
+        FineCheckService._track_full_check): с правилом одной проверки
+        усечённый ответ без count закрыл бы настоящие штрафы."""
         return self.reported_count is None or self.reported_count == len(self.records)
 
 

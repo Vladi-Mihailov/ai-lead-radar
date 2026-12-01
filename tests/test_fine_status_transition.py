@@ -20,6 +20,7 @@
   скрывают."""
 
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -80,6 +81,8 @@ class _Provider(FineProvider):
         result = queue.pop(0) if len(queue) > 1 else queue[0]
         if isinstance(result, Exception):
             raise result
+        if result.reported_count is None:  # police.ge отдаёт data.count
+            result = replace(result, reported_count=len(result.records))
         return result
 
 
@@ -324,12 +327,18 @@ async def test_one_new_complete_check_without_the_receipt_marks_it_paid(legacy):
     provider.responses["BB222CC"] = [empty, empty]
     await service.check_task(legacy.tasks.get(zero.id))
     statuses = _statuses(tracker)
-    for protocol in ("GE4", "GE3"):
+    for protocol, presence in (("GE4", PRESENCE_GONE), ("GE3", PRESENCE_MISSING)):
         status = statuses[("BB222CC", protocol)]
         assert (status.presence, status.payment_status, status.payment_source) == (
-            PRESENCE_GONE, "paid", "absent_in_complete_police_ge_check",
+            presence, "paid", "absent_in_complete_police_ge_check",
         )
-        assert status.gone_at == clock["now"]
+    # ⏳ из истории — ⚪ сразу; 🔴 из базы полиции, закрытый пустым ответом,
+    # ждёт следующей полной проверки (защита от ложного нуля)
+    assert statuses[("BB222CC", "GE4")].gone_at == clock["now"]
+    clock["now"] += timedelta(hours=24)
+    provider.responses["BB222CC"] = [empty, empty]
+    await service.check_task(legacy.tasks.get(zero.id))
+    assert _statuses(tracker)[("BB222CC", "GE3")].presence == PRESENCE_GONE
     repository.close()
 
 

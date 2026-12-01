@@ -107,8 +107,10 @@ from reader.fines.payment_status import (
     PAYMENT_NEEDS_REVIEW,
     PAYMENT_PAID,
     PAYMENT_UNPAID,
+    PRESENCE_GONE,
     PRESENCE_UNVERIFIED,
     SNAPSHOT_TOLERANCE,
+    SOURCE_ABSENT,
     SOURCE_PAYMENT_PAGE,
     DebtBreakdown,
     FineStatus,
@@ -821,12 +823,17 @@ class ConversationController:
         штрафов из живой проверки ("🔎 Поиск", разовая проверка): 🟢 в сумму
         не входит (см. texts.format_search_money_line). Отметка оплаты, а не
         отображаемый статус: разовая проверка статусы не пишет, и 🟢,
-        вернувшийся после ⚪, иначе остался бы 'gone' и попал в сумму. None —
-        статусы не ведутся."""
+        вернувшийся после ⚪, иначе остался бы 'gone' и попал в сумму. 🟢 по
+        правилу отсутствия здесь — 🔴: живой ответ, раз штраф в нём есть,
+        его опровергает. None — статусы не ведутся."""
         if self._fine_status is None:
             return None
         return {
-            protocol_no: status.payment_status
+            protocol_no: (
+                PAYMENT_UNPAID
+                if status.payment_status == PAYMENT_PAID and status.payment_source == SOURCE_ABSENT
+                else status.payment_status
+            )
             for protocol_no, status in self._fine_status.statuses_by_protocol(car_number).items()
         }
 
@@ -1851,7 +1858,7 @@ class ConversationController:
                 _mb_kb().encode_fine_status_open_callback(status.id),
             )]
             for status in statuses
-            if status.display_status != DISPLAY_GONE
+            if status.presence != PRESENCE_GONE
         ][:_FINE_STATUS_MAX_BUTTONS]
         if not buttons:
             return BotReply(text=text, show_main_menu=True)
@@ -1860,7 +1867,7 @@ class ConversationController:
     def _format_fine_status_detail_reply(self, status: FineStatus, *, notice: str | None = None) -> BotReply:
         kb = _mb_kb()
         rows: list[list[tuple[str, bytes]]] = []
-        if status.display_status != DISPLAY_GONE:
+        if status.presence != PRESENCE_GONE:
             rows.append([(texts.FINE_STATUS_ACTION_PAID_LABEL, kb.encode_fine_status_action_callback(status.id, "paid"))])
             rows.append([(
                 texts.FINE_STATUS_ACTION_FAILED_LABEL, kb.encode_fine_status_action_callback(status.id, "failed"),
@@ -1902,7 +1909,7 @@ class ConversationController:
         if not self._fine_status_allowed(telegram_user_id):
             return None
         status = self._fine_status_or_none(status_id)
-        if status is None or status.display_status == DISPLAY_GONE:
+        if status is None or status.presence == PRESENCE_GONE:
             self._clear_state(chat_id)
             return BotReply(text=texts.FINE_STATUS_NOT_FOUND_TEXT, show_main_menu=True)
         if action == "paid":
@@ -1937,7 +1944,7 @@ class ConversationController:
             self._clear_state(chat_id)
             return BotReply(text=texts.CALLBACK_NOT_AUTHORIZED_TEXT, show_main_menu=True)
         status = self._fine_status_or_none(payload.get("status_id"))
-        if status is None or status.display_status == DISPLAY_GONE:
+        if status is None or status.presence == PRESENCE_GONE:
             self._clear_state(chat_id)
             return BotReply(text=texts.FINE_STATUS_NOT_FOUND_TEXT, show_main_menu=True)
         note = clean_note(raw_text)
@@ -1955,7 +1962,7 @@ class ConversationController:
             self._clear_state(chat_id)
             return BotReply(text=texts.CALLBACK_NOT_AUTHORIZED_TEXT, show_main_menu=True)
         status = self._fine_status_or_none(payload.get("status_id"))
-        if status is None or status.display_status == DISPLAY_GONE:
+        if status is None or status.presence == PRESENCE_GONE:
             self._clear_state(chat_id)
             return BotReply(text=texts.FINE_STATUS_NOT_FOUND_TEXT, show_main_menu=True)
         page_text = clean_note(raw_text)
