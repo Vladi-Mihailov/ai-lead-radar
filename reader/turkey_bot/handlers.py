@@ -65,7 +65,13 @@ from reader.turkey_bot.keyboards import (
 from reader.turkey_bot.known_users_repository import TurkeyBotKnownUsersRepository
 from reader.protocol_support.service import ProtocolSupportService
 from reader.protocol_support.telethon_gateway import handle_private_support
-from reader.turkey_bot.texts import BACK_LABEL, DEBT_REPORT_EXPIRED_TEXT, MAIN_MENU_TEXT, UNKNOWN_BUTTON_TEXT
+from reader.turkey_bot.texts import (
+    BACK_LABEL,
+    DEBT_REFRESH_STARTED_TEXT,
+    DEBT_REPORT_EXPIRED_TEXT,
+    MAIN_MENU_TEXT,
+    UNKNOWN_BUTTON_TEXT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -370,6 +376,18 @@ def register(
             # ждать этого перед снятием спиннера кнопки означало бы риск
             # "зависшего" индикатора загрузки у менеджера.
             await event.answer()
+            if is_trusted:
+                # Кнопки подтверждения снимаются сразу: повторное нажатие ✅
+                # на этом сообщении — и во время проверки, и после неё —
+                # вторую массовую проверку не запустит (во время проверки её
+                # и так не даёт TurkeyDebtRefreshService). Итог придёт
+                # отдельным сообщением — новым отчётом статистики.
+                try:
+                    await event.edit(DEBT_REFRESH_STARTED_TEXT, buttons=None)
+                except MessageNotModifiedError:
+                    pass
+                except Exception:
+                    logger.warning("Turkey debt refresh: не удалось снять кнопки подтверждения", exc_info=True)
             reply = await controller.handle_debt_refresh_confirm(telegram_user_id=event.sender_id)
             await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=False)
             return
@@ -426,8 +444,9 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
     my_cars/check-picker > manager_cars_page_options > manager_car_detail_page >
     car_delete_confirm > car_card > check_now_confirmation > cta_buttons
     (+ back_to_car_id, если задан) > back_to_car_id (один) >
-    show_georgian_bot_link > help_keyboard > show_main_menu (если нет
-    extra_texts). manager_cars_page_options/manager_car_detail_page — см.
+    show_georgian_bot_link > help_keyboard > отчёт статистики (листание +
+    🔄, см. debt_report_keyboard) > подтверждение проверки > 🔄 >
+    show_main_menu (если нет extra_texts). manager_cars_page_options/manager_car_detail_page — см.
     задачу "Реализуем manager/trusted 'Мои автомобили' для Turkey bot" —
     ОТДЕЛЬНЫЕ поля от my_cars выше, никогда не заданы одновременно с ним
     (см. ConversationController: self-service и manager — разные ветки

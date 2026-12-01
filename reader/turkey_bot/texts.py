@@ -1036,6 +1036,9 @@ DEBT_REFRESH_BUTTON_LABEL = "🔄 Проверить авто с задолже�
 DEBT_REFRESH_NONE_TEXT = "✅ Автомобилей с задолженностью нет."
 DEBT_REFRESH_IN_PROGRESS_TEXT = "⚠️ Проверка автомобилей уже выполняется."
 DEBT_REFRESH_CANCELLED_TEXT = "Отменено."
+# Подтверждение после нажатия «✅ Проверить N авто» — без кнопок (повторное
+# нажатие не запускает вторую проверку), итог — отдельным сообщением.
+DEBT_REFRESH_STARTED_TEXT = "⏳ Проверяю автомобили… Результат придёт отдельным сообщением."
 # Суточная очередь GİB (см. reader/turkey_bot/gib/daily_queue.py): массовое
 # обновление GİB не запрашивает.
 DEBT_REFRESH_GIB_NOT_REQUESTED_LINE = (
@@ -1093,16 +1096,31 @@ def format_debt_refresh_summary(
 
     detail_lines = []
     if outcome.partial_car_numbers:
-        detail_lines.append("Частично: " + ", ".join(_format_partial_plates(outcome)))
+        detail_lines.append("Частично: " + _join_capped_plates(_format_partial_plates(outcome)))
     if outcome.error_car_numbers:
         detail_lines.append(
-            "Не удалось проверить: " + ", ".join(format_plate_for_telegram(p) for p in outcome.error_car_numbers)
+            "Не удалось проверить: "
+            + _join_capped_plates([format_plate_for_telegram(p) for p in outcome.error_car_numbers])
         )
     if detail_lines:
         lines.append("")
         lines.extend(detail_lines)
 
     return "\n".join(lines + gib_note)
+
+
+# Итог проверки — заголовок нового отчёта статистики (см.
+# reader/turkey_bot/debt_report.py): при сбое провайдера у многих машин
+# полный список номеров не дал бы странице уместиться в одно сообщение.
+# Как у Georgia-бота — не больше стольких номеров в списке, дальше «и ещё N»
+# (число частично/не проверенных машин всегда показано строкой выше).
+_DEBT_REFRESH_PLATES_SHOWN = 20
+
+
+def _join_capped_plates(items: list[str]) -> str:
+    shown = items[:_DEBT_REFRESH_PLATES_SHOWN]
+    hidden_count = len(items) - len(shown)
+    return ", ".join(shown) + (f" и ещё {hidden_count}" if hidden_count else "")
 
 
 def _format_partial_plates(outcome: TurkeyRefreshOutcome) -> list[str]:

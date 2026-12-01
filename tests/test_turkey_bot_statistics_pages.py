@@ -497,7 +497,10 @@ async def test_check_button_keeps_the_statistics_and_the_result_is_a_new_report(
     confirm = _FakeCallback(b"turkeydebtrefreshyes")
     await handler(confirm)
 
-    assert "edit" not in confirm.names() and confirm.names()[0] == "answer"
+    # Подтверждение теряет кнопки ДО проверки (повторное ✅ ничего не
+    # запустит), итог — новым сообщением; сообщение статистики не трогается.
+    assert confirm.names() == ["answer", "edit", "respond"]
+    assert confirm.calls[1] == ("edit", texts.DEBT_REFRESH_STARTED_TEXT, None)
     result_text, result_buttons = confirm.calls[-1][1], confirm.calls[-1][2]
     assert result_text.startswith("🔄 Проверка завершена\n🕒 Сформировано:")
     assert "ℹ️ GİB не запрашивался" in result_text
@@ -535,3 +538,37 @@ async def test_old_message_check_button_still_works(fx):
 
     assert event.calls[-1][0] == "respond"
     assert event.calls[-1][1] == texts.format_debt_refresh_prompt(2)
+
+
+async def test_long_check_result_still_pages_in_one_message(fx):
+    """Ревью: KGM не ответил ни по одной из 35 машин — список номеров в
+    итоге проверки ограничен (как у Georgia-бота), и каждая страница нового
+    отчёта остаётся одним сообщением Telegram."""
+    plates = [_plate(i) for i in range(35)]
+    for i, plate in enumerate(plates):
+        fx.car(plate, _run(Decimal(500 + i), Decimal(300 + i)), owner=_CLIENT + i)
+        fx.check_service.answers[plate] = (
+            _result("avrasya", ProviderStatus.NO_DEBT), _result("kgm", ProviderStatus.ERROR),
+        )
+
+    reply = await fx.controller.handle_debt_refresh_confirm(telegram_user_id=_MANAGER)
+    pages = fx.pages(reply)
+
+    assert "⚠️ Проверено частично: 35" in reply.text
+    assert "и ещё 15" in reply.text
+    assert len(pages) > 1
+    for page in pages:
+        assert len(page) <= MESSAGE_CHAR_LIMIT
+        assert _split_telegram_text(page) == [page]
+    shown = " ".join(page.split("Общая сумма:", 1)[1] for page in pages)
+    assert all(shown.count(format_plate_for_telegram(plate)) == 1 for plate in plates)
+
+
+async def test_confirm_of_an_ordinary_user_does_not_touch_the_message(fx):
+    _cars(fx, 2)
+    event = _FakeCallback(b"turkeydebtrefreshyes", sender_id=_CLIENT)
+
+    await _handler(fx)(event)
+
+    assert "edit" not in event.names()
+    assert fx.check_service.calls == []

@@ -637,3 +637,24 @@ def test_owner_display_keeps_real_name():
 def test_owner_display_dash_when_nothing_meaningful():
     display = texts.format_search_owner_display(first_name=".", last_name="-", username=None)
     assert display == "—"
+
+
+def test_refresh_summary_caps_long_plate_lists():
+    """Итог проверки — заголовок отчёта с листанием: при сбое провайдера у
+    многих машин в списках не больше 20 номеров, дальше «и ещё N»; числа
+    машин — полные."""
+    partial = tuple(f"34PAR{i:03d}" for i in range(25))
+    errors = tuple(f"34ERR{i:03d}" for i in range(23))
+    outcome = TurkeyRefreshOutcome(
+        checked=48, failed=48, failed_car_numbers=partial + errors, total_plates=48,
+        successful_plates=0, partial_plates=25, error_plates=23,
+        partial_car_numbers=partial, error_car_numbers=errors,
+    )
+
+    summary = texts.format_debt_refresh_summary(outcome)
+
+    assert "⚠️ Проверено частично: 25" in summary and "❌ Не удалось проверить: 23" in summary
+    partial_line = next(line for line in summary.splitlines() if line.startswith("Частично: "))
+    error_line = next(line for line in summary.splitlines() if line.startswith("Не удалось проверить: "))
+    assert partial_line.endswith(" и ещё 5") and partial_line.count(format_plate_for_telegram("34PAR000")[:9]) == 20
+    assert error_line.endswith(" и ещё 3") and error_line.count(format_plate_for_telegram("34ERR000")[:9]) == 20
