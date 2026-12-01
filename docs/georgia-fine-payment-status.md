@@ -118,8 +118,10 @@ presence becomes `gone`. A second absence 12 h later is no longer needed.
   never closed by that answer.
 - **False zeros.** A receipt that was in police.ge (`listed`) and is closed
   by an *empty* answer is 🟢 at once, but its presence is `missing`. The
-  plate stays in the evening re-check until the next complete check makes it
-  ⚪, or 🔴 again if police.ge lists it.
+  plate stays in the evening re-check until a complete check at least
+  `fine_disappearance_min_gap_hours` later makes it ⚪, or 🔴 again if
+  police.ge lists it. A ⏳ receipt from history closed by an empty answer is
+  ⚪ at once: it was already absent before the statuses.
 - **History.** The status row keeps the amount and the last time police.ge
   listed the receipt. The 🧾 screen shows «🟢 Оплачен · нет в полной проверке
   police.ge DD.MM.YYYY» and the basis «по данным police.ge, не банковское

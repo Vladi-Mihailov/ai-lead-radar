@@ -1015,7 +1015,9 @@ class FineStatusTracker:
             self._repository.record_full_check_time(car_number, now)
             return summary
 
-        answered = _as_naive_utc(answered_at) if answered_at is not None else None
+        # last_listed_at хранится с точностью до секунды — сравниваем так же
+        # (листинг в ту же секунду, что и запрос ответа, считается более новым).
+        answered = _as_naive_utc(answered_at).replace(microsecond=0) if answered_at is not None else None
         for status in self._repository.list_for_car(car_number, include_gone=False):
             if status.protocol_no in listed:
                 continue
@@ -1033,6 +1035,10 @@ class FineStatusTracker:
                     summary.gone += 1
                     summary.paid_by_absence += 1
                     summary.gone_protocols.append(status.protocol_no)
+                else:
+                    logger.info(
+                        "Georgia fine status: a receipt changed while the answer was processed — not closed",
+                    )
                 continue
             # Уже 🟢 (квитанция, страница оплаты, менеджер) — как раньше:
             # ⚪ после двух отсутствий с интервалом не меньше min_gap.
