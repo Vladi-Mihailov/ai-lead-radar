@@ -4,6 +4,7 @@
 менеджера с журналом, распознавание текста страницы оплаты. Номера и
 квитанции в тестах синтетические."""
 
+import json
 import sys
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -27,6 +28,7 @@ from reader.fines.payment_status import (
     PRESENCE_LISTED,
     PRESENCE_MISSING,
     PRESENCE_UNVERIFIED,
+    SOURCE_ABSENT,
     SOURCE_PAYMENT_PAGE,
     FineStatus,
     FineStatusRepository,
@@ -73,32 +75,60 @@ def test_full_check_creates_unpaid_listed_statuses(tracker):
     assert tracker.events(statuses["GE001"].id)[0]["event"] == "listed"
 
 
-def test_absent_once_is_missing_and_still_counts_as_debt(tracker):
+def test_absent_once_in_a_complete_check_is_paid_and_leaves_the_debt(tracker):
+    """Правило владельца: одной достоверной полной проверки без штрафа
+    достаточно — 🟢 (основание SOURCE_ABSENT), ⚪ по присутствию, долг
+    пересчитан, история квитанции на месте."""
     tracker.record_full_check(_CAR, [_record("GE001", 50), _record("GE002", 100)], complete=True, at=_T0)
 
-    tracker.record_full_check(_CAR, [_record("GE002", 100)], complete=True, at=_T0 + timedelta(hours=24))
+    summary = tracker.record_full_check(_CAR, [_record("GE002", 100)], complete=True, at=_T0 + timedelta(hours=24))
 
-    missing = _status(tracker, "GE001")
-    assert missing.presence == PRESENCE_MISSING
-    assert missing.display_status == PAYMENT_UNPAID  # прежний статус сохраняется
+    paid = _status(tracker, "GE001")
+    assert (paid.presence, paid.payment_status, paid.payment_source) == (PRESENCE_GONE, PAYMENT_PAID, SOURCE_ABSENT)
+    assert paid.display_status == PAYMENT_PAID
+    assert paid.gone_at == _T0 + timedelta(hours=24)
+    assert paid.amount == 50 and paid.last_listed_at == _T0  # история: сумма и последнее обнаружение
+    assert (summary.gone, summary.paid_by_absence, summary.gone_protocols) == (1, 1, ["GE001"])
     breakdown = tracker.breakdown_for_cars([_CAR])[_CAR]
-    assert breakdown.unpaid_amount == 150 and breakdown.unpaid_count == 2
+    assert (breakdown.unpaid_amount, breakdown.unpaid_count) == (100, 1)
+    gone_paid = tracker.gone_paid_breakdown()
+    assert (gone_paid.paid_amount, gone_paid.paid_count) == (50, 1)
+    events = tracker.events(paid.id)
+    assert [e["event"] for e in events] == ["listed", "paid_absent"]
+    details = json.loads(events[-1]["note"])
+    assert details["reason"] == "absent_in_complete_police_ge_check"
+    assert details["original_amount"] == 50
+    assert details["absent_check_at"] == "2026-11-19 19:00:00"
+    assert details["last_listed_at"] == "2026-11-18 19:00:00"
+    assert details["backfill"] is False
+    assert "нет в полной проверке police.ge 19.11.2026 19:00 UTC" in paid.payment_note
 
 
-def test_gone_only_after_two_successful_checks_with_gap(tracker):
+def test_one_confirmed_empty_check_is_enough_and_an_unconfirmed_one_changes_nothing(tracker):
     tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0)
-    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=1))
-    # вторая проверка без штрафа слишком быстро — ещё не ⚪
-    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=5))
-    assert _status(tracker, "GE001").presence == PRESENCE_MISSING
+    # пустой ответ без подтверждения повторным запросом — недостоверен
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=False, at=_T0 + timedelta(hours=1))
+    # неполный ответ (число записей не сошлось) — тоже
+    tracker.record_full_check(_CAR, [_record("GE007")], complete=False, at=_T0 + timedelta(hours=2))
+    assert _status(tracker, "GE001").presence == PRESENCE_LISTED
+    assert _status(tracker, "GE001").payment_status == PAYMENT_UNPAID
 
-    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=13))
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=3))
 
+    # 🟢 сразу и вне долга; закрыт пустым ответом — по присутствию ждёт
+    # следующей полной проверки (защита от ложного нуля)
+    paid = _status(tracker, "GE001")
+    assert (paid.presence, paid.payment_status, paid.payment_source) == (PRESENCE_MISSING, PAYMENT_PAID, SOURCE_ABSENT)
+    assert paid.display_status == PAYMENT_PAID
+    breakdown = tracker.breakdown_for_cars([_CAR])[_CAR]
+    # GE007 из неполного ответа тоже был в базе полиции — пустой ответ закрыл обе
+    assert (breakdown.unpaid_count, breakdown.paid_count) == (0, 2)
+    assert [e["event"] for e in tracker.events(paid.id)] == ["listed", "paid_absent"]
+
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=27))
     gone = _status(tracker, "GE001")
-    assert gone.presence == PRESENCE_GONE
-    assert gone.display_status == DISPLAY_GONE
+    assert (gone.presence, gone.payment_status) == (PRESENCE_GONE, PAYMENT_PAID)
     assert tracker.breakdown_for_cars([_CAR]) == {}
-    assert [e["event"] for e in tracker.events(gone.id)] == ["listed", "missing", "gone"]
 
 
 def test_unconfirmed_empty_answer_is_never_evidence(tracker):
@@ -113,13 +143,20 @@ def test_unconfirmed_empty_answer_is_never_evidence(tracker):
 def test_has_listed_receipts_and_gone_protocols(tracker):
     assert not tracker.has_listed_receipts(_CAR)
     tracker.record_full_check(_CAR, [_record("GE001"), _record("GE002")], complete=True, at=_T0)
+    tracker.mark_paid(_status(tracker, "GE002").id, actor_user_id=_MANAGER, note="TBC 1")
+
     tracker.record_full_check(_CAR, [_record("GE002")], complete=True, at=_T0 + timedelta(hours=1))
-    assert tracker.has_listed_receipts(_CAR)
-    assert tracker.gone_protocols(_CAR) == set()  # "missing" — ещё не ⚪
 
-    tracker.record_full_check(_CAR, [_record("GE002")], complete=True, at=_T0 + timedelta(hours=14))
+    assert tracker.has_listed_receipts(_CAR)  # GE002 ещё в базе полиции
+    assert tracker.gone_protocols(_CAR) == {"GE001"}  # оплачен по отсутствию — сразу ⚪
+    # по правилу отсутствия номер вечером повторно не проверяется
+    assert tracker.recently_gone_car_numbers(at=_T0 + timedelta(days=1)) == []
 
-    assert tracker.gone_protocols(_CAR) == {"GE001"}
+    # 🟢 менеджера живёт по-прежнему: ⚪ после двух отсутствий с интервалом
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=2))
+    assert _status(tracker, "GE002").presence == PRESENCE_MISSING
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=15))
+    assert tracker.gone_protocols(_CAR) == {"GE001", "GE002"}
     assert tracker.recently_gone_car_numbers(at=_T0 + timedelta(days=1)) == [_CAR]
     assert tracker.recently_gone_car_numbers(at=_T0 + timedelta(days=5)) == []
     assert tracker.car_numbers_with_statuses([_CAR, _OTHER_CAR]) == {_CAR}
@@ -134,8 +171,9 @@ def test_incomplete_response_never_counts_as_disappearance(tracker):
     assert _status(tracker, "GE001").presence == PRESENCE_LISTED
 
 
-def test_found_again_resets_missing(tracker):
+def test_found_again_resets_missing_of_a_receipt_paid_by_the_manager(tracker):
     tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0)
+    tracker.mark_paid(_status(tracker, "GE001").id, actor_user_id=_MANAGER, note="TBC 1")
     tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=24))
     tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0 + timedelta(hours=30))
     # снова пропал — отсчёт интервала начинается заново
@@ -144,7 +182,94 @@ def test_found_again_resets_missing(tracker):
 
     status = _status(tracker, "GE001")
     assert status.presence == PRESENCE_MISSING
+    assert status.payment_source != SOURCE_ABSENT  # отметка менеджера не подменяется
     assert "found_again" in [e["event"] for e in tracker.events(status.id)]
+
+
+def test_receipt_paid_by_absence_is_unpaid_again_when_it_reappears(tracker):
+    tracker.record_full_check(_CAR, [_record("GE001", 50), _record("GE002", 70)], complete=True, at=_T0)
+    tracker.record_full_check(_CAR, [_record("GE002", 70)], complete=True, at=_T0 + timedelta(hours=2))
+    assert (_status(tracker, "GE001").presence, _status(tracker, "GE001").payment_status) == (PRESENCE_GONE, PAYMENT_PAID)
+
+    tracker.record_full_check(_CAR, [_record("GE001", 50), _record("GE002", 70)], complete=True, at=_T0 + timedelta(hours=30))
+
+    status = _status(tracker, "GE001")
+    assert (status.presence, status.payment_status, status.payment_source) == (PRESENCE_LISTED, PAYMENT_UNPAID, "check")
+    assert status.payment_note is None
+    assert [e["event"] for e in tracker.events(status.id)] == [
+        "listed", "paid_absent", "reappeared", "absence_payment_reverted",
+    ]
+    assert tracker.breakdown_for_cars([_CAR])[_CAR].unpaid_amount == 120
+    assert tracker.gone_paid_breakdown().paid_count == 0
+
+
+def test_false_zero_closure_is_reverted_by_the_follow_up_check(tracker):
+    """Ложный ноль: штраф из базы полиции закрыт пустым ответом (🟢,
+    'missing'), следующая проверка его находит — снова 🔴, в долге."""
+    tracker.record_full_check(_CAR, [_record("GE001", 50)], complete=True, at=_T0)
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=1))
+    assert _status(tracker, "GE001").payment_status == PAYMENT_PAID
+
+    tracker.record_full_check(_CAR, [_record("GE001", 50)], complete=True, at=_T0 + timedelta(hours=25))
+
+    status = _status(tracker, "GE001")
+    assert (status.presence, status.payment_status) == (PRESENCE_LISTED, PAYMENT_UNPAID)
+    assert [e["event"] for e in tracker.events(status.id)][-2:] == ["found_again", "absence_payment_reverted"]
+    assert tracker.breakdown_for_cars([_CAR])[_CAR].unpaid_amount == 50
+
+
+def test_answer_older_than_the_last_listing_does_not_close_the_receipt(tracker):
+    """Ответ получен в t, а квитанцию feed нашёл уже после t — устаревший
+    ответ о ней ничего не говорит (новый штраф не пропадёт как «оплаченный»)."""
+    tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0)
+    tracker.record_listed(_CAR, _record("GE002"), at=_T0 + timedelta(minutes=5))  # feed во время обработки
+
+    tracker.record_full_check(
+        _CAR, [_record("GE001")], complete=True, at=_T0 + timedelta(minutes=10),
+        answered_at=_T0 + timedelta(minutes=1),
+    )
+
+    assert (_status(tracker, "GE002").presence, _status(tracker, "GE002").payment_status) == (PRESENCE_LISTED, PAYMENT_UNPAID)
+
+
+def test_a_listed_but_paid_by_absence_leftover_is_reverted_on_the_next_listing(tracker):
+    """Сбой между двумя записями мог оставить «в базе, но 🟢 по
+    отсутствию» — следующая же проверка, нашедшая штраф, это исправляет."""
+    tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0)
+    status_id = _status(tracker, "GE001").id
+    tracker._repository._conn.execute(
+        "UPDATE georgia_fine_status SET payment_status = 'paid', payment_source = ? WHERE id = ?",
+        (SOURCE_ABSENT, status_id),
+    )
+    tracker._repository._conn.commit()
+
+    tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0 + timedelta(hours=1))
+
+    assert tracker.get(status_id).payment_status == PAYMENT_UNPAID
+
+
+def test_feed_finding_a_receipt_paid_by_absence_makes_it_unpaid_again(tracker):
+    tracker.record_full_check(_CAR, [_record("GE001", 50)], complete=True, at=_T0)
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=2))
+
+    tracker.record_listed(_CAR, _record("GE001", 50), at=_T0 + timedelta(hours=5))
+
+    status = _status(tracker, "GE001")
+    assert (status.presence, status.payment_status, status.payment_source) == (PRESENCE_LISTED, PAYMENT_UNPAID, "feed")
+
+
+def test_manager_paid_receipt_is_never_reverted_by_reappearance(tracker):
+    tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0)
+    status_id = _status(tracker, "GE001").id
+    tracker.mark_paid(status_id, actor_user_id=_MANAGER, note="TBC 1")
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=1))
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=14))
+    assert tracker.get(status_id).presence == PRESENCE_GONE
+
+    tracker.record_full_check(_CAR, [_record("GE001")], complete=True, at=_T0 + timedelta(hours=20))
+
+    status = tracker.get(status_id)
+    assert (status.presence, status.payment_status, status.payment_note) == (PRESENCE_LISTED, PAYMENT_PAID, "TBC 1")
 
 
 def test_reappeared_after_gone_keeps_payment_status(tracker):
@@ -170,8 +295,8 @@ def test_matching_is_by_receipt_not_by_amount(tracker):
     tracker.record_full_check(_CAR, [_record("GE009", 50)], complete=True, at=_T0 + timedelta(hours=24))
 
     statuses = tracker.statuses_by_protocol(_CAR)
-    assert statuses["GE001"].presence == PRESENCE_MISSING
-    assert statuses["GE009"].presence == PRESENCE_LISTED
+    assert (statuses["GE001"].presence, statuses["GE001"].payment_status) == (PRESENCE_GONE, PAYMENT_PAID)
+    assert (statuses["GE009"].presence, statuses["GE009"].payment_status) == (PRESENCE_LISTED, PAYMENT_UNPAID)
 
 
 def test_other_car_is_not_touched(tracker):
@@ -212,31 +337,32 @@ def _seed_unverified(tracker, tmp_path_db=None):
     return status.id
 
 
-def test_unverified_needs_two_new_absences_and_returns_when_found(tracker):
+def test_unverified_found_again_is_listed_debt_not_paid(tracker):
     status_id = _seed_unverified(tracker)
     assert tracker.has_listed_receipts(_CAR)  # свидетельство долга для false-zero guard
     assert tracker.breakdown_for_cars([_CAR])[_CAR].unpaid_count == 0  # не подтверждённый долг
-
-    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0)
-    first = tracker.get(status_id)
-    assert first.presence == PRESENCE_UNVERIFIED and first.missing_since == _T0
-    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=11))
+    # недостоверный пустой ответ ⏳ не меняет
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=False, at=_T0)
     assert tracker.get(status_id).presence == PRESENCE_UNVERIFIED
 
-    tracker.record_full_check(_CAR, [_record("OLD1", 30)], complete=True, at=_T0 + timedelta(hours=20))
+    tracker.record_full_check(_CAR, [_record("OLD1", 30)], complete=True, at=_T0 + timedelta(hours=1))
 
     found = tracker.get(status_id)
-    assert found.presence == PRESENCE_LISTED and found.missing_since is None
+    assert (found.presence, found.payment_status, found.missing_since) == (PRESENCE_LISTED, PAYMENT_UNPAID, None)
     assert tracker.breakdown_for_cars([_CAR])[_CAR].unpaid_amount == 30
 
 
-def test_unverified_becomes_gone_after_second_new_absence(tracker):
+def test_unverified_absent_in_one_complete_check_is_paid(tracker):
     status_id = _seed_unverified(tracker)
-    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0)
-    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0 + timedelta(hours=12))
 
-    assert tracker.get(status_id).presence == PRESENCE_GONE
-    assert [e["event"] for e in tracker.events(status_id)][-2:] == ["unverified_missing", "gone"]
+    tracker.record_full_check(_CAR, [], complete=True, empty_confirmed=True, at=_T0)
+
+    status = tracker.get(status_id)
+    assert (status.presence, status.payment_status, status.payment_source) == (PRESENCE_GONE, PAYMENT_PAID, SOURCE_ABSENT)
+    assert status.gone_at == _T0 and status.missing_since == _T0
+    assert [e["event"] for e in tracker.events(status_id)][-1] == "paid_absent"
+    assert tracker.unverified_backlog_car_numbers() == []
+    assert not tracker.has_listed_receipts(_CAR)
 
 
 def test_unverified_ignores_errors_unconfirmed_and_incomplete_answers(tracker):

@@ -13,17 +13,28 @@ police.ge публикует квитанции ("Receipts of fines published") 
   "ჯარიმის გადახდა ვერ მოხერხდა!", или менеджер не уверен);
 - presence — что показывает police.ge:
   'listed' (есть в последней успешной полной проверке), 'missing' (не найден
-  один раз — ждём подтверждения), 'gone' (⚪ — не найден в двух успешных
-  полных проверках с интервалом не меньше disappearance_min_gap),
-  'unverified' (⏳ — квитанция из истории detected_fines, которой не было в
-  последнем ответе police.ge ДО появления этих статусов: тот ответ мог быть
-  ложно пустым, поэтому ни ⚪, ни подтверждённым долгом она не считается,
-  пока две НОВЫЕ полные проверки с тем же интервалом её не подтвердят —
-  отсутствие -> ⚪, присутствие -> снова 'listed').
+  один раз — ждём подтверждения следующей проверкой), 'gone' (в базе полиции
+  больше нет: 🟢, если оплачен, иначе ⚪), 'unverified' (⏳ — квитанция из
+  истории detected_fines, которой не было в последнем ответе police.ge ДО
+  появления этих статусов; новая достоверная полная проверка решает её
+  судьбу: присутствие -> снова 'listed', отсутствие -> 🟢 по правилу ниже).
 
-Пока штраф не 'gone', он остаётся в своём статусе и, если не 'paid', — в
-задолженности: одна проверка без штрафа не доказывает, что он исчез. Ошибки
-и показ из кэша сюда вообще не попадают, неполный ответ (count !=
+Правило владельца (01.12.2026): ранее обнаруженного НЕОПЛАЧЕННОГО штрафа
+(🔴, 🟡, ⏳) нет в достоверной полной проверке police.ge — он оплачен: 🟢 с
+основанием SOURCE_ABSENT ('absent_in_complete_police_ge_check') и сразу ⚪ по
+присутствию, второго отсутствия через 12 ч больше не нужно. Это бизнес-
+классификация по данным police.ge, а не банковское подтверждение платежа.
+Снова найденный (проверкой или feed'ом) такой штраф перестаёт считаться
+оплаченным. Исключение для ложных нулей: если штраф был в базе полиции
+('listed'), а закрыл его ПУСТОЙ ответ (пусть и подтверждённый повторным
+запросом), он 🟢 сразу, но по присутствию 'missing' — номер остаётся в
+вечерней перепроверке до следующей полной проверки (⚪ или снова 🔴).
+Ответ без data.count, ответ, опровергнутый повторным запросом, и
+квитанции, которые проверка или feed видели уже после получения ответа,
+оплаченными не считаются. Квитанции, уже отмеченные 🟢 (квитанция,
+страница оплаты, менеджер), живут по-прежнему: 'missing', ⚪ через
+disappearance_min_gap.
+Ошибки и показ из кэша сюда вообще не попадают, неполный ответ (count !=
 len(records)) не учитывается, а пустой ответ (police.ge под нагрузкой уже
 отдавал его ложно) засчитывается, только если его подтвердил повторный
 запрос (false-zero guard в check_service.py, который при известных
@@ -94,6 +105,9 @@ SOURCE_FEED = "feed"
 SOURCE_RECEIPT = "receipt"
 SOURCE_PAYMENT_PAGE = "payment_page"
 SOURCE_MANAGER = "manager"
+# 🟢 по правилу владельца: штрафа нет в достоверной полной проверке
+# police.ge (см. модульный докстрок) — не банковское подтверждение.
+SOURCE_ABSENT = "absent_in_complete_police_ge_check"
 
 # Наблюдаемый текст police.ge/protocol/fail.php после неудачной попытки
 # оплаты (реальное наблюдение 2026-11-18): общий отказ — не доказательство
@@ -226,9 +240,10 @@ class FineStatus:
         (включая 'missing' — исчезновение ещё не подтверждено),
         DISPLAY_GONE (⚪) после подтверждения и DISPLAY_UNVERIFIED (⏳) —
         неоплаченная квитанция, чьё присутствие ещё не перепроверено после
-        перехода на статусы."""
+        перехода на статусы. Оплаченная квитанция, которой уже нет в базе
+        полиции, — 🟢 (в т.ч. оплаченная по правилу отсутствия)."""
         if self.presence == PRESENCE_GONE:
-            return DISPLAY_GONE
+            return PAYMENT_PAID if self.payment_status == PAYMENT_PAID else DISPLAY_GONE
         if self.presence == PRESENCE_UNVERIFIED and self.payment_status == PAYMENT_UNPAID:
             return DISPLAY_UNVERIFIED
         return self.payment_status
@@ -549,12 +564,110 @@ class FineStatusRepository:
         return {row[0]: _parse_ts(row[1]) for row in rows}
 
     def list_recently_gone_car_numbers(self, *, since: datetime) -> list[str]:
+        """Недавно ⚪ — кроме оплаченных по правилу отсутствия: одной
+        достоверной проверки достаточно, лишних перепроверок нет."""
         rows = self._conn.execute(
             f"SELECT DISTINCT car_number FROM georgia_fine_status WHERE presence = '{PRESENCE_GONE}' "
-            "AND gone_at >= ? ORDER BY car_number",
-            (_fmt(since),),
+            "AND gone_at >= ? AND COALESCE(payment_source, '') != ? ORDER BY car_number",
+            (_fmt(since), SOURCE_ABSENT),
         ).fetchall()
         return [row[0] for row in rows]
+
+    def list_absence_candidates(self) -> list[FineStatus]:
+        """Неоплаченные (🔴/🟡/⏳) квитанции, которых уже не было в
+        достоверной полной проверке: 'missing', ⚪, ⏳ с записанным новым
+        отсутствием (missing_since пишет только полная проверка, см.
+        FineStatusTracker.record_full_check) — для разового перевода в 🟢
+        по правилу отсутствия без новых запросов к police.ge."""
+        rows = self._conn.execute(
+            f"SELECT {_SELECT_FIELDS} FROM georgia_fine_status "
+            "WHERE payment_status IN (?, ?) AND (presence IN (?, ?) OR (presence = ? AND missing_since IS NOT NULL)) "
+            "ORDER BY car_number, first_listed_at, id",
+            (PAYMENT_UNPAID, PAYMENT_NEEDS_REVIEW, PRESENCE_MISSING, PRESENCE_GONE, PRESENCE_UNVERIFIED),
+        ).fetchall()
+        return [_row_to_status(row) for row in rows]
+
+    def list_unverified_backlog_car_numbers(self) -> list[str]:
+        """Номера с ⏳ без отметок, которых с перехода на статусы не видела ни
+        одна полная проверка (missing_since пуст): им нужна одна новая
+        проверка (см. DailyRecheckService, unverified_backlog)."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT car_number FROM georgia_fine_status "
+            "WHERE presence = ? AND payment_status = ? AND missing_since IS NULL ORDER BY car_number",
+            (PRESENCE_UNVERIFIED, PAYMENT_UNPAID),
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    def list_gone_paid(self) -> list[FineStatus]:
+        rows = self._conn.execute(
+            f"SELECT {_SELECT_FIELDS} FROM georgia_fine_status WHERE presence = ? AND payment_status = ? "
+            "ORDER BY car_number, first_listed_at, id",
+            (PRESENCE_GONE, PAYMENT_PAID),
+        ).fetchall()
+        return [_row_to_status(row) for row in rows]
+
+    def last_payable_amount(self, car_number: str, protocol_no: str) -> float | None:
+        """Последняя сумма Georgian Card по квитанции (reader/fines/
+        payable_amount.py) или None — суммы нет или таблицы нет вовсе."""
+        try:
+            row = self._conn.execute(
+                "SELECT amount FROM georgia_fine_payable_amounts WHERE car_number = ? AND protocol_no = ?",
+                (car_number, protocol_no),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return float(row[0]) if row is not None and row[0] is not None else None
+
+    def mark_paid_by_absence(
+        self, status_id: int, *, absent_at: datetime, at: datetime, note: str, details: str,
+        presence: str = PRESENCE_GONE, expected_presence: str | None = None,
+        expected_last_listed_at: datetime | None = None,
+    ) -> bool:
+        """🟢 по правилу отсутствия и ⚪ по присутствию — одной транзакцией с
+        записью в журнал. Только для неоплаченной (🔴/🟡) квитанции: повторный
+        вызов и уже оплаченные квитанции ничего не меняют и событий не
+        пишут. expected_* — что было прочитано: если параллельная проверка
+        или feed за это время снова нашли квитанцию, строка уже другая и не
+        меняется. presence — 'gone' или 'missing' (закрыта пустым ответом,
+        ждёт следующей проверки, см. модульный докстрок). False — квитанция
+        уже не подходила."""
+        guard = ""
+        guard_params: tuple = ()
+        if expected_presence is not None:
+            guard += " AND presence = ?"
+            guard_params += (expected_presence,)
+        if expected_last_listed_at is not None:
+            guard += " AND last_listed_at = ?"
+            guard_params += (_fmt(expected_last_listed_at),)
+        gone_at = _fmt(absent_at) if presence == PRESENCE_GONE else None
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE georgia_fine_status SET presence = ?, gone_at = ?, missing_since = COALESCE(missing_since, ?), "
+                "payment_status = ?, payment_source = ?, payment_note = ?, payment_updated_at = ?, "
+                f"payment_updated_by = NULL WHERE id = ? AND payment_status IN (?, ?){guard}",
+                (
+                    presence, gone_at, _fmt(absent_at), PAYMENT_PAID, SOURCE_ABSENT, note, _fmt(at),
+                    status_id, PAYMENT_UNPAID, PAYMENT_NEEDS_REVIEW, *guard_params,
+                ),
+            )
+            if cursor.rowcount:
+                self._log(status_id, "paid_absent", SOURCE_ABSENT, None, details, at)
+        return bool(cursor.rowcount)
+
+    def revert_absence_payment(self, status_id: int, *, at: datetime, source: str) -> bool:
+        """Квитанция, оплаченная по правилу отсутствия, снова в базе полиции —
+        она больше не считается оплаченной (🔴). Отметки 🟢 с другим
+        основанием (квитанция, страница оплаты, менеджер) не трогаются."""
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE georgia_fine_status SET payment_status = ?, payment_source = ?, payment_note = NULL, "
+                "payment_updated_at = ?, payment_updated_by = NULL "
+                "WHERE id = ? AND payment_status = ? AND payment_source = ?",
+                (PAYMENT_UNPAID, source, _fmt(at), status_id, PAYMENT_PAID, SOURCE_ABSENT),
+            )
+            if cursor.rowcount:
+                self._log(status_id, "absence_payment_reverted", source, None, None, at)
+        return bool(cursor.rowcount)
 
     def list_events(self, status_id: int) -> list[dict]:
         rows = self._conn.execute(
@@ -813,8 +926,34 @@ class FullCheckSummary:
     missing: int = 0
     gone: int = 0
     reappeared: int = 0
+    # Из них переведены в 🟢 по правилу отсутствия (входят и в gone).
+    paid_by_absence: int = 0
     skipped_incomplete: bool = False
     gone_protocols: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AbsenceBackfillItem:
+    """Квитанция-кандидат разового перевода в 🟢 по правилу отсутствия (см.
+    FineStatusTracker.backfill_absence_payments): absent_at — время
+    достоверной полной проверки, в которой её уже не было."""
+
+    status: FineStatus
+    absent_at: datetime
+    applied: bool
+
+
+def _absence_note(status: FineStatus, *, absent_at: datetime, payable: float | None) -> str:
+    """Основание 🟢 по правилу отсутствия — коротко, для экрана менеджера."""
+    parts = [
+        f"нет в полной проверке police.ge {absent_at:%d.%m.%Y %H:%M} UTC",
+        f"в базе последний раз {status.last_listed_at:%d.%m.%Y}",
+    ]
+    if status.amount is not None:
+        parts.append(f"сумма {status.amount:g} ₾")
+    if payable is not None:
+        parts.append(f"к оплате {payable:g} ₾")
+    return clean_note("; ".join(parts))
 
 
 class FineStatusTracker:
@@ -844,6 +983,7 @@ class FineStatusTracker:
     def record_full_check(
         self, car_number: str, records: list[ParsedFineRecord], *, complete: bool,
         empty_confirmed: bool = False, at: datetime | None = None, source: str = SOURCE_CHECK,
+        answered_at: datetime | None = None,
     ) -> FullCheckSummary:
         """Вызывается после КАЖДОЙ успешной полной проверки номера
         (searchByAuto: вечерняя перепроверка, "Проверить сейчас", добавление
@@ -875,9 +1015,34 @@ class FineStatusTracker:
             self._repository.record_full_check_time(car_number, now)
             return summary
 
+        # last_listed_at хранится с точностью до секунды: листинг в ту же
+        # секунду, но после запроса ответа, сюда не попадает (известный
+        # остаток, доли секунды).
+        answered = _as_naive_utc(answered_at) if answered_at is not None else None
         for status in self._repository.list_for_car(car_number, include_gone=False):
             if status.protocol_no in listed:
                 continue
+            if answered is not None and status.last_listed_at >= answered:
+                # Квитанцию видели уже после того, как этот ответ получен
+                # (feed или параллельная проверка) — ответ о ней устарел.
+                continue
+            if status.payment_status != PAYMENT_PAID:
+                # Правило владельца: неоплаченного (🔴/🟡/⏳) штрафа нет в
+                # достоверной полной проверке — он оплачен, сразу. Штраф из
+                # базы полиции, закрытый пустым ответом, ждёт следующей
+                # проверки по присутствию ('missing'): защита от ложного нуля.
+                target = PRESENCE_MISSING if not listed and status.presence == PRESENCE_LISTED else PRESENCE_GONE
+                if self._mark_paid_by_absence(status, absent_at=now, at=now, presence=target):
+                    summary.gone += 1
+                    summary.paid_by_absence += 1
+                    summary.gone_protocols.append(status.protocol_no)
+                else:
+                    logger.info(
+                        "Georgia fine status: a receipt changed while the answer was processed — not closed",
+                    )
+                continue
+            # Уже 🟢 (квитанция, страница оплаты, менеджер) — как раньше:
+            # ⚪ после двух отсутствий с интервалом не меньше min_gap.
             if status.presence == PRESENCE_LISTED:
                 self._repository.update_presence(
                     status.id, presence=PRESENCE_MISSING, at=now, event="missing", source=source,
@@ -938,14 +1103,75 @@ class FineStatusTracker:
             self._repository.update_presence(
                 existing.id, presence=PRESENCE_LISTED, at=at, event="reappeared", source=source, amount=amount,
             )
-            return "reappeared"
-        if existing.presence in (PRESENCE_MISSING, PRESENCE_UNVERIFIED):
+            outcome = "reappeared"
+        elif existing.presence in (PRESENCE_MISSING, PRESENCE_UNVERIFIED):
             self._repository.update_presence(
                 existing.id, presence=PRESENCE_LISTED, at=at, event="found_again", source=source, amount=amount,
             )
-            return "found_again"
-        self._repository.touch_listed(existing.id, amount=amount, at=at)
-        return "listed"
+            outcome = "found_again"
+        else:
+            self._repository.touch_listed(existing.id, amount=amount, at=at)
+            outcome = "listed"
+        if existing.payment_status == PAYMENT_PAID and existing.payment_source == SOURCE_ABSENT:
+            # Штраф в базе полиции — оплаченным по отсутствию он больше не
+            # считается (при любом прежнем присутствии: и после сбоя между
+            # двумя записями строка не останется «в базе, но 🟢»).
+            self._repository.revert_absence_payment(existing.id, at=at, source=source)
+        return outcome
+
+    def _mark_paid_by_absence(
+        self, status: FineStatus, *, absent_at: datetime, at: datetime, backfill: bool = False,
+        presence: str = PRESENCE_GONE,
+    ) -> bool:
+        """🟢 по правилу отсутствия. В истории квитанции остаются исходная
+        сумма, последняя сумма к оплате (Georgian Card, но не меньше
+        исходной — как её видел клиент), дата последнего обнаружения и
+        время проверки, установившей отсутствие (основание и журнал)."""
+        gateway_amount = self._repository.last_payable_amount(status.car_number, status.protocol_no)
+        payable = (
+            max(gateway_amount, status.amount or 0.0) if gateway_amount is not None else None
+        )
+        details = json.dumps({
+            "reason": SOURCE_ABSENT,
+            "original_amount": status.amount,
+            "last_payable_amount": payable,
+            "last_listed_at": _fmt(status.last_listed_at),
+            "absent_check_at": _fmt(absent_at),
+            "previous_presence": status.presence,
+            "previous_payment_status": status.payment_status,
+            "presence": presence,
+            "backfill": backfill,
+        }, ensure_ascii=False)
+        return self._repository.mark_paid_by_absence(
+            status.id, absent_at=absent_at, at=at,
+            note=_absence_note(status, absent_at=absent_at, payable=payable), details=details,
+            presence=presence, expected_presence=status.presence, expected_last_listed_at=status.last_listed_at,
+        )
+
+    def backfill_absence_payments(
+        self, *, presences: Iterable[str], execute: bool, at: datetime | None = None,
+    ) -> list[AbsenceBackfillItem]:
+        """Разовый перевод в 🟢 по правилу отсутствия квитанций, которых уже
+        не было в достоверной полной проверке до этого правила (см.
+        FineStatusRepository.list_absence_candidates) — без запросов к
+        police.ge и без уведомлений (уведомлений об оплате нет вовсе).
+        presences — какие из них брать ('unverified', 'missing', 'gone');
+        execute=False — только список. Повторный запуск ничего не меняет."""
+        wanted = set(presences)
+        now = self._now(at)
+        items = []
+        for status in self._repository.list_absence_candidates():
+            if status.presence not in wanted:
+                continue
+            absent_at = min(stamp for stamp in (status.missing_since, status.gone_at) if stamp is not None)
+            # 'missing' — штраф из базы полиции, не найденный один раз: 🟢, но
+            # до следующей полной проверки остаётся 'missing' (как по правилу).
+            target = PRESENCE_MISSING if status.presence == PRESENCE_MISSING else PRESENCE_GONE
+            applied = execute and self._mark_paid_by_absence(
+                status, absent_at=absent_at, at=now, backfill=True, presence=target,
+            )
+            items.append(AbsenceBackfillItem(status=status, absent_at=absent_at, applied=bool(applied)))
+        return items
 
     def seed_from_detected_fines(self, *, at: datetime | None = None) -> int:
         return self._repository.seed_from_detected_fines(at=self._now(at))
@@ -1082,6 +1308,23 @@ class FineStatusTracker:
             if not is_fine_output_suppressed(car)
         ]
 
+    def unverified_backlog_car_numbers(self) -> list[str]:
+        """⏳ номера, которым для правила отсутствия нужна одна новая полная
+        проверка (см. FineStatusRepository.list_unverified_backlog_car_numbers)."""
+        return [
+            car for car in self._repository.list_unverified_backlog_car_numbers()
+            if not is_fine_output_suppressed(car)
+        ]
+
+    def gone_paid_breakdown(self) -> DebtBreakdown:
+        """🟢 квитанции, которых уже нет в базе полиции (в т.ч. оплаченные по
+        правилу отсутствия) — для итога «🟢 Оплачено» статистики; в список
+        машин они не попадают."""
+        return breakdown_of(
+            status for status in self._repository.list_gone_paid()
+            if not is_fine_output_suppressed(status.car_number)
+        )
+
     def car_numbers_with_statuses(self, car_numbers: list[str]) -> set[str]:
         return self._repository.list_car_numbers_with_statuses(car_numbers)
 
@@ -1108,4 +1351,5 @@ def summary_to_log_fields(summary: FullCheckSummary) -> str:
     return json.dumps({
         "listed": summary.listed, "new": summary.new, "missing": summary.missing,
         "gone": summary.gone, "reappeared": summary.reappeared, "incomplete": summary.skipped_incomplete,
+        "paid_by_absence": summary.paid_by_absence,
     })

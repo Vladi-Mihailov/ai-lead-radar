@@ -312,6 +312,8 @@ class _StatusTrackerLike(Protocol):
 
     def recently_gone_car_numbers(self) -> list[str]: ...
 
+    def unverified_backlog_car_numbers(self) -> list[str]: ...
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -335,6 +337,7 @@ class DailyRecheckService:
         max_plates: int = 200,
         max_consecutive_errors: int = 2,
         scope: str = SCOPE_ALL,
+        unverified_backlog: bool = False,
         busy_wait_seconds: float = 30.0,
         stale_after: timedelta = timedelta(minutes=5),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -360,6 +363,7 @@ class DailyRecheckService:
         self._max_plates = max_plates
         self._max_consecutive_errors = max_consecutive_errors
         self._scope = scope
+        self._unverified_backlog = unverified_backlog
         self._busy_wait_seconds = busy_wait_seconds
         self._stale_after = stale_after
         self._sleep = sleep
@@ -427,7 +431,39 @@ class DailyRecheckService:
         plates = sorted((car for car in last_checked if not is_fine_output_suppressed(car)), key=queue_key)
         plates = plates[: self._max_plates]
         plates.sort(key=lambda car: latest_states.get(car) == ITEM_ERROR)
+        if self._unverified_backlog and len(plates) < self._max_plates:
+            plates += self._backlog_plates(
+                exclude=set(last_checked), slots=self._max_plates - len(plates),
+                attempts=attempts, latest_states=latest_states,
+            )
         return plates
+
+    def _backlog_plates(
+        self, *, exclude: set[str], slots: int, attempts: dict[str, datetime], latest_states: dict[str, str],
+    ) -> list[str]:
+        """⏳ номера (правило «нет в полной проверке — оплачен»), которым
+        нужна одна новая полная проверка: только на свободные места в пределах
+        max_plates — машины с долгом проверяются как раньше, нагрузка на
+        police.ge не растёт. Только номера с активной задачей мониторинга;
+        сначала те, что дольше не проверялись и не попадали в проход, упавшие
+        в последнем прогоне — в конце. После успешной проверки номер из
+        очереди уходит сам: все его ⏳ становятся 🔴 (найдены) или 🟢 (нет)."""
+        candidates: dict[str, datetime] = {}
+        for car_number in self._statuses.unverified_backlog_car_numbers():
+            if car_number in exclude or is_fine_output_suppressed(car_number):
+                continue
+            tasks = self._tasks.list_by_car_number(car_number)
+            if not any(task.status == "active" for task in tasks):
+                continue
+            stamps = [
+                _naive_utc(stamp) for stamp in (
+                    *(task.last_successful_checked_at for task in tasks), attempts.get(car_number),
+                ) if stamp is not None
+            ]
+            candidates[car_number] = max(stamps) if stamps else datetime.min
+        backlog = sorted(candidates, key=lambda car: (candidates[car], car))[:slots]
+        backlog.sort(key=lambda car: latest_states.get(car) == ITEM_ERROR)
+        return backlog
 
     def _tasks_for_plate(self, car_number: str) -> tuple[list[FineMonitoringTask], list[FineMonitoringTask]]:
         """(задачи, по которым создаются строки detected_fines и

@@ -294,6 +294,10 @@ class FineMonitorSettings(BaseModel):
     # "debt" — только с известным долгом: пилот на ограниченной группе вместе
     # с daily_recheck_max_plates (см. DailyRecheckService.select_plates).
     daily_recheck_scope: str = "all"
+    # ⏳ номера без новой полной проверки (правило «нет в полной проверке —
+    # оплачен») добирать в проход на свободные места в пределах
+    # daily_recheck_max_plates (см. DailyRecheckService._backlog_plates).
+    daily_recheck_unverified_backlog: bool = False
     # Штраф считается исчезнувшим из базы полиции (⚪), если его нет в двух
     # успешных полных проверках, между которыми прошло не меньше этого
     # интервала (см. reader/fines/payment_status.py).
@@ -867,6 +871,7 @@ def load_settings(config_path: Path) -> Settings:
                     fine_monitor_raw.get("daily_recheck_max_consecutive_errors", 2)
                 ),
                 daily_recheck_scope=_parse_recheck_scope(fine_monitor_raw.get("daily_recheck_scope", "all")),
+                daily_recheck_unverified_backlog=bool(fine_monitor_raw.get("daily_recheck_unverified_backlog", False)),
                 fine_disappearance_min_gap_hours=float(
                     fine_monitor_raw.get("fine_disappearance_min_gap_hours", 12.0)
                 ),

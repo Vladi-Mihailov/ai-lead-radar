@@ -17,8 +17,10 @@ from reader.fines.payment_status import (
     PAYMENT_NEEDS_REVIEW,
     PAYMENT_PAID,
     PAYMENT_UNPAID,
+    PRESENCE_GONE,
     PRESENCE_MISSING,
     PRESENCE_UNVERIFIED,
+    SOURCE_ABSENT,
     SOURCE_PAYMENT_PAGE,
     SOURCE_RECEIPT,
     DebtBreakdown,
@@ -526,7 +528,7 @@ def format_no_fines_found(car_number: str) -> str:
     уже оплаченных — формулировка "на данный момент неоплаченных" явно это
     отражает, не обещая того, что реально не проверялось."""
     return (
-        f"✅ {format_plate_for_telegram(car_number)}: штрафов не найдено\n\n"
+        f"✅ {format_plate_for_telegram(car_number)}: неоплаченных штрафов нет.\n\n"
         "На данный момент неоплаченных штрафов нет."
     )
 
@@ -1480,6 +1482,9 @@ FINE_STATUS_PAGE_TEXT_EMPTY_TEXT = "❌ Текст не может быть пу
 _PAYMENT_SOURCE_TEXT = {
     SOURCE_RECEIPT: "квитанция",
     SOURCE_PAYMENT_PAGE: "страница оплаты",
+    # Правило владельца «нет в полной проверке — оплачен» — не банковское
+    # подтверждение платежа, так и показывается.
+    SOURCE_ABSENT: "по данным police.ge, не банковское подтверждение",
 }
 
 
@@ -1502,8 +1507,10 @@ def format_fine_status_car(*, car_number: str, statuses: list[FineStatus], sourc
             status.presence == PRESENCE_UNVERIFIED and status.missing_since is not None
         ):
             line += " · не найден в последней проверке"
+        elif status.payment_source == SOURCE_ABSENT and status.gone_at is not None:
+            line += f" · нет в полной проверке police.ge {status.gone_at:%d.%m.%Y}"
         lines.append(line)
-    if any(status.display_status != DISPLAY_GONE for status in statuses):
+    if any(status.presence != PRESENCE_GONE for status in statuses):
         lines.extend(["", "Нажмите на штраф, чтобы изменить статус оплаты."])
     return "\n".join(lines)
 
@@ -1523,7 +1530,7 @@ def format_fine_status_detail(status: FineStatus, *, notice: str | None = None) 
     elif status.presence == PRESENCE_UNVERIFIED:
         lines.append(
             "⏳ Квитанция из истории: police.ge не показал её в последней проверке до перехода на статусы. "
-            "Исчезновение засчитается только после двух новых проверок."
+            "Если её не будет и в следующей полной проверке, она будет считаться оплаченной."
         )
     if status.payment_status != PAYMENT_UNPAID and status.payment_note:
         source = _PAYMENT_SOURCE_TEXT.get(status.payment_source or "", "менеджер")

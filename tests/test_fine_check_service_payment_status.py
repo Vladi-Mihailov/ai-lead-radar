@@ -6,6 +6,7 @@
 
 import logging
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -54,6 +55,8 @@ class _Provider(FineProvider):
         self.results: list = []  # ProviderSearchResult или исключение — по очереди
         self.refresh_flags: list[bool] = []
         self.available = True
+        # police.ge и REDNET отдают data.count; False — ответ без него.
+        self.fill_count = True
 
     def is_available(self) -> bool:
         return self.available
@@ -66,6 +69,8 @@ class _Provider(FineProvider):
         result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
         if isinstance(result, Exception):
             raise result
+        if self.fill_count and result.reported_count is None:
+            result = replace(result, reported_count=len(result.records))
         return result
 
 
@@ -115,7 +120,7 @@ async def test_successful_check_lists_receipts_and_records_source_date(fx):
     assert fx.tracker.source_updated_on()[0] == date(2026, 11, 12)
 
 
-async def test_absence_in_complete_check_marks_missing(fx):
+async def test_absence_in_complete_check_marks_the_receipt_paid(fx):
     task = fx.task()
     fx.provider.results = [ProviderSearchResult(records=[_record("GE1"), _record("GE2")])]
     await fx.service.check_task(task)
@@ -123,7 +128,11 @@ async def test_absence_in_complete_check_marks_missing(fx):
     fx.provider.results = [ProviderSearchResult(records=[_record("GE2")])]
     await fx.service.check_task(fx.tasks.get(task.id))
 
-    assert fx.statuses()["GE1"].presence == PRESENCE_MISSING
+    status = fx.statuses()["GE1"]
+    assert (status.presence, status.payment_status, status.payment_source) == (
+        "gone", "paid", "absent_in_complete_police_ge_check",
+    )
+    assert fx.statuses()["GE2"].payment_status == "unpaid"
 
 
 async def test_incomplete_response_does_not_mark_missing(fx):
@@ -165,7 +174,7 @@ async def test_cached_read_never_touches_statuses(fx):
     assert fx.statuses()["GE1"].presence == PRESENCE_LISTED
 
 
-async def test_false_empty_is_confirmed_and_counts_once(tmp_path):
+async def test_empty_answer_is_confirmed_before_the_receipt_counts_as_paid(tmp_path):
     fixture = _Fixture(tmp_path, min_gap=timedelta(hours=12))
     task = fixture.task()
     fixture.provider.results = [ProviderSearchResult(records=[_record("GE1")])]
@@ -176,7 +185,9 @@ async def test_false_empty_is_confirmed_and_counts_once(tmp_path):
     await fixture.service.check_task(fixture.tasks.get(task.id))
 
     assert fixture.provider.refresh_flags.count(False) == 3
-    assert fixture.statuses()["GE1"].presence == PRESENCE_MISSING  # ещё не ⚪
+    status = fixture.statuses()["GE1"]
+    # одной проверки достаточно для 🟢; пустой ответ — 'missing' до следующей
+    assert (status.presence, status.payment_status) == ("missing", "paid")
     fixture.close()
 
 
@@ -214,20 +225,25 @@ async def test_unverified_history_also_forces_confirmation(fx):
     assert len(fx.provider.refresh_flags) == 2
 
 
-async def test_second_empty_answer_is_still_double_checked(tmp_path):
+async def test_false_empty_answer_never_marks_a_receipt_paid(tmp_path):
+    """Пустой ответ, который повторный запрос не подтвердил (police.ge
+    под нагрузкой), квитанцию не трогает; подтверждённый — 🟢."""
     fixture = _Fixture(tmp_path, min_gap=timedelta(0))
     task = fixture.task()
     fixture.provider.results = [ProviderSearchResult(records=[_record("GE1")])]
     await fixture.service.check_task(task)
 
-    for _ in range(2):
-        fixture.provider.refresh_flags.clear()
-        fixture.provider.results = [ProviderSearchResult(records=[]), ProviderSearchResult(records=[])]
-        await fixture.service.check_task(fixture.tasks.get(task.id))
-        # снимок уже 0, но квитанция ещё не ⚪ — без второго запроса нельзя
-        assert len(fixture.provider.refresh_flags) == 2
+    fixture.provider.refresh_flags.clear()
+    fixture.provider.results = [ProviderSearchResult(records=[]), ProviderSearchResult(records=[_record("GE1")])]
+    await fixture.service.check_task(fixture.tasks.get(task.id))
+    assert len(fixture.provider.refresh_flags) == 2  # пустой ответ перепроверен
+    assert (fixture.statuses()["GE1"].presence, fixture.statuses()["GE1"].payment_status) == ("listed", "unpaid")
 
-    assert fixture.statuses()["GE1"].presence == "gone"
+    fixture.provider.refresh_flags.clear()
+    fixture.provider.results = [ProviderSearchResult(records=[]), ProviderSearchResult(records=[])]
+    await fixture.service.check_task(fixture.tasks.get(task.id))
+    assert len(fixture.provider.refresh_flags) == 2
+    assert fixture.statuses()["GE1"].payment_status == "paid"
     fixture.close()
 
 
@@ -454,3 +470,44 @@ async def test_a_new_receipt_next_to_a_paid_one_is_a_new_fine(fx):
     new_row = [row for row in fx.fines.list_by_car_number(_CAR) if row.external_fine_id == "GE2"]
     assert len(new_row) == 1 and new_row[0].notification_sent_at is None
     assert all(row.notification_sent_at is not None for row in _changed_rows(fx))
+
+
+async def test_answer_without_count_does_not_close_receipts(fx):
+    task = fx.task()
+    fx.provider.results = [ProviderSearchResult(records=[_record("GE1"), _record("GE2")])]
+    await fx.service.check_task(task)
+
+    fx.provider.fill_count = False
+    fx.provider.results = [ProviderSearchResult(records=[_record("GE2")])]  # без data.count
+    await fx.service.check_task(fx.tasks.get(task.id))
+
+    assert (fx.statuses()["GE1"].presence, fx.statuses()["GE1"].payment_status) == ("listed", "unpaid")
+
+
+async def test_contradicted_empty_answer_closes_nothing_it_did_not_list(fx):
+    """Первый ответ пуст, повторный нашёл только GE1: GE2 этим ответом не
+    закрывается (источник только что противоречил сам себе)."""
+    task = fx.task()
+    fx.provider.results = [ProviderSearchResult(records=[_record("GE1"), _record("GE2")])]
+    await fx.service.check_task(task)
+
+    fx.provider.results = [ProviderSearchResult(records=[]), ProviderSearchResult(records=[_record("GE1")])]
+    await fx.service.check_task(fx.tasks.get(task.id))
+
+    assert (fx.statuses()["GE2"].presence, fx.statuses()["GE2"].payment_status) == ("listed", "unpaid")
+    assert fx.statuses()["GE1"].presence == "listed"
+
+
+async def test_zero_amount_records_are_not_a_contradiction(fx):
+    """Записи без сумм (итог 0) тоже перепроверяются, но это не «пустой
+    ответ, опровергнутый повтором»: отсутствующая квитанция закрывается."""
+    task = fx.task()
+    fx.provider.results = [ProviderSearchResult(records=[_record("GE1"), _record("GE2")])]
+    await fx.service.check_task(task)
+
+    zero = _record("GE1")
+    zero = replace(zero, amount=None)
+    fx.provider.results = [ProviderSearchResult(records=[zero]), ProviderSearchResult(records=[zero])]
+    await fx.service.check_task(fx.tasks.get(task.id))
+
+    assert fx.statuses()["GE2"].payment_status == "paid"

@@ -396,6 +396,7 @@ def build_daily_recheck_service(
         max_plates=fine_monitor.daily_recheck_max_plates,
         max_consecutive_errors=fine_monitor.daily_recheck_max_consecutive_errors,
         scope=fine_monitor.daily_recheck_scope,
+        unverified_backlog=fine_monitor.daily_recheck_unverified_backlog,
     )
 
 
@@ -651,10 +652,11 @@ async def run() -> None:
                 fine_status_tracker, gate=batch_gate,
             )
             logger.info(
-                "Georgia daily recheck enabled: %s-%s %s, scope %s, at most %d plates",
+                "Georgia daily recheck enabled: %s-%s %s, scope %s, at most %d plates, unverified backlog %s",
                 settings.fine_monitor.daily_recheck_time.strftime("%H:%M"),
                 settings.fine_monitor.daily_recheck_cutoff_time.strftime("%H:%M"), settings.fine_monitor.timezone,
                 daily_recheck_service.scope, daily_recheck_service.max_plates,
+                "on" if settings.fine_monitor.daily_recheck_unverified_backlog else "off",
             )
 
         # "ВРЕМЕННЫЙ manager workflow для Georgia fines bot" (см. задачу) —
