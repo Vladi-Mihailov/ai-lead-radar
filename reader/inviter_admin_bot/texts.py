@@ -2,6 +2,8 @@
 разделения, что и у reader/public_bot/texts.py: только форматирование уже
 готовых значений, никакой Telegram/БД/бизнес-логики здесь нет."""
 
+from datetime import datetime, timezone
+
 from reader.inviter_admin_bot.models import (
     AccountCard,
     AccountStatusEntry,
@@ -357,13 +359,82 @@ def _recency_line(stats: CampaignStats) -> list[str]:
     return [f"Давность лидов: последнее сообщение не старше {stats.lead_max_age_days} дн."]
 
 
+MATCH_ALL_FILTER_LABEL = "все авторы сообщений (без ключевых слов)"
+# Автосбор считается "застрявшим", если успешного прохода не было дольше
+# стольких интервалов (worker не работает/сессия недоступна).
+_REFRESH_STALE_INTERVALS = 3
+
+
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def _filter_label(stats: CampaignStats) -> str:
+    return MATCH_ALL_FILTER_LABEL if stats.match_rule == "match_all" else stats.keyword
+
+
+def pool_stall_reason(stats: CampaignStats) -> str | None:
+    """Почему пул кампании не приносит (новых) кандидатов — для
+    "📊 Статистика". None — причин для предупреждения нет."""
+    if not stats.has_pool:
+        return None
+    refresh = stats.refresh
+    if refresh is not None and refresh.last_error:
+        return f"автосбор не выполнен ({_fmt_dt(refresh.last_attempt_at)}): {refresh.last_error}"
+    if not stats.has_primary_import:
+        return "первичный импорт пула не выполнен (manage.py build-lead-pool --import)"
+    interval = stats.refresh_interval_seconds
+    if stats.enabled and interval > 0:
+        if refresh is None or refresh.last_success_at is None:
+            return "автосбор ещё не выполнялся (worker не запущен или только что стартовал)"
+        if stats.as_of is not None and (
+            (_utc(stats.as_of) - _utc(refresh.last_success_at)).total_seconds()
+            > interval * _REFRESH_STALE_INTERVALS
+        ):
+            return f"автосбор не выполнялся с {_fmt_dt(refresh.last_success_at)} — проверьте worker инвайтера"
+    if stats.awaiting == 0:
+        if refresh is not None and refresh.last_success_at is not None and refresh.last_messages_scanned == 0:
+            since = refresh.last_source_message_at
+            return (
+                "в источнике нет новых сообщений"
+                + (f" (последнее — {_fmt_dt(since)})" if since else "")
+                + ", все лиды пула уже обработаны"
+            )
+        return "все лиды пула уже обработаны, новых авторов в источнике пока нет"
+    return None
+
+
+def _pool_refresh_lines(stats: CampaignStats) -> list[str]:
+    refresh = stats.refresh
+    if stats.refresh_interval_seconds > 0:
+        auto = f"каждые {max(1, stats.refresh_interval_seconds // 60)} мин"
+        if not stats.enabled:
+            auto += " (только для включённой кампании)"
+    else:
+        auto = "выключен"
+    lines = [f"Автосбор: {auto}"]
+    if refresh is not None and refresh.last_success_at is not None:
+        lines.append(
+            f"Последний автосбор: {_fmt_dt(refresh.last_success_at)} — "
+            f"сообщений {refresh.last_messages_scanned}, новых авторов {refresh.last_new_leads}"
+        )
+    if refresh is not None:
+        lines.append(f"Последний новый автор: {_fmt_dt(refresh.last_new_lead_at)}")
+        if refresh.last_source_message_at is not None:
+            lines.append(f"Последнее сообщение в источнике: {_fmt_dt(refresh.last_source_message_at)}")
+    reason = pool_stall_reason(stats)
+    if reason:
+        lines.append(f"⚠️ Почему нет новых кандидатов: {reason}")
+    return lines
+
+
 def format_campaign_card(stats: CampaignStats) -> str:
     state = "🟢 Приглашения включены" if stats.enabled else "🔴 Приглашения выключены"
     return "\n".join([
         stats.label,
         "",
         f"Источник: {stats.source}",
-        f"Фильтр: {stats.keyword}",
+        f"Фильтр: {_filter_label(stats)}",
         f"Цель: {stats.target_chat}",
         *_recency_line(stats),
         "",
@@ -383,7 +454,7 @@ def format_campaign_stats(stats: CampaignStats) -> str:
         "",
         f"Статус: {_campaign_state(stats.enabled)}",
         f"Источник: {stats.source}",
-        f"Фильтр: {stats.keyword}",
+        f"Фильтр: {_filter_label(stats)}",
         f"Цель: {stats.target_chat}",
         *_recency_line(stats),
         "",
@@ -401,10 +472,11 @@ def format_campaign_stats(stats: CampaignStats) -> str:
             f"  уже в группе: {stats.pool_already_member}",
             f"  боты: {stats.pool_bots}",
             f"  удалённые аккаунты: {stats.pool_deleted}",
+            f"  служебные аккаунты: {stats.pool_service}",
         ]
     lines.append(f"Ошибки: {stats.failed}")
     if stats.has_pool:
-        lines += ["", f"Последнее сканирование: {_fmt_dt(stats.last_scan_at)}"]
+        lines += ["", f"Последнее сканирование: {_fmt_dt(stats.last_scan_at)}", *_pool_refresh_lines(stats)]
     return "\n".join(lines)
 
 

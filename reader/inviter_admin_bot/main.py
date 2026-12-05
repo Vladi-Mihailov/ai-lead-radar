@@ -113,6 +113,8 @@ async def run() -> None:
         # параллельно пользуется worker); только connect(), без
         # интерактивной авторизации.
         lead_scan_client_factory=lambda: account_client_factory(str(settings.telegram.session_path_sync)),
+        pool_refresh_interval_seconds=settings.inviter.worker.lead_pool_refresh_interval_seconds,
+        lead_scan_lock_path=settings.telegram.session_path_sync,
     )
     auth_coordinator = AccountAuthCoordinator(
         account_client_factory, account_repository, sessions_dir=_ACCOUNT_SESSIONS_DIR,

@@ -7,8 +7,12 @@ conversation.py/texts.py."""
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from reader.inviter.models import TelegramAccount
+
+if TYPE_CHECKING:  # только аннотация — модуль остаётся без Telethon/SQLite
+    from reader.inviter.lead_pool import RefreshState
 
 
 @dataclass(frozen=True)
@@ -235,12 +239,21 @@ class CampaignStats:
     pool_already_member: int = 0
     last_scan_at: datetime | None = None
     lead_max_age_days: int | None = None
+    # Пул: правило (match_all — все авторы), служебные/собственные аккаунты,
+    # первичный импорт и состояние автосбора (reader/inviter/pool_refresher.py)
+    # — для причины "почему нет новых кандидатов" (см. texts.py).
+    match_rule: str | None = None
+    pool_service: int = 0
+    has_primary_import: bool = True
+    refresh: "RefreshState | None" = None
+    refresh_interval_seconds: int = 0
+    as_of: datetime | None = None
 
     @property
     def skipped(self) -> int:
         return (
             self.invalid + self.not_joined + self.without_username
-            + self.pool_bots + self.pool_deleted + self.pool_already_member
+            + self.pool_bots + self.pool_deleted + self.pool_already_member + self.pool_service
         )
 
 
