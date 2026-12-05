@@ -167,7 +167,9 @@ def test_match_all_takes_every_author_once_regardless_of_text_and_language(db):
     assert result.sources[0].non_user_matches == 1  # пост от имени канала
     assert result.service_messages == 1  # вступление 206 — не автор
     assert 206 not in result.observations
-    assert outcome.new_leads == 8
+    # Новые пригодные (status='new'): 201, 202, 203 и 9001 (здесь не исключён
+    # как свой аккаунт) — без ботов/удалённых/служебных.
+    assert outcome.new_leads == 4
     leads = CampaignLeadRepository(db)
     try:
         assert {lead.matched_keyword for lead in leads.list(am.id)} == {MATCH_ALL_KEYWORD}
@@ -234,7 +236,7 @@ def test_switch_to_match_all_rescans_history_once_then_only_new_messages(db):
     first = _FakeHistoryClient(history)
     _, outcome = _scan_import(db, am, first)
     assert first.iter_calls[0]["min_id"] == 0
-    assert outcome.new_leads == 8 and 301 in _statuses(db, am.id)
+    assert outcome.new_leads == 4 and 301 in _statuses(db, am.id)
 
     second = _FakeHistoryClient(history + [_msg(14, "👍", _user(302))])
     _, outcome = _scan_import(db, am, second)
@@ -646,3 +648,149 @@ def test_worker_settings_default_refresh_interval():
     from reader.settings import InviterWorkerSettings
 
     assert InviterWorkerSettings().lead_pool_refresh_interval_seconds == 3600
+
+
+# ---- по итогам review ----
+
+
+def _set_lead_status(db_path, campaign_id, user_id, status):
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE campaign_leads SET status = ? WHERE campaign_id = ? AND user_id = ?",
+                     (status, campaign_id, user_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_already_member_is_not_reset_when_member_list_is_unavailable(db):
+    am = _armenia(db)
+    history = _match_all_history()
+    _scan_import(db, am, _FakeHistoryClient(history))
+    _set_lead_status(db, am.id, 201, "already_member")
+
+    # Повторный проход (тот же автор пишет снова), список участников скрыт.
+    _scan_import(db, am, _FakeHistoryClient(history + [_msg(13, "снова я", _user(201))],
+                                            members_error=PermissionError("admin required")))
+    assert _statuses(db, am.id)[201] == "already_member"
+    assert 201 not in _candidate_ids(db, am.id)
+
+    # Список участников получен, и 201 в группе уже нет — снова кандидат.
+    _scan_import(db, am, _FakeHistoryClient(history + [_msg(13, "снова я", _user(201)), _msg(14, "и опять", _user(201))],
+                                            members=[_user(999)]))
+    assert _statuses(db, am.id)[201] == LEAD_STATUS_NEW
+
+
+def test_scam_and_fake_users_are_excluded(db):
+    am = _armenia(db)
+    scam = User(id=501, access_hash=5010, username="scam501", first_name="S", scam=True)
+    fake = User(id=502, access_hash=5020, username="fake502", first_name="F", fake=True)
+    _, outcome = _scan_import(db, am, _FakeHistoryClient([_msg(1, "x", scam), _msg(2, "y", fake), _msg(3, "z", _user(503))]))
+    statuses = _statuses(db, am.id)
+    assert (statuses[501], statuses[502], statuses[503]) == (LEAD_STATUS_SERVICE, LEAD_STATUS_SERVICE, LEAD_STATUS_NEW)
+    assert outcome.new_leads == 1
+
+
+def test_service_status_is_sticky(db):
+    am = _armenia(db)
+    history = _match_all_history()
+    _scan_import(db, am, _FakeHistoryClient(history), excluded=frozenset({_OWN_ACCOUNT_TG_ID}))
+    # Свой аккаунт потом удалили из инвайтера — его лид не становится кандидатом.
+    _scan_import(db, am, _FakeHistoryClient(history + [_msg(13, "ещё", _user(_OWN_ACCOUNT_TG_ID))]))
+    assert _statuses(db, am.id)[_OWN_ACCOUNT_TG_ID] == LEAD_STATUS_SERVICE
+
+
+def test_history_session_lock_is_exclusive(tmp_path):
+    from reader.inviter.pool_refresher import history_session_lock
+
+    session = tmp_path / "reader_sync"
+    with history_session_lock(session) as first:
+        with history_session_lock(session) as second:
+            assert (first, second) == (True, False)
+    with history_session_lock(session) as again:
+        assert again is True
+    with history_session_lock(None) as unlocked:
+        assert unlocked is True
+
+
+def test_auto_refresh_skips_when_session_is_busy(db, tmp_path):
+    from reader.inviter.pool_refresher import SESSION_BUSY, history_session_lock
+
+    am = _armenia(db)
+    _scan_import(db, am, _FakeHistoryClient(_match_all_history()))
+    session = tmp_path / "reader_sync"
+    factory = _CountingFactory(_ScanClient(_match_all_history()))
+    campaigns = InviteCampaignRepository(db)
+    refresher = LeadPoolAutoRefresher(campaigns, db_path=db, client_factory=factory, interval_seconds=3600,
+                                      clock=_Clock(_NOW), session_lock_path=session)
+    try:
+        with history_session_lock(session):  # CLI/админ-бот держит сессию
+            asyncio.run(refresher.maybe_refresh())
+    finally:
+        refresher.close()
+        campaigns.close()
+    assert factory.calls == 0
+    assert _refresh_state(db, am.id).last_error == SESSION_BUSY
+
+
+def test_admin_refresh_and_cli_refuse_while_session_is_busy(tmp_path):
+    from reader.inviter.pool_refresher import history_session_lock
+    from reader.settings import ConfigError
+
+    session = tmp_path / "reader_sync"
+    history = _match_all_history()
+    bot = _Bot(tmp_path, scan_client=_ScanClient(history))
+    bot.service._lead_scan_lock_path = session
+    try:
+        am = _armenia(bot.db_path)
+        _scan_import(bot.db_path, am, _FakeHistoryClient(history))
+        with history_session_lock(session):
+            outcome = asyncio.run(bot.service.refresh_campaign_leads(am.id))
+            settings = SimpleNamespace(telegram=SimpleNamespace(session_path_sync=session))
+            with pytest.raises(ConfigError, match="занята"):
+                asyncio.run(manage._run_build_lead_pool(settings, SimpleNamespace()))
+    finally:
+        bot.close()
+    assert outcome.ok is False and "занята" in outcome.reason
+
+
+class _SlowClient(_ScanClient):
+    async def iter_messages(self, entity, *, min_id=0, reverse=False):
+        await asyncio.sleep(5)
+        yield  # pragma: no cover
+
+
+def test_auto_refresh_times_out_without_partial_import(db):
+    am = _armenia(db)
+    _scan_import(db, am, _FakeHistoryClient(_match_all_history()))
+    before = _statuses(db, am.id)
+    campaigns = InviteCampaignRepository(db)
+    refresher = LeadPoolAutoRefresher(campaigns, db_path=db, client_factory=_CountingFactory(_SlowClient([])),
+                                      interval_seconds=3600, clock=_Clock(_NOW), timeout_seconds=0.05)
+    try:
+        asyncio.run(refresher.maybe_refresh())
+    finally:
+        refresher.close()
+        campaigns.close()
+    assert _refresh_state(db, am.id).last_error.startswith("таймаут")
+    assert _statuses(db, am.id) == before
+
+
+class _StoppingRefresher:
+    def __init__(self, event):
+        self.event = event
+
+    async def maybe_refresh(self):
+        self.event.set()  # SIGTERM во время автосбора
+
+
+def test_worker_does_not_start_invite_after_shutdown_during_refresh(db):
+    service = _RecordingService()
+    worker, campaigns, accounts = _worker(db, service, None)
+    worker._pool_refresher = _StoppingRefresher(worker._shutdown_event)
+    try:
+        asyncio.run(worker.run_one_tick())
+    finally:
+        campaigns.close()
+        accounts.close()
+    assert service.calls == []

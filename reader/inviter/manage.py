@@ -135,6 +135,7 @@ from reader.inviter.lead_pool import (  # noqa: E402
     write_preview_csv,
 )
 from reader.inviter.models import InviteCampaign, TelegramAccount  # noqa: E402
+from reader.inviter.pool_refresher import history_session_lock  # noqa: E402
 from reader.inviter.repository import (  # noqa: E402
     InviteCampaignRepository,
     TelegramAccountRepository,
@@ -688,6 +689,17 @@ async def _run_resolve_chat(settings: Settings, refs: list[str]) -> None:
 
 
 async def _run_build_lead_pool(settings: Settings, args) -> None:
+    # Та же сессия, что у автосбора worker'а и "🔄 Обновить лиды" — не
+    # запускаемся, пока ею пользуется другой процесс.
+    with history_session_lock(settings.telegram.session_path_sync) as acquired:
+        if not acquired:
+            raise ConfigError(
+                "Сессия чтения истории занята (автосбор инвайтера или админ-бот) — повторите через пару минут."
+            )
+        await _run_build_lead_pool_locked(settings, args)
+
+
+async def _run_build_lead_pool_locked(settings: Settings, args) -> None:
     client = _build_history_client(settings)
     await client.start(phone=settings.telegram.phone)
     member_client = None

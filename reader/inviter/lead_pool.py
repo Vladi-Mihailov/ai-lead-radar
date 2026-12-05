@@ -240,7 +240,13 @@ class CampaignLeadRepository:
         scan_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(campaign_lead_scan_state)")}
         for column, statement in _SCAN_STATE_COLUMN_MIGRATIONS.items():
             if column not in scan_columns:
-                self._conn.execute(statement)
+                try:
+                    self._conn.execute(statement)
+                except sqlite3.OperationalError as exc:
+                    # worker и админ-бот стартуют одновременно — колонку мог
+                    # только что добавить другой процесс.
+                    if "duplicate column" not in str(exc).lower():
+                        raise
         self._conn.commit()
 
     def get(self, campaign_id: int, user_id: int) -> CampaignLead | None:
@@ -270,10 +276,16 @@ class CampaignLeadRepository:
         ).fetchall()
         return {status: count for status, count in rows}
 
-    def upsert_observation(self, campaign_id: int, observation: "UserObservation", *, status: str) -> None:
+    def upsert_observation(
+        self, campaign_id: int, observation: "UserObservation", *, status: str, target_checked: bool = True,
+    ) -> None:
         """Идемпотентно: повторный импорт тех же сообщений не увеличивает
         match_count — учитываются только сообщения за пределами уже
-        записанного диапазона [first_message_id, last_message_id]."""
+        записанного диапазона [first_message_id, last_message_id].
+
+        target_checked=False — список участников target в этом проходе не
+        получен: тогда 'already_member' не сбрасывается в 'new' (иначе
+        каждый новый проход MATCH_ALL возвращал бы уже вступивших в очередь)."""
         existing = self.get(campaign_id, observation.user_id)
         info = observation.info
         identity = {
@@ -313,8 +325,14 @@ class CampaignLeadRepository:
         last_id, last_at = existing.last_message_id, existing.last_message_at
         if last_id is None or observation.last_message_id > last_id:
             last_id, last_at = observation.last_message_id, observation.last_message_at
-        # bot — свойство самого аккаунта, не "понижается" обратно в new.
-        new_status = existing.status if existing.status == LEAD_STATUS_BOT else status
+        # bot/service — свойство самого аккаунта, не "понижается" обратно в
+        # new; already_member меняется только по успешной проверке участников.
+        if existing.status in (LEAD_STATUS_BOT, LEAD_STATUS_SERVICE):
+            new_status = existing.status
+        elif existing.status == LEAD_STATUS_ALREADY_MEMBER and not target_checked:
+            new_status = existing.status
+        else:
+            new_status = status
         self._conn.execute(
             """
             UPDATE campaign_leads
@@ -696,7 +714,12 @@ async def scan_campaign_sources(
                     matched_keyword=matched_keyword,
                     info=TelegramUserInfo.from_telethon_user(sender),
                     is_deleted=bool(getattr(sender, "deleted", False)),
-                    is_service=bool(getattr(sender, "support", False)) or sender.id in TELEGRAM_SERVICE_USER_IDS,
+                    # support/777000 — служебные Telegram; scam/fake — помечены
+                    # самим Telegram, приглашать их бессмысленно.
+                    is_service=(
+                        any(bool(getattr(sender, flag, False)) for flag in ("support", "scam", "fake"))
+                        or sender.id in TELEGRAM_SERVICE_USER_IDS
+                    ),
                 )
                 result.observations[sender.id] = observation
             observation.add(message.id, message.date)
@@ -1042,7 +1065,8 @@ def format_summary(campaign: InviteCampaign, summary: ScanSummary, *, mode: str)
 class ImportOutcome:
     leads_written: int
     members_marked: int
-    # Пользователи, которых до этого импорта в пуле кампании не было.
+    # Пригодные лиды (status='new'), которых до этого импорта в пуле
+    # кампании не было — без ботов/удалённых/служебных.
     new_leads: int = 0
 
 
@@ -1079,15 +1103,18 @@ def import_scan(
     excluded_user_ids — собственные аккаунты инвайтера (status='service')."""
     campaign = result.campaign
     known_before = lead_repository.known_user_ids(campaign.id)
+    target_checked = result.target_member_ids is not None
     written = 0
+    new_leads = 0
     for observation in result.observations.values():
         if observation.info is not None:
             _ensure_user_row(user_repository, observation.info)
-        lead_repository.upsert_observation(
-            campaign.id, observation,
-            status=lead_status_for(observation, result.target_member_ids, excluded_user_ids),
-        )
+        status = lead_status_for(observation, result.target_member_ids, excluded_user_ids)
+        lead_repository.upsert_observation(campaign.id, observation, status=status, target_checked=target_checked)
         written += 1
+        # "Новые авторы" — только новые пригодные лиды, не боты/служебные.
+        if observation.user_id not in known_before and status == LEAD_STATUS_NEW:
+            new_leads += 1
 
     members_marked = 0
     if result.target_member_ids is not None:
@@ -1099,7 +1126,4 @@ def import_scan(
             last_message_id=max(source.max_message_id, source.min_message_id),
             messages_scanned=source.messages_scanned, at=now, match_rule=campaign.match_rule,
         )
-    return ImportOutcome(
-        leads_written=written, members_marked=members_marked,
-        new_leads=len(set(result.observations) - known_before),
-    )
+    return ImportOutcome(leads_written=written, members_marked=members_marked, new_leads=new_leads)

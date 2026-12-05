@@ -26,7 +26,7 @@ from reader.inviter.lead_pool import (
 )
 from reader.inviter.manage import resolve_all_duplicates, sync_accounts
 from reader.inviter.models import TelegramAccount
-from reader.inviter.pool_refresher import has_primary_import, refresh_campaign_pool
+from reader.inviter.pool_refresher import has_primary_import, history_session_lock, refresh_campaign_pool
 from reader.inviter.repository import (
     InviteCampaignRepository,
     TelegramAccountRepository,
@@ -118,6 +118,7 @@ class InviterAdminService:
         lead_repository: CampaignLeadRepository | None = None,
         lead_scan_client_factory: Callable[[], object] | None = None,
         pool_refresh_interval_seconds: int = 0,
+        lead_scan_lock_path=None,
     ):
         self._accounts = account_repository
         self._campaigns = campaign_repository
@@ -140,6 +141,9 @@ class InviterAdminService:
         # lead_pool_refresh_interval_seconds; 0 — выключен) — только для
         # причины "почему нет новых кандидатов" в статистике.
         self._pool_refresh_interval_seconds = pool_refresh_interval_seconds
+        # Путь .session чтения истории для history_session_lock (общая с
+        # автосбором worker'а и CLI блокировка); None — без блокировки.
+        self._lead_scan_lock_path = lead_scan_lock_path
 
     # ---- доступ (см. design "ДОСТУП К ADMIN BOT") ----
 
@@ -417,31 +421,42 @@ class InviterAdminService:
         if self._lead_scan_client_factory is None:
             return LeadRefreshOutcome(ok=False, reason="Сессия чтения истории не настроена.")
 
-        # Тот же проход, что и у автосбора worker'а (reader/inviter/
-        # pool_refresher.py) — включая запись состояния для статистики.
-        now = datetime.now(timezone.utc)
-        client = self._lead_scan_client_factory()
-        try:
-            await client.connect()
-            if not await client.is_user_authorized():
-                return LeadRefreshOutcome(ok=False, reason="Сессия чтения истории не авторизована.")
-            outcome = await refresh_campaign_pool(client, campaign, self._leads, db_path=self._db_path, now=now)
-        except Exception as exc:
-            logger.warning("Обновление лидов кампании %s не удалось: %s", campaign_id, type(exc).__name__)
-            self._leads.record_refresh_failure(campaign_id, at=now, error=f"{type(exc).__name__}: {exc}")
-            return LeadRefreshOutcome(ok=False, reason=f"Ошибка Telegram: {type(exc).__name__}")
-        finally:
-            try:
-                await client.disconnect()
-            except Exception:
-                logger.warning("Обновление лидов: disconnect() не удался.")
-
+        with history_session_lock(self._lead_scan_lock_path) as acquired:
+            if not acquired:
+                return LeadRefreshOutcome(
+                    ok=False,
+                    reason="Сессия чтения истории сейчас занята (автосбор или импорт). Повторите через пару минут.",
+                )
+            outcome = await self._refresh_with_client(campaign)
+        if isinstance(outcome, LeadRefreshOutcome):
+            return outcome
         return LeadRefreshOutcome(
             ok=True,
             messages_scanned=outcome.messages_scanned,
             matching_messages=outcome.matching_messages,
             new_users=outcome.new_leads,
         )
+
+    async def _refresh_with_client(self, campaign):
+        """Тот же проход, что и у автосбора worker'а (reader/inviter/
+        pool_refresher.py), включая запись состояния для статистики.
+        Возвращает PoolRefreshResult либо LeadRefreshOutcome(ok=False)."""
+        now = datetime.now(timezone.utc)
+        client = self._lead_scan_client_factory()
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                return LeadRefreshOutcome(ok=False, reason="Сессия чтения истории не авторизована.")
+            return await refresh_campaign_pool(client, campaign, self._leads, db_path=self._db_path, now=now)
+        except Exception as exc:
+            logger.warning("Обновление лидов кампании %s не удалось: %s", campaign.id, type(exc).__name__)
+            self._leads.record_refresh_failure(campaign.id, at=now, error=f"{type(exc).__name__}: {exc}")
+            return LeadRefreshOutcome(ok=False, reason=f"Ошибка Telegram: {type(exc).__name__}")
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                logger.warning("Обновление лидов: disconnect() не удался.")
 
     # ---- 📊 Статус ----
 

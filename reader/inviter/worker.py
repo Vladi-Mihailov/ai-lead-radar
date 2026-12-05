@@ -130,6 +130,10 @@ class InviterWorker:
                 await self._pool_refresher.maybe_refresh()
             except Exception:
                 logger.exception("[WORKER] Автосбор пула лидов упал — тик продолжается.")
+            # SIGTERM пришёл во время автосбора — не начинаем приглашение,
+            # которое systemd может оборвать посередине.
+            if self._shutdown_event.is_set():
+                return
 
         if self._runtime_state_repository is not None:
             if not self._runtime_state_repository.get().inviter_enabled:

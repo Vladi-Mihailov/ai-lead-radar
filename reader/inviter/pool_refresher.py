@@ -19,8 +19,11 @@ user_campaign_invites, не включает кампании и не трога
 checkpoint не даёт перечитывать всю историю.
 """
 
+import asyncio
 import logging
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +43,49 @@ logger = logging.getLogger(__name__)
 
 PRIMARY_IMPORT_MISSING = "первичный импорт пула не выполнен (manage.py build-lead-pool --import)"
 SESSION_NOT_AUTHORIZED = "сессия чтения истории не авторизована"
+SESSION_BUSY = "сессия чтения истории занята другим процессом (CLI/админ-бот) — повтор в следующем цикле"
+REFRESH_TIMEOUT_SECONDS = 240
+
+
+@contextmanager
+def history_session_lock(session_path) -> Iterator[bool]:
+    """Неблокирующая межпроцессная блокировка сессии чтения истории
+    (<session>.lock): одним .session-файлом Telethon нельзя пользоваться из
+    двух процессов одновременно. True — блокировка взята, False — занята
+    (вызывающий пропускает/отказывает, а не ждёт). Снимается и при падении
+    процесса (flock/msvcrt держит ОС, а не файл). None — без блокировки."""
+    if session_path is None:
+        yield True
+        return
+    handle = open(f"{session_path}.lock", "a+")
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
 
 
 def _now() -> datetime:
@@ -107,6 +153,8 @@ class LeadPoolAutoRefresher:
         interval_seconds: int,
         lead_repository: CampaignLeadRepository | None = None,
         clock: Callable[[], datetime] = _now,
+        session_lock_path=None,
+        timeout_seconds: float = REFRESH_TIMEOUT_SECONDS,
     ) -> None:
         self._campaigns = campaign_repository
         self._db_path = db_path
@@ -115,6 +163,11 @@ class LeadPoolAutoRefresher:
         self._owns_leads = lead_repository is None
         self._leads = lead_repository or CampaignLeadRepository(db_path)
         self._clock = clock
+        # Путь .session чтения истории — для history_session_lock (None —
+        # без блокировки, тесты). timeout — на проход ОДНОЙ кампании, чтобы
+        # автосбор не задерживал тик приглашений/остановку сервиса.
+        self._session_lock_path = session_lock_path
+        self._timeout = timeout_seconds
 
     def close(self) -> None:
         if self._owns_leads:
@@ -146,21 +199,39 @@ class LeadPoolAutoRefresher:
         if not ready:
             return [c.id for c in due]
 
-        client = self._client_factory()
+        with history_session_lock(self._session_lock_path) as acquired:
+            if not acquired:
+                for campaign in ready:
+                    self._leads.record_refresh_failure(campaign.id, at=now, error=SESSION_BUSY)
+                logger.info("[LEAD POOL] Автосбор пропущен: %s.", SESSION_BUSY)
+                return [c.id for c in due]
+            await self._refresh(ready, now)
+        return [c.id for c in due]
+
+    async def _refresh(self, ready: list[InviteCampaign], now: datetime) -> None:
+        client = None
         try:
+            client = self._client_factory()
             await client.connect()
             if not await client.is_user_authorized():
                 for campaign in ready:
                     self._leads.record_refresh_failure(campaign.id, at=now, error=SESSION_NOT_AUTHORIZED)
                 logger.warning("[LEAD POOL] Автосбор не выполнен: %s.", SESSION_NOT_AUTHORIZED)
-                return [c.id for c in due]
+                return
             for campaign in ready:
                 try:
-                    outcome = await refresh_campaign_pool(
-                        client, campaign, self._leads, db_path=self._db_path, now=now,
+                    # Отмена по таймауту возможна только во время чтения
+                    # Telegram — запись в БД (import_scan) синхронная и идёт
+                    # после него, поэтому частичного импорта не бывает.
+                    outcome = await asyncio.wait_for(
+                        refresh_campaign_pool(client, campaign, self._leads, db_path=self._db_path, now=now),
+                        timeout=self._timeout,
                     )
                 except Exception as exc:
-                    error = f"{type(exc).__name__}: {exc}"
+                    error = (
+                        f"таймаут {self._timeout:.0f} сек." if isinstance(exc, TimeoutError)
+                        else f"{type(exc).__name__}: {exc}"
+                    )
                     self._leads.record_refresh_failure(campaign.id, at=now, error=error)
                     logger.warning("[LEAD POOL] %s: автосбор не удался — %s", campaign.label, error)
                     continue
@@ -174,8 +245,8 @@ class LeadPoolAutoRefresher:
                 self._leads.record_refresh_failure(campaign.id, at=now, error=error)
             logger.warning("[LEAD POOL] Автосбор не выполнен: %s", error)
         finally:
-            try:
-                await client.disconnect()
-            except Exception:
-                logger.warning("[LEAD POOL] disconnect() клиента чтения истории не удался.")
-        return [c.id for c in due]
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    logger.warning("[LEAD POOL] disconnect() клиента чтения истории не удался.")

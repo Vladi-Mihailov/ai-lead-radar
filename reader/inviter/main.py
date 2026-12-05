@@ -88,6 +88,8 @@ def _build_pool_refresher(settings: Settings, campaign_repository) -> LeadPoolAu
             receive_updates=False,
         ),
         interval_seconds=interval,
+        # Та же блокировка, что у админ-бота и manage.py build-lead-pool.
+        session_lock_path=settings.telegram.session_path_sync,
     )
 
 
