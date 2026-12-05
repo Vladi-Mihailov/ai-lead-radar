@@ -21,13 +21,12 @@ from reader.inviter.lead_pool import (
     LEAD_STATUS_ALREADY_MEMBER,
     LEAD_STATUS_BOT,
     LEAD_STATUS_DELETED,
+    LEAD_STATUS_SERVICE,
     CampaignLeadRepository,
-    import_scan,
-    load_checkpoints,
-    scan_campaign_sources,
 )
 from reader.inviter.manage import resolve_all_duplicates, sync_accounts
 from reader.inviter.models import TelegramAccount
+from reader.inviter.pool_refresher import has_primary_import, refresh_campaign_pool
 from reader.inviter.repository import (
     InviteCampaignRepository,
     TelegramAccountRepository,
@@ -35,7 +34,6 @@ from reader.inviter.repository import (
 )
 from reader.inviter.runtime_state_repository import InviterRuntimeStateRepository
 from reader.inviter_admin_bot.auth import TelethonAuthClientLike
-from reader.users.repository import UserRepository
 from reader.inviter_admin_bot.models import (
     AccountCard,
     AccountListEntry,
@@ -119,6 +117,7 @@ class InviterAdminService:
         worker_poll_interval_seconds: int = 600,
         lead_repository: CampaignLeadRepository | None = None,
         lead_scan_client_factory: Callable[[], object] | None = None,
+        pool_refresh_interval_seconds: int = 0,
     ):
         self._accounts = account_repository
         self._campaigns = campaign_repository
@@ -137,6 +136,10 @@ class InviterAdminService:
         # Клиент чтения истории для "🔄 Обновить лиды" (та же сессия, что и
         # у sync_users.py, см. main.py); None — обновление недоступно.
         self._lead_scan_client_factory = lead_scan_client_factory
+        # Интервал автосбора worker'а (settings.inviter.worker.
+        # lead_pool_refresh_interval_seconds; 0 — выключен) — только для
+        # причины "почему нет новых кандидатов" в статистике.
+        self._pool_refresh_interval_seconds = pool_refresh_interval_seconds
 
     # ---- доступ (см. design "ДОСТУП К ADMIN BOT") ----
 
@@ -382,6 +385,12 @@ class InviterAdminService:
             pool_already_member=pool.get(LEAD_STATUS_ALREADY_MEMBER, 0),
             last_scan_at=last_scan_at,
             lead_max_age_days=campaign.lead_max_age_days,
+            match_rule=campaign.match_rule,
+            pool_service=pool.get(LEAD_STATUS_SERVICE, 0),
+            has_primary_import=has_primary_import(self._leads, campaign) if has_pool else True,
+            refresh=self._leads.get_refresh_state(campaign_id) if has_pool else None,
+            refresh_interval_seconds=self._pool_refresh_interval_seconds,
+            as_of=datetime.now(timezone.utc),
         )
 
     async def refresh_campaign_leads(self, campaign_id: int) -> LeadRefreshOutcome:
@@ -397,8 +406,7 @@ class InviterAdminService:
             return LeadRefreshOutcome(
                 ok=False, reason="У этой кампании нет пула лидов — кандидаты берутся из общей базы.",
             )
-        checkpoints = load_checkpoints(self._leads, campaign)
-        if any(ref not in checkpoints for ref in campaign.source_chats):
+        if not has_primary_import(self._leads, campaign):
             return LeadRefreshOutcome(
                 ok=False,
                 reason=(
@@ -409,20 +417,18 @@ class InviterAdminService:
         if self._lead_scan_client_factory is None:
             return LeadRefreshOutcome(ok=False, reason="Сессия чтения истории не настроена.")
 
+        # Тот же проход, что и у автосбора worker'а (reader/inviter/
+        # pool_refresher.py) — включая запись состояния для статистики.
+        now = datetime.now(timezone.utc)
         client = self._lead_scan_client_factory()
         try:
             await client.connect()
             if not await client.is_user_authorized():
                 return LeadRefreshOutcome(ok=False, reason="Сессия чтения истории не авторизована.")
-            known_before = self._leads.known_user_ids(campaign_id)
-            result = await scan_campaign_sources(client, campaign, checkpoints)
-            user_repository = UserRepository(self._db_path)
-            try:
-                import_scan(result, self._leads, user_repository, now=datetime.now(timezone.utc))
-            finally:
-                user_repository.close()
+            outcome = await refresh_campaign_pool(client, campaign, self._leads, db_path=self._db_path, now=now)
         except Exception as exc:
             logger.warning("Обновление лидов кампании %s не удалось: %s", campaign_id, type(exc).__name__)
+            self._leads.record_refresh_failure(campaign_id, at=now, error=f"{type(exc).__name__}: {exc}")
             return LeadRefreshOutcome(ok=False, reason=f"Ошибка Telegram: {type(exc).__name__}")
         finally:
             try:
@@ -432,9 +438,9 @@ class InviterAdminService:
 
         return LeadRefreshOutcome(
             ok=True,
-            messages_scanned=result.messages_scanned,
-            matching_messages=result.matching_messages,
-            new_users=len(set(result.observations) - known_before),
+            messages_scanned=outcome.messages_scanned,
+            matching_messages=outcome.matching_messages,
+            new_users=outcome.new_leads,
         )
 
     # ---- 📊 Статус ----

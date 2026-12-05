@@ -11,6 +11,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from telethon import TelegramClient  # noqa: E402
 
 from reader.inviter.models import TelegramAccount  # noqa: E402
+from reader.inviter.pool_refresher import LeadPoolAutoRefresher  # noqa: E402
 from reader.inviter.repository import (  # noqa: E402
     InviteCampaignRepository,
     TelegramAccountRepository,
@@ -66,6 +67,27 @@ def _build_operator_notifier(settings: Settings) -> OperatorNotifier:
     return OperatorNotifier(
         client, settings.app.lead_forward_to,
         session_path=settings.telegram.session_path_notifier,
+    )
+
+
+def _build_pool_refresher(settings: Settings, campaign_repository) -> LeadPoolAutoRefresher | None:
+    """Автосбор пула лидов (см. reader/inviter/pool_refresher.py) — та же
+    сессия чтения истории (session_path_sync), что и у
+    manage.py build-lead-pool / "🔄 Обновить лиды"; подключается только на
+    время прохода. 0 в lead_pool_refresh_interval_seconds — выключен."""
+    interval = settings.inviter.worker.lead_pool_refresh_interval_seconds
+    if interval <= 0:
+        return None
+    return LeadPoolAutoRefresher(
+        campaign_repository,
+        db_path=settings.app.users_db_file,
+        client_factory=lambda: TelegramClient(
+            str(settings.telegram.session_path_sync),
+            settings.telegram.api_id,
+            settings.telegram.api_hash,
+            receive_updates=False,
+        ),
+        interval_seconds=interval,
     )
 
 
@@ -230,6 +252,12 @@ async def run_worker() -> None:
     # автоприглашения из Telegram-бота без systemctl. Тот же users_db_file,
     # что и у остальных репозиториев инвайтера.
     runtime_state_repository = InviterRuntimeStateRepository(settings.app.users_db_file)
+    pool_refresher = _build_pool_refresher(settings, campaign_repository)
+    logger.info(
+        "Автосбор пула лидов: %s",
+        f"каждые {settings.inviter.worker.lead_pool_refresh_interval_seconds} сек."
+        if pool_refresher else "выключен",
+    )
 
     notifier = _build_operator_notifier(settings)
     await notifier.start()
@@ -249,10 +277,13 @@ async def run_worker() -> None:
             poll_interval_seconds=settings.inviter.worker.poll_interval_seconds,
             shutdown_event=shutdown_event,
             runtime_state_repository=runtime_state_repository,
+            pool_refresher=pool_refresher,
         )
         await worker.run_forever()
         logger.info("Инвайтер (worker): получен сигнал остановки — завершение работы.")
     finally:
+        if pool_refresher is not None:
+            pool_refresher.close()
         await notifier.close()
         account_repository.close()
         campaign_repository.close()

@@ -357,10 +357,17 @@ class InviterWorkerSettings(BaseModel):
     приглашениями одного аккаунта. Поскольку за один тик обрабатывается
     не более одной пары (кампания, аккаунт), реальный интервал между
     приглашениями РАЗНЫХ аккаунтов не может быть меньше этого значения —
-    так они не приглашают одновременно."""
+    так они не приглашают одновременно.
+
+    lead_pool_refresh_interval_seconds — как часто worker дочитывает новые
+    сообщения источников (после checkpoint) для ВКЛЮЧЁННЫХ кампаний с пулом
+    лидов (source_chats, см. reader/inviter/pool_refresher.py); 0 —
+    автосбор выключен. Только чтение истории — ни одного приглашения само
+    по себе не отправляет и лимиты приглашений не меняет."""
 
     invitations_per_account_per_hour: int = 2
     poll_interval_seconds: int = 600
+    lead_pool_refresh_interval_seconds: int = 3600
 
 
 class InviterSettings(BaseModel):
@@ -934,6 +941,9 @@ def load_settings(config_path: Path) -> Settings:
                     ),
                     poll_interval_seconds=int(
                         inviter_worker_raw.get("poll_interval_seconds", 600)
+                    ),
+                    lead_pool_refresh_interval_seconds=int(
+                        inviter_worker_raw.get("lead_pool_refresh_interval_seconds", 3600)
                     ),
                 ),
             ),

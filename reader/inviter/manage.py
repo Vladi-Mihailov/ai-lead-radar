@@ -125,6 +125,7 @@ from reader.inviter.lead_pool import (  # noqa: E402
     format_recency_report,
     format_summary,
     import_scan,
+    inviter_account_user_ids,
     known_campaign_user_ids,
     load_checkpoints,
     recency_cutoff,
@@ -496,10 +497,15 @@ async def build_lead_pool(
         checkpoints = load_checkpoints(lead_repository, campaign)
         result = await scan_campaign_sources(client, campaign, checkpoints, member_client=member_client)
         known = known_campaign_user_ids(db_path, campaign.id)
+        excluded = inviter_account_user_ids(db_path)
         summary = summarize_scan(
             result, known_user_ids=known, since=recency_cutoff(campaign, now, max_age_days),
+            excluded_user_ids=excluded,
         )
-        report = recency_report(result, known_user_ids=known, now=now) if with_recency_report else None
+        report = (
+            recency_report(result, known_user_ids=known, now=now, excluded_user_ids=excluded)
+            if with_recency_report else None
+        )
         if preview_out is None:
             stamp = now.strftime("%Y%m%d_%H%M%S")
             preview_out = PROJECT_ROOT / "data" / "output" / "lead_pool" / f"{campaign.slug or campaign.id}_{stamp}.csv"
@@ -509,9 +515,17 @@ async def build_lead_pool(
         if do_import:
             user_repository = UserRepository(db_path)
             try:
-                outcome = import_scan(result, lead_repository, user_repository, now=now)
+                outcome = import_scan(
+                    result, lead_repository, user_repository, now=now, excluded_user_ids=excluded,
+                )
             finally:
                 user_repository.close()
+            # Явный импорт — тоже успешный проход автосбора (статистика
+            # админ-бота, интервал worker'а).
+            lead_repository.record_refresh_success(
+                campaign.id, at=now, messages_scanned=result.messages_scanned,
+                new_leads=outcome.new_leads, source_message_at=result.max_message_at,
+            )
         if with_recency_report:
             return campaign, result, summary, preview_path, outcome, checkpoints, report
         return campaign, result, summary, preview_path, outcome, checkpoints
@@ -704,7 +718,10 @@ async def _run_build_lead_pool(settings: Settings, args) -> None:
         print(f"Checkpoint (last_message_id до прогона): {checkpoints or 'нет — вся история'}")
         print(f"Preview CSV: {preview_path}")
         if outcome is not None:
-            print(f"Записано лидов: {outcome.leads_written}, помечено already_member: {outcome.members_marked}")
+            print(
+                f"Записано лидов: {outcome.leads_written} (новых в пуле: {outcome.new_leads}), "
+                f"помечено already_member: {outcome.members_marked}"
+            )
         else:
             print("DRY RUN: в БД ничего не записано, кампания не включена, приглашения не отправлялись.")
     finally:

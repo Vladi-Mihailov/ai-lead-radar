@@ -29,9 +29,18 @@ reader/users/history_sync.py), а не пишется заново:
 
 status лида: 'new' — пригоден для приглашения (кандидат инвайтера, если
 также есть username/access_hash — общие правила инвайтера); 'bot',
-'deleted' — не человек/удалённый аккаунт; 'already_member' — уже участник
-target_chat кампании по данным сканирования. Ничего из этого не удаляется:
-неподходящие лиды остаются записанными со своим статусом.
+'deleted' — не человек/удалённый аккаунт; 'service' — служебный аккаунт
+Telegram (support/777000) или собственный аккаунт инвайтера;
+'already_member' — уже участник target_chat кампании по данным
+сканирования. Ничего из этого не удаляется: неподходящие лиды остаются
+записанными со своим статусом.
+
+match_rule='match_all' (MATCH_ALL) — без фильтра по словам: лидом
+становится автор ЛЮБОГО сообщения источника (любой язык, медиа без
+подписи — тоже), служебные сообщения (вступил/закрепил и т.п.) не
+считаются. Checkpoint помнит правило, которым он получен: первый проход
+MATCH_ALL читает историю с начала (прежний checkpoint собран фильтром по
+словам и пропустил остальных авторов), дальше — только новые сообщения.
 
 Сканирование НИЧЕГО не отправляет в Telegram (только get_entity/
 iter_messages/iter_participants) и само по себе ничего не пишет в БД —
@@ -62,10 +71,19 @@ LEAD_STATUS_NEW = "new"
 LEAD_STATUS_BOT = "bot"
 LEAD_STATUS_DELETED = "deleted"
 LEAD_STATUS_ALREADY_MEMBER = "already_member"
+LEAD_STATUS_SERVICE = "service"
 
 MATCH_RULE_SUBSTRING = "substring"
 MATCH_RULE_RU_INSURANCE = "ru_insurance"
-MATCH_RULES = (MATCH_RULE_SUBSTRING, MATCH_RULE_RU_INSURANCE)
+MATCH_RULE_ALL = "match_all"
+MATCH_RULES = (MATCH_RULE_SUBSTRING, MATCH_RULE_RU_INSURANCE, MATCH_RULE_ALL)
+# campaign_leads.matched_keyword у лидов MATCH_ALL (совпадение — само
+# сообщение, а не слово).
+MATCH_ALL_KEYWORD = "*"
+
+# Служебные пользователи Telegram (уведомления сервиса/логин-коды) —
+# никогда не кандидаты, даже если "написали" в группу.
+TELEGRAM_SERVICE_USER_IDS = frozenset({777000, 42777})
 
 _SCHEMA = (
     """
@@ -102,6 +120,21 @@ _SCHEMA = (
         PRIMARY KEY (campaign_id, source_chat_id)
     )
     """,
+    # Автосбор пула (см. reader/inviter/pool_refresher.py) — одна строка на
+    # кампанию: когда пробовали, когда удалось, сколько новых авторов, и
+    # почему не удалось (для "📊 Статистика" админ-бота).
+    """
+    CREATE TABLE IF NOT EXISTS campaign_lead_refresh_state (
+        campaign_id            INTEGER PRIMARY KEY,
+        last_attempt_at        TIMESTAMP,
+        last_success_at        TIMESTAMP,
+        last_error             TEXT,
+        last_messages_scanned  INTEGER NOT NULL DEFAULT 0,
+        last_new_leads         INTEGER NOT NULL DEFAULT 0,
+        last_new_lead_at       TIMESTAMP,
+        last_source_message_at TIMESTAMP
+    )
+    """,
 )
 
 
@@ -110,6 +143,11 @@ _LEAD_COLUMN_MIGRATIONS = {
     "username": "ALTER TABLE campaign_leads ADD COLUMN username TEXT",
     "access_hash": "ALTER TABLE campaign_leads ADD COLUMN access_hash INTEGER",
     "display_name": "ALTER TABLE campaign_leads ADD COLUMN display_name TEXT",
+}
+# match_rule checkpoint'а: NULL — checkpoint записан до появления колонки,
+# т.е. правилом по словам (см. load_checkpoints).
+_SCAN_STATE_COLUMN_MIGRATIONS = {
+    "match_rule": "ALTER TABLE campaign_lead_scan_state ADD COLUMN match_rule TEXT",
 }
 
 
@@ -144,6 +182,22 @@ class ScanCheckpoint:
     last_message_id: int
     messages_scanned: int
     last_scan_at: datetime | None
+    match_rule: str | None = None
+
+
+@dataclass(frozen=True)
+class RefreshState:
+    """Строка campaign_lead_refresh_state (см. _SCHEMA). last_error — None
+    после успешного прохода."""
+
+    campaign_id: int
+    last_attempt_at: datetime | None
+    last_success_at: datetime | None
+    last_error: str | None
+    last_messages_scanned: int
+    last_new_leads: int
+    last_new_lead_at: datetime | None
+    last_source_message_at: datetime | None
 
 
 _LEAD_COLUMNS = (
@@ -182,6 +236,10 @@ class CampaignLeadRepository:
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(campaign_leads)")}
         for column, statement in _LEAD_COLUMN_MIGRATIONS.items():
             if column not in columns:
+                self._conn.execute(statement)
+        scan_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(campaign_lead_scan_state)")}
+        for column, statement in _SCAN_STATE_COLUMN_MIGRATIONS.items():
+            if column not in scan_columns:
                 self._conn.execute(statement)
         self._conn.commit()
 
@@ -294,44 +352,119 @@ class CampaignLeadRepository:
         self._conn.commit()
         return changed
 
+    _CHECKPOINT_COLUMNS = (
+        "campaign_id, source_chat_id, source_ref, last_message_id, messages_scanned, last_scan_at, match_rule"
+    )
+
     def get_checkpoint(self, campaign_id: int, source_chat_id: int) -> ScanCheckpoint | None:
         row = self._conn.execute(
-            "SELECT campaign_id, source_chat_id, source_ref, last_message_id, messages_scanned, last_scan_at "
+            f"SELECT {self._CHECKPOINT_COLUMNS} "
             "FROM campaign_lead_scan_state WHERE campaign_id = ? AND source_chat_id = ?",
             (campaign_id, source_chat_id),
         ).fetchone()
         if row is None:
             return None
-        return ScanCheckpoint(*row[:5], last_scan_at=_parse_datetime(row[5]))
+        return ScanCheckpoint(*row[:5], last_scan_at=_parse_datetime(row[5]), match_rule=row[6])
 
     def list_checkpoints(self, campaign_id: int) -> list[ScanCheckpoint]:
         rows = self._conn.execute(
-            "SELECT campaign_id, source_chat_id, source_ref, last_message_id, messages_scanned, last_scan_at "
+            f"SELECT {self._CHECKPOINT_COLUMNS} "
             "FROM campaign_lead_scan_state WHERE campaign_id = ? ORDER BY source_chat_id",
             (campaign_id,),
         ).fetchall()
-        return [ScanCheckpoint(*row[:5], last_scan_at=_parse_datetime(row[5])) for row in rows]
+        return [ScanCheckpoint(*row[:5], last_scan_at=_parse_datetime(row[5]), match_rule=row[6]) for row in rows]
 
     def save_checkpoint(
         self, campaign_id: int, source_chat_id: int, *, source_ref: str | None,
-        last_message_id: int, messages_scanned: int, at: datetime,
+        last_message_id: int, messages_scanned: int, at: datetime, match_rule: str | None = None,
     ) -> None:
         self._conn.execute(
             """
             INSERT INTO campaign_lead_scan_state (
-                campaign_id, source_chat_id, source_ref, last_message_id, messages_scanned, last_scan_at
-            ) VALUES (:campaign_id, :source_chat_id, :source_ref, :last_message_id, :messages_scanned, :at)
+                campaign_id, source_chat_id, source_ref, last_message_id, messages_scanned, last_scan_at,
+                match_rule
+            ) VALUES (:campaign_id, :source_chat_id, :source_ref, :last_message_id, :messages_scanned, :at,
+                      :match_rule)
             ON CONFLICT(campaign_id, source_chat_id) DO UPDATE SET
                 source_ref = excluded.source_ref,
                 last_message_id = MAX(campaign_lead_scan_state.last_message_id, excluded.last_message_id),
                 messages_scanned = campaign_lead_scan_state.messages_scanned + excluded.messages_scanned,
-                last_scan_at = excluded.last_scan_at
+                last_scan_at = excluded.last_scan_at,
+                match_rule = excluded.match_rule
             """,
             {
                 "campaign_id": campaign_id, "source_chat_id": source_chat_id, "source_ref": source_ref,
                 "last_message_id": last_message_id, "messages_scanned": messages_scanned,
-                "at": at.isoformat(),
+                "at": at.isoformat(), "match_rule": match_rule,
             },
+        )
+        self._conn.commit()
+
+    # ---- состояние автосбора (campaign_lead_refresh_state) ----
+
+    def get_refresh_state(self, campaign_id: int) -> RefreshState | None:
+        row = self._conn.execute(
+            """
+            SELECT campaign_id, last_attempt_at, last_success_at, last_error, last_messages_scanned,
+                   last_new_leads, last_new_lead_at, last_source_message_at
+            FROM campaign_lead_refresh_state WHERE campaign_id = ?
+            """,
+            (campaign_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return RefreshState(
+            campaign_id=row[0], last_attempt_at=_parse_datetime(row[1]),
+            last_success_at=_parse_datetime(row[2]), last_error=row[3],
+            last_messages_scanned=row[4], last_new_leads=row[5],
+            last_new_lead_at=_parse_datetime(row[6]), last_source_message_at=_parse_datetime(row[7]),
+        )
+
+    def record_refresh_success(
+        self, campaign_id: int, *, at: datetime, messages_scanned: int, new_leads: int,
+        source_message_at: datetime | None,
+    ) -> None:
+        """last_new_lead_at/last_source_message_at только сдвигаются вперёд:
+        проход без новых авторов/сообщений их не стирает — по ним видно, с
+        какого момента источник перестал приносить кандидатов."""
+        self._conn.execute(
+            """
+            INSERT INTO campaign_lead_refresh_state (
+                campaign_id, last_attempt_at, last_success_at, last_error, last_messages_scanned,
+                last_new_leads, last_new_lead_at, last_source_message_at
+            ) VALUES (:campaign_id, :at, :at, NULL, :messages, :new_leads, :new_lead_at, :source_at)
+            ON CONFLICT(campaign_id) DO UPDATE SET
+                last_attempt_at = excluded.last_attempt_at,
+                last_success_at = excluded.last_success_at,
+                last_error = NULL,
+                last_messages_scanned = excluded.last_messages_scanned,
+                last_new_leads = excluded.last_new_leads,
+                last_new_lead_at = COALESCE(excluded.last_new_lead_at, campaign_lead_refresh_state.last_new_lead_at),
+                last_source_message_at = COALESCE(
+                    MAX(excluded.last_source_message_at, campaign_lead_refresh_state.last_source_message_at),
+                    excluded.last_source_message_at, campaign_lead_refresh_state.last_source_message_at
+                )
+            """,
+            {
+                "campaign_id": campaign_id, "at": at.isoformat(), "messages": messages_scanned,
+                "new_leads": new_leads, "new_lead_at": at.isoformat() if new_leads else None,
+                "source_at": _isoformat(_as_utc(source_message_at)),
+            },
+        )
+        self._conn.commit()
+
+    def record_refresh_failure(self, campaign_id: int, *, at: datetime, error: str) -> None:
+        """Проход не выполнен (ошибка Telegram/нет первичного импорта/сессия не
+        авторизована) — прежние успехи сохраняются, причина видна в статистике."""
+        self._conn.execute(
+            """
+            INSERT INTO campaign_lead_refresh_state (campaign_id, last_attempt_at, last_error)
+            VALUES (:campaign_id, :at, :error)
+            ON CONFLICT(campaign_id) DO UPDATE SET
+                last_attempt_at = excluded.last_attempt_at,
+                last_error = excluded.last_error
+            """,
+            {"campaign_id": campaign_id, "at": at.isoformat(), "error": error[:300]},
         )
         self._conn.commit()
 
@@ -354,6 +487,8 @@ class UserObservation:
     info: TelegramUserInfo | None
     is_deleted: bool
     message_ids: list[int] = field(default_factory=list)
+    # Служебный аккаунт Telegram (User.support или TELEGRAM_SERVICE_USER_IDS).
+    is_service: bool = False
     # Совпавшие словоформы ("страховка", "застраховать") — только одно
     # слово, содержащее keyword, никогда не текст сообщения (см.
     # matched_word_forms) — для проверки качества фильтра оператором.
@@ -381,6 +516,11 @@ class SourceScan:
     messages_scanned: int = 0
     matching_messages: int = 0
     non_user_matches: int = 0
+    # MATCH_ALL: служебные сообщения (вступил/закрепил...) — не авторы.
+    service_messages: int = 0
+    # Дата самого нового прочитанного сообщения (для причины "источник
+    # молчит" в статистике).
+    max_message_at: datetime | None = None
 
 
 @dataclass
@@ -418,6 +558,14 @@ class ScanResult:
     def matching_messages(self) -> int:
         return sum(s.matching_messages for s in self.sources)
 
+    @property
+    def service_messages(self) -> int:
+        return sum(s.service_messages for s in self.sources)
+
+    @property
+    def max_message_at(self) -> datetime | None:
+        return max((s.max_message_at for s in self.sources if s.max_message_at), default=None)
+
 
 def campaign_matcher(campaign: InviteCampaign) -> KeywordMatcher:
     """KeywordMatcher с ОДНИМ keyword кампании — та же семантика
@@ -437,8 +585,11 @@ def matched_word_forms(text: str, keyword: str) -> list[str]:
 
 def campaign_match_words(campaign: InviteCampaign, text: str) -> list[str]:
     """Совпавшие слова сообщения по правилу кампании (см.
-    InviteCampaign.match_rule); пустой список — сообщение не совпало."""
+    InviteCampaign.match_rule); пустой список — сообщение не совпало.
+    MATCH_ALL — совпадает любое сообщение, в т.ч. без текста."""
     rule = campaign.match_rule or MATCH_RULE_SUBSTRING
+    if rule == MATCH_RULE_ALL:
+        return [MATCH_ALL_KEYWORD]
     if rule == MATCH_RULE_SUBSTRING:
         if not campaign_matcher(campaign).match(text or ""):
             return []
@@ -492,6 +643,8 @@ async def scan_campaign_sources(
         raise ValueError(f"У кампании '{campaign.label}' не задан источник (source_chats).")
 
     rule = campaign.match_rule or MATCH_RULE_SUBSTRING
+    match_all = rule == MATCH_RULE_ALL
+    matched_keyword = MATCH_ALL_KEYWORD if match_all else campaign.keyword
     substring_matcher = campaign_matcher(campaign)
     result = ScanResult(campaign=campaign)
     checkpoints = checkpoints or {}
@@ -509,6 +662,13 @@ async def scan_campaign_sources(
         async for message in client.iter_messages(entity, min_id=min_id, reverse=True):
             source.messages_scanned += 1
             source.max_message_id = max(source.max_message_id, message.id)
+            if message.date and (source.max_message_at is None or message.date > source.max_message_at):
+                source.max_message_at = message.date
+            # MessageService (вступил/вышел/закрепил...) — у Telethon
+            # непустой .action; автор такого "сообщения" ничего не писал.
+            if match_all and getattr(message, "action", None) is not None:
+                source.service_messages += 1
+                continue
             text = message.raw_text or ""
             forms = campaign_match_words(campaign, text)
             if not forms:
@@ -533,9 +693,10 @@ async def scan_campaign_sources(
             if observation is None:
                 observation = UserObservation(
                     user_id=sender.id, source_chat_id=chat_id, source_ref=source_ref,
-                    matched_keyword=campaign.keyword,
+                    matched_keyword=matched_keyword,
                     info=TelegramUserInfo.from_telethon_user(sender),
                     is_deleted=bool(getattr(sender, "deleted", False)),
+                    is_service=bool(getattr(sender, "support", False)) or sender.id in TELEGRAM_SERVICE_USER_IDS,
                 )
                 result.observations[sender.id] = observation
             observation.add(message.id, message.date)
@@ -552,11 +713,36 @@ async def scan_campaign_sources(
 
 
 def load_checkpoints(lead_repository: CampaignLeadRepository, campaign: InviteCampaign) -> dict[str, int]:
+    """MATCH_ALL доверяет только checkpoint'у, полученному MATCH_ALL:
+    checkpoint правила по словам пропустил всех остальных авторов, поэтому
+    первый проход MATCH_ALL читает историю с начала (один раз — дальше его
+    собственный checkpoint). Правила по словам — как раньше: любой
+    checkpoint (в т.ч. MATCH_ALL — его пул шире)."""
+    match_all = (campaign.match_rule or MATCH_RULE_SUBSTRING) == MATCH_RULE_ALL
     return {
         cp.source_ref: cp.last_message_id
         for cp in lead_repository.list_checkpoints(campaign.id)
-        if cp.source_ref
+        if cp.source_ref and (not match_all or cp.match_rule == MATCH_RULE_ALL)
     }
+
+
+def inviter_account_user_ids(db_path: Path) -> frozenset[int]:
+    """telegram_user_id собственных аккаунтов инвайтера — служебные для
+    кампаний, никогда не кандидаты. Только чтение; нет таблицы — пусто."""
+    conn = sqlite3.connect(Path(db_path))
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='telegram_accounts'",
+        ).fetchone()
+        if not has_table:
+            return frozenset()
+        return frozenset(
+            row[0] for row in conn.execute(
+                "SELECT telegram_user_id FROM telegram_accounts WHERE telegram_user_id IS NOT NULL",
+            )
+        )
+    finally:
+        conn.close()
 
 
 # ---- классификация / превью ----
@@ -568,6 +754,7 @@ PREVIEW_ALREADY_KNOWN = "already_known"
 PREVIEW_ALREADY_MEMBER = "already_member"
 PREVIEW_BOT = "bot"
 PREVIEW_DELETED = "deleted"
+PREVIEW_SERVICE = "service"
 PREVIEW_TOO_OLD = "too_old"
 
 
@@ -578,11 +765,18 @@ def recency_cutoff(campaign: InviteCampaign, now: datetime, max_age_days: int | 
     return now - timedelta(days=days) if days else None
 
 
-def lead_status_for(observation: UserObservation, target_member_ids: set[int] | None) -> str:
+def lead_status_for(
+    observation: UserObservation, target_member_ids: set[int] | None,
+    excluded_user_ids: frozenset[int] = frozenset(),
+) -> str:
+    """excluded_user_ids — собственные аккаунты инвайтера (см.
+    inviter_account_user_ids): как и служебные аккаунты Telegram, 'service'."""
     if observation.info is not None and observation.info.is_bot:
         return LEAD_STATUS_BOT
     if observation.is_deleted:
         return LEAD_STATUS_DELETED
+    if observation.is_service or observation.user_id in excluded_user_ids:
+        return LEAD_STATUS_SERVICE
     if target_member_ids is not None and observation.user_id in target_member_ids:
         return LEAD_STATUS_ALREADY_MEMBER
     return LEAD_STATUS_NEW
@@ -622,6 +816,8 @@ class ScanSummary:
     too_old: int = 0
     false_positive_users: int = 0
     cutoff: datetime | None = None
+    service_accounts: int = 0
+    service_messages: int = 0
 
     @property
     def target_check_status(self) -> str:
@@ -647,6 +843,7 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 def summarize_scan(
     result: ScanResult, *, known_user_ids: set[int], since: datetime | None = None,
+    excluded_user_ids: frozenset[int] = frozenset(),
 ) -> ScanSummary:
     """known_user_ids — уже есть в пуле этой кампании или в её
     user_campaign_invites (см. known_campaign_user_ids()). Только ЭТА
@@ -659,11 +856,11 @@ def summarize_scan(
     since = _as_utc(since)
     counts = dict.fromkeys(
         (PREVIEW_ELIGIBLE, PREVIEW_ELIGIBLE_NO_USERNAME, PREVIEW_ALREADY_KNOWN,
-         PREVIEW_ALREADY_MEMBER, PREVIEW_BOT, PREVIEW_DELETED, PREVIEW_TOO_OLD), 0,
+         PREVIEW_ALREADY_MEMBER, PREVIEW_BOT, PREVIEW_DELETED, PREVIEW_SERVICE, PREVIEW_TOO_OLD), 0,
     )
     rows = []
     for observation in sorted(result.observations.values(), key=lambda o: o.last_message_id, reverse=True):
-        lead_status = lead_status_for(observation, result.target_member_ids)
+        lead_status = lead_status_for(observation, result.target_member_ids, excluded_user_ids)
         last_at = _as_utc(observation.last_message_at)
         too_old = since is not None and (last_at is None or last_at < since)
         if too_old:
@@ -672,6 +869,8 @@ def summarize_scan(
             preview = PREVIEW_BOT
         elif lead_status == LEAD_STATUS_DELETED:
             preview = PREVIEW_DELETED
+        elif lead_status == LEAD_STATUS_SERVICE:
+            preview = PREVIEW_SERVICE
         elif lead_status == LEAD_STATUS_ALREADY_MEMBER:
             preview = PREVIEW_ALREADY_MEMBER
         elif observation.user_id in known_user_ids:
@@ -717,6 +916,8 @@ def summarize_scan(
         too_old=counts[PREVIEW_TOO_OLD],
         false_positive_users=len(fp_users),
         cutoff=since,
+        service_accounts=counts[PREVIEW_SERVICE],
+        service_messages=result.service_messages,
     )
 
 
@@ -725,6 +926,7 @@ RECENCY_WINDOWS = (("30d", 30), ("90d", 90), ("180d", 180), ("2026", None), ("al
 
 def recency_report(
     result: ScanResult, *, known_user_ids: set[int], now: datetime,
+    excluded_user_ids: frozenset[int] = frozenset(),
 ) -> list[tuple[str, datetime | None, ScanSummary]]:
     """Тот же summarize_scan для нескольких окон давности (только
     анализ — ничего не меняет в кампании)."""
@@ -736,7 +938,9 @@ def recency_report(
             since = now - timedelta(days=days)
         else:
             since = None
-        report.append((label, since, summarize_scan(result, known_user_ids=known_user_ids, since=since)))
+        report.append((label, since, summarize_scan(
+            result, known_user_ids=known_user_ids, since=since, excluded_user_ids=excluded_user_ids,
+        )))
     return report
 
 
@@ -818,6 +1022,8 @@ def format_summary(campaign: InviteCampaign, summary: ScanSummary, *, mode: str)
         f"Already in target group: {target_line}",
         f"Bots: {summary.bots}",
         f"Deleted accounts: {summary.deleted}",
+        f"Service accounts (Telegram service / own inviter accounts): {summary.service_accounts}",
+        f"Service messages skipped (joins, pins...; match_all only): {summary.service_messages}",
         f"Eligible new leads: {summary.eligible}",
         f"Eligible without username (resolved via their source message): {summary.eligible_without_username}",
         f"Older than recency window: {summary.too_old}",
@@ -836,6 +1042,8 @@ def format_summary(campaign: InviteCampaign, summary: ScanSummary, *, mode: str)
 class ImportOutcome:
     leads_written: int
     members_marked: int
+    # Пользователи, которых до этого импорта в пуле кампании не было.
+    new_leads: int = 0
 
 
 def _ensure_user_row(user_repository, info: TelegramUserInfo) -> None:
@@ -858,20 +1066,26 @@ def import_scan(
     user_repository,
     *,
     now: datetime,
+    excluded_user_ids: frozenset[int] = frozenset(),
 ) -> ImportOutcome:
     """Записывает результат scan_campaign_sources() — идемпотентно (см.
     CampaignLeadRepository.upsert_observation), затем сдвигает checkpoint
-    каждого источника до последнего прочитанного message_id. Отправитель
-    сохраняется в users тем же UserRepository.upsert, что и у
-    history_sync (username/access_hash нужны инвайтеру для резолва).
-    НЕ включает кампанию и НЕ создаёт user_campaign_invites."""
+    каждого источника до последнего прочитанного message_id (с правилом
+    кампании, см. load_checkpoints). Отправитель сохраняется в users тем
+    же UserRepository.upsert, что и у history_sync (username/access_hash
+    нужны инвайтеру для резолва). НЕ включает кампанию и НЕ создаёт/не
+    меняет user_campaign_invites (история приглашений не сбрасывается).
+
+    excluded_user_ids — собственные аккаунты инвайтера (status='service')."""
     campaign = result.campaign
+    known_before = lead_repository.known_user_ids(campaign.id)
     written = 0
     for observation in result.observations.values():
         if observation.info is not None:
             _ensure_user_row(user_repository, observation.info)
         lead_repository.upsert_observation(
-            campaign.id, observation, status=lead_status_for(observation, result.target_member_ids),
+            campaign.id, observation,
+            status=lead_status_for(observation, result.target_member_ids, excluded_user_ids),
         )
         written += 1
 
@@ -883,6 +1097,9 @@ def import_scan(
         lead_repository.save_checkpoint(
             campaign.id, source.source_chat_id, source_ref=source.source_ref,
             last_message_id=max(source.max_message_id, source.min_message_id),
-            messages_scanned=source.messages_scanned, at=now,
+            messages_scanned=source.messages_scanned, at=now, match_rule=campaign.match_rule,
         )
-    return ImportOutcome(leads_written=written, members_marked=members_marked)
+    return ImportOutcome(
+        leads_written=written, members_marked=members_marked,
+        new_leads=len(set(result.observations) - known_before),
+    )

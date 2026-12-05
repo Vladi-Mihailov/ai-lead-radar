@@ -62,6 +62,7 @@ class InviterWorker:
         poll_interval_seconds: float,
         shutdown_event: asyncio.Event,
         runtime_state_repository: InviterRuntimeStateRepository | None = None,
+        pool_refresher=None,
     ) -> None:
         self._service = service
         self._campaign_repository = campaign_repository
@@ -77,6 +78,10 @@ class InviterWorker:
         # способ приостановить/возобновить автоприглашения ИЗ Telegram-бота
         # без systemctl (см. reader/inviter/runtime_state_repository.py).
         self._runtime_state_repository = runtime_state_repository
+        # Автосбор пула лидов (см. reader/inviter/pool_refresher.py):
+        # None — выключен, тик ведёт себя как раньше. Сам решает, пора ли
+        # (интервал хранится в БД), только читает историю источников.
+        self._pool_refresher = pool_refresher
         self._rotation_index = 0
 
     async def run_forever(self) -> None:
@@ -116,6 +121,17 @@ class InviterWorker:
         БД-записи не происходит, тот же путь, что и раньше)."""
         if self._runtime_state_repository is not None:
             self._runtime_state_repository.record_tick(datetime.now(timezone.utc))
+
+        # Пополнение пула — до проверки паузы: это только чтение истории,
+        # приглашений само по себе не отправляет. Любой сбой автосбора не
+        # должен останавливать приглашения.
+        if self._pool_refresher is not None:
+            try:
+                await self._pool_refresher.maybe_refresh()
+            except Exception:
+                logger.exception("[WORKER] Автосбор пула лидов упал — тик продолжается.")
+
+        if self._runtime_state_repository is not None:
             if not self._runtime_state_repository.get().inviter_enabled:
                 logger.info(
                     "[WORKER] Автоприглашения приостановлены (inviter_enabled=false) — тик пропущен."
