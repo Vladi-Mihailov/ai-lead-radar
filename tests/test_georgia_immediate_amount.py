@@ -270,7 +270,7 @@ def test_exhausted_daily_limit_keeps_the_receipt_queued_until_the_next_day(tmp_p
 
 
 def test_immediate_refinement_leaves_the_quota_of_todays_period_checks(tmp_path):
-    fixture = _Fixture(tmp_path, max_sessions_per_day=3)
+    fixture = _Fixture(tmp_path, max_sessions_per_day=3, max_overdue_initial_per_day=3)  # держит именно резерв
     # Две квитанции в окне периода 1 (срок 10.11), сумма уже есть — сегодня их проверка периода.
     for car, protocol in (("CC033DD", "C1"), ("CC333DD", "C2")):
         fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10))
@@ -496,6 +496,21 @@ def test_stale_refresh_insert_guards(fx):
         check_date=day, started_at=_tbilisi(day, 13, 41), max_sessions_per_day=40, stale_before=since,
         max_stale_refresh_per_day=2,
     ) == REFUSAL_STALE_REFRESH_DAILY_LIMIT
+
+
+def test_stale_catch_up_is_not_pending_after_any_session_of_the_day(fx):
+    since = _tbilisi(date(2026, 12, 1), 10, 0)
+    day = date(2026, 12, 5)
+    fx.amounts.store_amount(car_number="AA111BB", protocol_no="R1", amount=150.0, currency="GEL",
+                            observed_at=_tbilisi(date(2026, 11, 2), 13, 5), source="initial", check_id=None)
+    assert fx.amounts.stale_refresh_pending("AA111BB", "R1", day, stale_before=since)
+    manual = fx.amounts.begin_check(  # ручное «🔄» сегодня с ошибкой — сумма осталась старой
+        car_number="AA111BB", protocol_no="R1", trigger=TRIGGER_MANUAL, period_index=None, requested_by=_CLIENT,
+        check_date=day, started_at=_tbilisi(day, 10, 0), max_sessions_per_day=40,
+    )
+    fx.amounts.finish_check(manual, outcome=OUTCOME_TIMEOUT, finished_at=_tbilisi(day, 10, 1))
+    assert not fx.amounts.stale_refresh_pending("AA111BB", "R1", day, stale_before=since)
+    assert fx.amounts.stale_refresh_pending("AA111BB", "R1", day + timedelta(days=1), stale_before=since)
 
 
 def test_failed_catch_up_falls_back_to_silent_period_checks(tmp_path):
