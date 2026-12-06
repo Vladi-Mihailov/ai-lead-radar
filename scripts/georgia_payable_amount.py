@@ -133,9 +133,11 @@ class _Context:
             limits=PayableAmountLimits(
                 max_sessions_per_day=fm.payable_amount_max_sessions_per_day,
                 max_auto_sessions_per_day=fm.payable_amount_max_auto_sessions_per_day,
+                max_overdue_initial_per_day=fm.payable_amount_max_overdue_initial_per_day,
                 blocked_suspension=timedelta(hours=fm.payable_amount_blocked_suspension_hours),
             ),
             trusted_user_ids=frozenset(settings.public_bot.trusted_operator_user_ids),
+            overdue_initial_enabled=fm.payable_amount_overdue_initial_enabled,
         )
 
     def close(self) -> None:
@@ -170,14 +172,22 @@ def _status(ctx: _Context) -> None:
 
 
 def _plan(ctx: _Context, day: date) -> None:
-    candidates = ctx.service.auto_candidates(day)
+    initial = ctx.service.overdue_initial_candidates(day)
+    initial_keys = {(ref.car_number, ref.protocol_no) for ref in initial}
+    candidates = [
+        (ref, period) for ref, period in ctx.service.auto_candidates(day)
+        if (ref.car_number, ref.protocol_no) not in initial_keys
+    ]
     by_period: dict[int, int] = {}
     for _, period in candidates:
         by_period[period.index] = by_period.get(period.index, 0) + 1
     cap = ctx.fine_monitor.payable_amount_max_auto_sessions_per_day or ctx.fine_monitor.payable_amount_max_sessions_per_day
-    print(f"Автоматический проход {day}: квитанций к проверке {len(candidates)}; сессий Georgian Card будет "
-          f"не больше {min(len(candidates), cap)} (общий дневной лимит "
+    share = ctx.service.limits.overdue_initial_per_day
+    planned = min(len(initial), share) + len(candidates)
+    print(f"Автоматический проход {day}: квитанций к проверке {len(initial) + len(candidates)}; сессий Georgian Card "
+          f"будет не больше {min(planned, cap)} (общий дневной лимит "
           f"{ctx.fine_monitor.payable_amount_max_sessions_per_day}).")
+    print(f"  первоначальное уточнение просроченных без суммы: {len(initial)} (не больше {share} в сутки)")
     for index in sorted(by_period):
         print(f"  период {index} ({index * 30} дней): {by_period[index]}")
     print("Сеть не использовалась.")

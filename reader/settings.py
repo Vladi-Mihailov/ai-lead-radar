@@ -336,6 +336,14 @@ class FineMonitorSettings(BaseModel):
     # Необязательный отдельный предел автоматических проверок в сутки внутри
     # общего; не задан — отдельного предела нет.
     payable_amount_max_auto_sessions_per_day: int | None = None
+    # Первоначальное уточнение уже просроченного штрафа без суммы Georgian Card
+    # в ближайшем дневном проходе, не дожидаясь окна периода (решение
+    # владельца 2026-12-06); работает только вместе с
+    # payable_amount_auto_checks_enabled. false — выключить без отката кода.
+    payable_amount_overdue_initial_enabled: bool = True
+    # Таких сессий в сутки (внутри общего лимита); не задан — половина
+    # payable_amount_max_sessions_per_day.
+    payable_amount_max_overdue_initial_per_day: int | None = None
     payable_amount_max_consecutive_errors: int = 2
     payable_amount_manual_min_interval_hours: float = 12.0
     payable_amount_manual_max_sessions_per_user_per_day: int = 5
@@ -920,6 +928,13 @@ def load_settings(config_path: Path) -> Settings:
                 payable_amount_max_auto_sessions_per_day=(
                     _parse_positive_int(fine_monitor_raw, "payable_amount_max_auto_sessions_per_day", 1)
                     if fine_monitor_raw.get("payable_amount_max_auto_sessions_per_day") is not None else None
+                ),
+                payable_amount_overdue_initial_enabled=bool(
+                    fine_monitor_raw.get("payable_amount_overdue_initial_enabled", True)
+                ),
+                payable_amount_max_overdue_initial_per_day=(
+                    _parse_positive_int(fine_monitor_raw, "payable_amount_max_overdue_initial_per_day", 1)
+                    if fine_monitor_raw.get("payable_amount_max_overdue_initial_per_day") is not None else None
                 ),
                 payable_amount_max_consecutive_errors=_parse_positive_int(
                     fine_monitor_raw, "payable_amount_max_consecutive_errors", 2,

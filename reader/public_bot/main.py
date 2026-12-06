@@ -351,6 +351,7 @@ def build_payable_amount_service(
         limits=PayableAmountLimits(
             max_sessions_per_day=fine_monitor.payable_amount_max_sessions_per_day,
             max_auto_sessions_per_day=fine_monitor.payable_amount_max_auto_sessions_per_day,
+            max_overdue_initial_per_day=fine_monitor.payable_amount_max_overdue_initial_per_day,
             max_consecutive_errors=fine_monitor.payable_amount_max_consecutive_errors,
             manual_min_interval=timedelta(hours=fine_monitor.payable_amount_manual_min_interval_hours),
             manual_max_sessions_per_user_per_day=fine_monitor.payable_amount_manual_max_sessions_per_user_per_day,
@@ -359,6 +360,7 @@ def build_payable_amount_service(
         ),
         trusted_user_ids=frozenset(trusted_user_ids),
         auto_enabled=fine_monitor.payable_amount_auto_checks_enabled,
+        overdue_initial_enabled=fine_monitor.payable_amount_overdue_initial_enabled,
         auto_start_time=fine_monitor.payable_amount_auto_time,
         auto_cutoff_time=fine_monitor.payable_amount_auto_cutoff_time,
     )
@@ -733,10 +735,13 @@ async def run() -> None:
                 notification_control=notification_control,
             )
             logger.info(
-                "Georgia payable amount enabled: Georgian Card %s, auto checks %s, increase notifications %s",
+                "Georgia payable amount enabled: Georgian Card %s, auto checks %s, overdue initial %s, "
+                "increase notifications %s",
                 "configured" if settings.fine_monitor.payable_amount_gc_merchant_id
                 and settings.fine_monitor.payable_amount_gc_page_id else "NOT configured",
                 "on" if payable_amount_service.auto_enabled else "off",
+                "on" if payable_amount_service.auto_enabled
+                and settings.fine_monitor.payable_amount_overdue_initial_enabled else "off",
                 "on" if increase_notifications else "off",
             )
 

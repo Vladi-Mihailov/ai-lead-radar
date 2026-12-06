@@ -10,10 +10,16 @@ docs/georgia-payable-amount.md).
   уточняли (или пытались) позже manual_min_interval, заново не открывают —
   показывается сохранённая сумма; не больше manual_max_sessions_per_user_per_day
   сессий на пользователя в сутки.
-- Дневной автоматический проход (run_auto_once) — только квитанции в окне
+- Дневной автоматический проход (run_auto_once) — квитанции в окне
   контрольного периода, строго по одной, с паузой, с остановкой на дневном
   лимите, на HTTP 403/429 (сессии приостанавливаются на blocked_suspension)
   и после max_consecutive_errors ошибок подряд. Включается отдельным флагом.
+  Первыми в том же проходе — уже просроченные штрафы без суммы Georgian
+  Card вне окна периода (первоначальное уточнение, решение владельца
+  2026-12-06, см. overdue_initial_candidates): по умолчанию не больше
+  половины дневного лимита в сутки, чтобы проверки периодов не вытеснялись;
+  ошибки подряд в этой части не останавливают проход — остальные
+  первоначальные откладываются на завтра, проверки периодов идут сегодня.
 
 Квитанции: только 🔴/🟡 в базе полиции (listed/missing) — без 🟢, ⏳ и ⚪ —
 номера без скрытия вывода. Автоматически — ещё и только номера с
@@ -42,9 +48,11 @@ from reader.fines.payable_amount import (
     REFUSAL_BUSY,
     REFUSAL_AUTO_DAILY_LIMIT,
     REFUSAL_DAILY_LIMIT,
+    REFUSAL_OVERDUE_INITIAL_DAILY_LIMIT,
     TRIGGER_AUTO,
     TRIGGER_INITIAL,
     TRIGGER_MANUAL,
+    TRIGGER_OVERDUE_INITIAL,
     ControlPeriod,
     PayableAmount,
     PayableAmountRepository,
@@ -80,11 +88,24 @@ class PayableAmountLimits:
     # общего); None — отдельного предела нет (решение владельца 2026-11-21:
     # «10» — это 10 дней окна у квитанции, а не 10 проверок в сутки).
     max_auto_sessions_per_day: int | None = None
+    # Первоначальные уточнения просроченных штрафов в сутки (внутри общего
+    # лимита и max_auto_sessions_per_day — они тоже автоматические); None —
+    # половина меньшего из этих двух лимитов.
+    max_overdue_initial_per_day: int | None = None
     max_consecutive_errors: int = 2
     manual_min_interval: timedelta = timedelta(hours=12)
     manual_max_sessions_per_user_per_day: int = 5
     blocked_suspension: timedelta = timedelta(hours=24)
     auto_delay_seconds: float = 30.0
+
+    @property
+    def overdue_initial_per_day(self) -> int:
+        if self.max_overdue_initial_per_day is not None:
+            return self.max_overdue_initial_per_day
+        cap = self.max_sessions_per_day
+        if self.max_auto_sessions_per_day is not None:
+            cap = min(cap, self.max_auto_sessions_per_day)
+        return max(1, cap // 2)
 
 
 @dataclass(frozen=True)
@@ -144,6 +165,7 @@ class PayableAmountService:
         limits: PayableAmountLimits = PayableAmountLimits(),
         trusted_user_ids: frozenset[int] = frozenset(),
         auto_enabled: bool = False,
+        overdue_initial_enabled: bool = True,
         auto_start_time: time = time(13, 0),
         auto_cutoff_time: time = time(14, 0),
         clock: Callable[[], datetime] | None = None,
@@ -157,6 +179,7 @@ class PayableAmountService:
         self._limits = limits
         self._trusted_user_ids = frozenset(trusted_user_ids)
         self._auto_enabled = auto_enabled
+        self._overdue_initial_enabled = overdue_initial_enabled
         self._auto_start_time = auto_start_time
         self._auto_cutoff_time = auto_cutoff_time
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -176,6 +199,10 @@ class PayableAmountService:
     @property
     def auto_enabled(self) -> bool:
         return self._auto_enabled
+
+    @property
+    def limits(self) -> PayableAmountLimits:
+        return self._limits
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -255,7 +282,13 @@ class PayableAmountService:
             max_manual_per_user=(
                 self._limits.manual_max_sessions_per_user_per_day if trigger == TRIGGER_MANUAL else None
             ),
-            max_auto_per_day=self._limits.max_auto_sessions_per_day if trigger == TRIGGER_AUTO else None,
+            max_auto_per_day=(
+                self._limits.max_auto_sessions_per_day
+                if trigger in (TRIGGER_AUTO, TRIGGER_OVERDUE_INITIAL) else None
+            ),
+            max_overdue_initial_per_day=(
+                self._limits.overdue_initial_per_day if trigger == TRIGGER_OVERDUE_INITIAL else None
+            ),
         )
         if isinstance(begun, str):
             status = STATUS_BUSY if begun == REFUSAL_BUSY else STATUS_LIMITED
@@ -475,11 +508,54 @@ class PayableAmountService:
             (ref.car_number, ref.protocol_no): self._repository.last_check_started_at(ref.car_number, ref.protocol_no)
             for ref, _ in candidates
         }
+        # Квитанции без суммы Georgian Card (первоначальное уточнение) — раньше
+        # повторных проверок увеличения (приоритет владельца 2026-12-06).
+        has_amount = {
+            key: self._repository.get_amount(*key) is not None for key in last_checked
+        }
         candidates.sort(key=lambda item: (
+            has_amount[(item[0].car_number, item[0].protocol_no)],
             last_checked[(item[0].car_number, item[0].protocol_no)] or datetime.min,
             item[1].start, item[0].car_number, item[0].protocol_no,
         ))
         return candidates
+
+    def overdue_initial_candidates(self, today: date) -> list[ReceiptRef]:
+        """Первоначальное уточнение (решение владельца 2026-12-06): 🔴/🟡
+        квитанции номеров с действующей клиентской подпиской (те же, что у
+        auto_candidates), у которых окончательный срок оплаты уже истёк, а
+        суммы Georgian Card нет, — если сегодня их не возьмёт обычная проверка
+        периода (вне окна или период закрыт). Не берутся: предварительный срок
+        (term_end_of -> None), отказ МВД, исчерпанные попытки, сессия сегодня
+        (см. PayableAmountRepository.overdue_initial_pending). Порядок — сначала
+        ни разу не проверявшиеся, затем дольше всех не проверявшиеся."""
+        if not self._overdue_initial_enabled:
+            return []
+        car_numbers = [car for car in self._statuses.listed_car_numbers() if not is_fine_output_suppressed(car)]
+        linked = self.client_linked_car_numbers(car_numbers, today=today)
+        cars = [car for car in car_numbers if car in linked]
+        term_ends = self._repository.term_ends_for_cars(cars)
+        refs: list[ReceiptRef] = []
+        for car_number in cars:
+            for ref in self.debt_receipts(car_number):
+                key = (ref.car_number, ref.protocol_no)
+                term_end = term_ends.get(key)
+                if term_end is None or today <= term_end:
+                    continue
+                period = open_period(term_end, today)
+                if period is not None and not self._repository.period_closed_reason(*key, period, tz=self._tz):
+                    continue  # её проверит обычная проверка периода в этом же проходе
+                if not self._repository.overdue_initial_pending(*key, today):
+                    continue
+                refs.append(ref)
+        last_checked = {
+            (ref.car_number, ref.protocol_no): self._repository.last_check_started_at(ref.car_number, ref.protocol_no)
+            for ref in refs
+        }
+        refs.sort(key=lambda ref: (
+            last_checked[(ref.car_number, ref.protocol_no)] or datetime.min, ref.car_number, ref.protocol_no,
+        ))
+        return refs
 
     def _in_window(self, now: datetime) -> bool:
         local = now.astimezone(self._tz).time()
@@ -505,11 +581,28 @@ class PayableAmountService:
             return self._finish(today, "stopped", "not_configured")
 
         consecutive_errors = 0
-        for ref, period in self.auto_candidates(today):
+        # Сначала первоначальные уточнения просроченных штрафов без суммы, затем
+        # проверки периодов. Доля первых в сутки ограничена (begin_check), а их
+        # ошибки подряд закрывают только их часть прохода, так что проверки
+        # периодов не вытесняются; остаток — на следующий день.
+        initial = self.overdue_initial_candidates(today)
+        initial_keys = {(ref.car_number, ref.protocol_no) for ref in initial}
+        plan = [(ref, TRIGGER_OVERDUE_INITIAL, None) for ref in initial] + [
+            (ref, TRIGGER_AUTO, period.index) for ref, period in self.auto_candidates(today)
+            if (ref.car_number, ref.protocol_no) not in initial_keys
+        ]
+        logger.info(
+            "Georgia payable amount: auto run %s — %d overdue fines without an amount, %d control-period checks",
+            today.isoformat(), len(initial), len(plan) - len(initial),
+        )
+        initial_share_used = False
+        for ref, trigger, period_index in plan:
+            if trigger == TRIGGER_OVERDUE_INITIAL and initial_share_used:
+                continue
             now = self._now()
             if not self._in_window(now) or self._today(now) != today:
                 return self._finish(today, "postponed", "cutoff")
-            result = await self.refresh(ref, trigger=TRIGGER_AUTO, period_index=period.index)
+            result = await self.refresh(ref, trigger=trigger, period_index=period_index)
             if result.status == STATUS_SUSPENDED or result.outcome == OUTCOME_BLOCKED:
                 if result.outcome is not None:
                     self._repository.add_run_progress(today, sessions=1, errors=1)
@@ -521,13 +614,21 @@ class PayableAmountService:
             if result.status == STATUS_LIMITED and result.refusal == REFUSAL_AUTO_DAILY_LIMIT:
                 # Остальные квитанции — в следующие дни окна; очереди повторов нет.
                 return self._finish(today, "stopped", "auto_daily_limit")
+            if result.status == STATUS_LIMITED and result.refusal == REFUSAL_OVERDUE_INITIAL_DAILY_LIMIT:
+                initial_share_used = True  # остальные первоначальные — завтра; проверки периодов — сейчас
+                continue
             if result.status in (STATUS_BUSY, STATUS_LIMITED):
                 continue
             is_error = result.outcome not in _NON_ERROR_OUTCOMES
             self._repository.add_run_progress(today, sessions=1, errors=1 if is_error else 0)
             consecutive_errors = consecutive_errors + 1 if is_error else 0
             if consecutive_errors >= self._limits.max_consecutive_errors:
-                return self._finish(today, "stopped", "errors")
+                if trigger != TRIGGER_OVERDUE_INITIAL:
+                    return self._finish(today, "stopped", "errors")
+                # Остальные первоначальные — завтра; проверки периодов — сейчас,
+                # со своим счётчиком ошибок (403/429 по-прежнему останавливает всё).
+                initial_share_used = True
+                consecutive_errors = 0
             await self._sleep(self._limits.auto_delay_seconds)
         return self._finish(today, "completed", None)
 

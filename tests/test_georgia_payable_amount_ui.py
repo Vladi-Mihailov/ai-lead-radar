@@ -1122,8 +1122,12 @@ async def test_overdue_without_a_confirmed_increase_never_says_the_amount_grew(f
     reply = await fx.controller.handle_payable_amount_refresh(subscription.id, telegram_user_id=_OWNER, chat_id=_OWNER)
 
     lines = reply.text.splitlines()
-    assert lines[1:4] == ["🧾 Первоначальный штраф: 50 ₾", "💰 К оплате: 50 ₾", _OVERDUE_TITLE]  # максимум сохранён
-    assert "увеличилась" not in reply.text
+    # Georgian Card подтвердил исходную сумму (40 — по правилу максимума 50):
+    # «🧾 Штраф», без «увеличилась», с датой уточнения (решение владельца 2026-12-06).
+    assert lines[1:] == [
+        "🧾 Штраф: 50 ₾", "💰 К оплате: 50 ₾", _OVERDUE_TITLE, format_refreshed_at(fx.clock_now, tz=_TBILISI),
+    ]
+    assert "увеличилась" not in reply.text and "Первоначальн" not in reply.text
 
 
 async def test_overdue_with_an_unknown_amount_warns_and_offers_a_refresh(fx):
@@ -1154,7 +1158,8 @@ async def test_check_now_shows_the_increase_under_each_overdue_fine(fx):
     lines = reply.text.splitlines()
     first = lines.index("🧾 Первоначальный штраф: 50 ₾")
     assert lines[first + 1:first + 3] == ["💰 К оплате: 150 ₾", _INCREASED_ONE]
-    second = lines.index("🧾 Первоначальный штраф: 100 ₾")
+    # Уточнена без увеличения — «🧾 Штраф» (решение владельца 2026-12-06).
+    second = lines.index("🧾 Штраф: 100 ₾")
     assert lines[second + 1:second + 3] == ["💰 К оплате: 100 ₾", _OVERDUE_TITLE]
     summary = lines.index("🧾 Первоначальные штрафы: 2 шт. — 150 ₾")
     assert lines[summary + 1:summary + 4] == [
@@ -1313,13 +1318,16 @@ async def test_manager_check_now_by_plate_shows_the_gateway_amount_like_the_clie
     lines = reply.text.splitlines()
     first = lines.index("🧾 Первоначальный штраф: 100 ₾")
     assert lines[first + 1:first + 3] == ["💰 К оплате: 300 ₾", _INCREASED_ONE]
-    second = lines.index("🧾 Первоначальный штраф: 50 ₾")
-    assert lines[second + 1:second + 3] == ["💰 К оплате: 50 ₾", _OVERDUE_TITLE]
-    assert "🧾 Штраф: 50 ₾" in lines  # новая квитанция в сроке — без «Первоначальный»
+    plain = [index for index, line in enumerate(lines) if line == "🧾 Штраф: 50 ₾"]
+    assert len(plain) == 2 and "🧾 Первоначальный штраф: 50 ₾" not in lines
+    # GE2: просрочен, Georgian Card подтвердил исходную сумму — «🧾 Штраф»
+    # (решение владельца 2026-12-06), строка просрочки без «увеличилась».
+    assert lines[plain[0] + 1:plain[0] + 3] == ["💰 К оплате: 50 ₾", _OVERDUE_TITLE]
     assert "💰 Сумма: 100 GEL" not in reply.text
     assert "Статус: 🔴 Не оплачен" in lines
-    new_fine = lines.index("🧾 Штраф: 50 ₾")
-    assert lines[new_fine + 1] == "💰 К оплате: 50 ₾"  # в сроке, без суммы Georgian Card — исходная
+    # GE3: новая квитанция в сроке, без суммы Georgian Card — исходная, без просрочки.
+    assert lines[plain[1] + 1] == "💰 К оплате: 50 ₾"
+    assert lines[plain[1] + 2:plain[1] + 3] != [_OVERDUE_TITLE]
     summary = lines.index("🧾 Первоначальные штрафы: 3 шт. — 200 ₾")
     assert lines[summary + 1:] == [
         "💰 К оплате: 400 ₾",
