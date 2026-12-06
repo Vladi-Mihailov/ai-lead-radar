@@ -72,6 +72,13 @@ TRIGGER_OVERDUE_INITIAL = "overdue_initial"
 # Сколько раз за всё время квитанцию пробуют уточнить так (временные ошибки);
 # не чаще одного раза в сутки. Дальше — только окна периодов и ручное «🔄».
 OVERDUE_INITIAL_MAX_ATTEMPTS = 3
+# Догоняющее уточнение устаревшей суммы номера без клиента (решение владельца
+# 2026-12-06): сумма сохранена до того, как такие номера вошли в
+# автоматические проверки (all_monitored_since), и устарела (начался новый
+# контрольный период). Молча, не больше max_stale_refresh_per_day в сутки, не
+# чаще раза в сутки и STALE_REFRESH_MAX_ATTEMPTS раз на квитанцию.
+TRIGGER_STALE_REFRESH = "stale_refresh"
+STALE_REFRESH_MAX_ATTEMPTS = 3
 
 # Исход одной сессии (georgia_fine_amount_checks.outcome).
 OUTCOME_IN_PROGRESS = "in_progress"
@@ -209,6 +216,18 @@ _SCHEMA = (
     )
     """,
     "INSERT OR IGNORE INTO georgia_amount_operator_notification_state (id) VALUES (1)",
+    # С какого момента автоматические проверки берут все номера с действующим
+    # мониторингом, а не только клиентские. Ставится один раз; устаревшие суммы
+    # номеров без клиента, сохранённые раньше, догоняются молча
+    # (TRIGGER_STALE_REFRESH), их увеличение не рассылается.
+    """
+    CREATE TABLE IF NOT EXISTS georgia_payable_amount_coverage (
+        id                   INTEGER PRIMARY KEY CHECK (id = 1),
+        all_monitored_since  TIMESTAMP,
+        immediate_paused_on  DATE
+    )
+    """,
+    "INSERT OR IGNORE INTO georgia_payable_amount_coverage (id) VALUES (1)",
     # Дневной автоматический проход (один на дату).
     """
     CREATE TABLE IF NOT EXISTS georgia_payable_amount_runs (
@@ -439,6 +458,13 @@ REFUSAL_ALREADY_INITIAL = "already_initial"  # первичная актуали
 REFUSAL_OVERDUE_INITIAL_DONE = "overdue_initial_done"
 # Доля дневного лимита для первоначальных уточнений на сегодня исчерпана.
 REFUSAL_OVERDUE_INITIAL_DAILY_LIMIT = "overdue_initial_daily_limit"
+# Догоняющее уточнение устаревшей суммы не нужно или исчерпано / его дневная
+# доля исчерпана.
+REFUSAL_STALE_REFRESH_DONE = "stale_refresh_done"
+REFUSAL_STALE_REFRESH_DAILY_LIMIT = "stale_refresh_daily_limit"
+# Свободных сессий нет: остаток дневного лимита оставлен проверкам периодов,
+# которые сегодня ещё не прошли.
+REFUSAL_RESERVED = "reserved_for_period_checks"
 
 
 _AMOUNT_FIELDS = (
@@ -559,7 +585,8 @@ class PayableAmountRepository:
         self, *, car_number: str, protocol_no: str, trigger: str, period_index: int | None,
         requested_by: int | None, check_date: date, started_at: datetime, max_sessions_per_day: int,
         max_manual_per_user: int | None = None, max_auto_per_day: int | None = None,
-        max_overdue_initial_per_day: int | None = None,
+        max_overdue_initial_per_day: int | None = None, reserved: int = 0,
+        max_stale_refresh_per_day: int | None = None, stale_before: datetime | None = None,
     ) -> int | str:
         """Атомарно начинает проверку (строка in_progress) и возвращает её id —
         или причину отказа (REFUSAL_*). Все лимиты — в одном INSERT ... SELECT
@@ -579,7 +606,14 @@ class PayableAmountRepository:
         попытки в сутки и OVERDUE_INITIAL_MAX_ATTEMPTS за всё время (403/429 и
         прерванные перезапуском не в счёт), и не больше
         max_overdue_initial_per_day таких сессий в сутки (внутри общего
-        max_sessions_per_day)."""
+        max_sessions_per_day); для TRIGGER_STALE_REFRESH — только пока
+        сохранённая сумма получена раньше stale_before, без отказа МВД такой
+        проверке, не чаще раза в сутки, STALE_REFRESH_MAX_ATTEMPTS за всё
+        время (403/429 и прерванные не в счёт) и не больше
+        max_stale_refresh_per_day таких сессий в сутки. reserved — сколько
+        сессий дневного лимита (и автоматического лимита max_auto_per_day, если
+        он задан) оставить проверкам периодов, которые сегодня ещё не прошли
+        (немедленное уточнение вне дневного прохода)."""
         self.abandon_stale_checks(now=started_at)
         lease_cutoff = _fmt(_as_naive_utc(started_at) - CHECK_LEASE)
         params = {
@@ -591,6 +625,9 @@ class PayableAmountRepository:
             "initial": TRIGGER_INITIAL, "overdue_initial": TRIGGER_OVERDUE_INITIAL,
             "max_overdue_attempts": OVERDUE_INITIAL_MAX_ATTEMPTS, "max_overdue": max_overdue_initial_per_day,
             "refused": OUTCOME_REFUSED, "blocked": OUTCOME_BLOCKED, "abandoned": OUTCOME_ABANDONED,
+            "reserved": max(0, reserved), "stale_refresh": TRIGGER_STALE_REFRESH,
+            "max_stale": max_stale_refresh_per_day, "max_stale_attempts": STALE_REFRESH_MAX_ATTEMPTS,
+            "stale_before": _fmt(stale_before) if stale_before is not None else None,
         }
         cursor = self._conn.execute(
             """
@@ -607,7 +644,7 @@ class PayableAmountRepository:
               AND (
                     SELECT COUNT(*) FROM georgia_fine_amount_checks
                     WHERE check_date = :check_date AND trigger != :initial
-                ) < :max_per_day
+                ) + :reserved < :max_per_day
               AND (
                     :trigger != :initial OR NOT EXISTS (
                         SELECT 1 FROM georgia_fine_amount_checks
@@ -629,10 +666,10 @@ class PayableAmountRepository:
                     )
                 )
               AND (
-                    :trigger NOT IN (:auto, :overdue_initial) OR :max_auto IS NULL OR (
+                    :trigger NOT IN (:auto, :overdue_initial, :stale_refresh) OR :max_auto IS NULL OR (
                         SELECT COUNT(*) FROM georgia_fine_amount_checks
-                        WHERE check_date = :check_date AND trigger IN (:auto, :overdue_initial)
-                    ) < :max_auto
+                        WHERE check_date = :check_date AND trigger IN (:auto, :overdue_initial, :stale_refresh)
+                    ) + :reserved < :max_auto
                 )
               AND (
                     :trigger != :manual OR :max_user IS NULL OR (
@@ -669,6 +706,32 @@ class PayableAmountRepository:
                         )
                     )
                 )
+              AND (
+                    :trigger != :stale_refresh OR (
+                        :stale_before IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM georgia_fine_payable_amounts
+                            WHERE car_number = :car_number AND protocol_no = :protocol_no
+                              AND observed_at < :stale_before
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM georgia_fine_amount_checks
+                            WHERE car_number = :car_number AND protocol_no = :protocol_no
+                              AND trigger = :stale_refresh AND (check_date = :check_date OR outcome = :refused)
+                        )
+                        AND (
+                            SELECT COUNT(*) FROM georgia_fine_amount_checks
+                            WHERE car_number = :car_number AND protocol_no = :protocol_no
+                              AND trigger = :stale_refresh AND outcome NOT IN (:blocked, :abandoned)
+                        ) < :max_stale_attempts
+                        AND (
+                            :max_stale IS NULL OR (
+                                SELECT COUNT(*) FROM georgia_fine_amount_checks
+                                WHERE check_date = :check_date AND trigger = :stale_refresh
+                            ) < :max_stale
+                        )
+                    )
+                )
             """,
             params,
         )
@@ -697,14 +760,27 @@ class PayableAmountRepository:
         ).fetchone()[0]
         if today >= params["max_per_day"]:
             return REFUSAL_DAILY_LIMIT
-        if params["trigger"] in (TRIGGER_AUTO, TRIGGER_OVERDUE_INITIAL) and params["max_auto"] is not None:
+        if today + params["reserved"] >= params["max_per_day"]:
+            return REFUSAL_RESERVED
+        automatic = (TRIGGER_AUTO, TRIGGER_OVERDUE_INITIAL, TRIGGER_STALE_REFRESH)
+        if params["trigger"] in automatic and params["max_auto"] is not None:
             auto_today = self._conn.execute(
                 "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = :check_date "
-                "AND trigger IN (:auto, :overdue_initial)",
+                "AND trigger IN (:auto, :overdue_initial, :stale_refresh)",
                 params,
             ).fetchone()[0]
             if auto_today >= params["max_auto"]:
                 return REFUSAL_AUTO_DAILY_LIMIT
+            if auto_today + params["reserved"] >= params["max_auto"]:
+                return REFUSAL_RESERVED
+        if params["trigger"] == TRIGGER_STALE_REFRESH:
+            if params["max_stale"] is not None and self._conn.execute(
+                "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = :check_date "
+                "AND trigger = :stale_refresh",
+                params,
+            ).fetchone()[0] >= params["max_stale"]:
+                return REFUSAL_STALE_REFRESH_DAILY_LIMIT
+            return REFUSAL_STALE_REFRESH_DONE
         if params["trigger"] == TRIGGER_OVERDUE_INITIAL:
             if params["max_overdue"] is not None and self._conn.execute(
                 "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = :check_date "
@@ -775,7 +851,8 @@ class PayableAmountRepository:
     ) -> str | None:
         """Почему автоматические проверки периода больше не нужны: найдено
         увеличение в окне периода (любой проверкой, включая ручную), МВД
-        отказало в оплате автоматической проверке периода, или исчерпан
+        отказало в оплате автоматической проверке периода (или первоначальному
+        уточнению в его окне), или исчерпан
         MAX_AUTO_CHECKS_PER_PERIOD. None — период открыт."""
         start_utc = _fmt(datetime.combine(period.start, datetime.min.time(), tzinfo=tz))
         end_utc = _fmt(datetime.combine(period.window_end + timedelta(days=1), datetime.min.time(), tzinfo=tz))
@@ -786,10 +863,13 @@ class PayableAmountRepository:
         ).fetchone()
         if increased:
             return "increased"
+        # Отказ первоначальному уточнению просроченного штрафа в окне периода —
+        # то же, что отказ автоматической проверке этого периода.
         refused = self._conn.execute(
-            "SELECT 1 FROM georgia_fine_amount_checks WHERE car_number = ? AND protocol_no = ? AND trigger = ? "
-            "AND period_index = ? AND outcome = ?",
-            (car_number, protocol_no, TRIGGER_AUTO, period.index, OUTCOME_REFUSED),
+            "SELECT 1 FROM georgia_fine_amount_checks WHERE car_number = ? AND protocol_no = ? AND outcome = ? "
+            "AND ((trigger = ? AND period_index = ?) OR (trigger = ? AND started_at >= ? AND started_at < ?))",
+            (car_number, protocol_no, OUTCOME_REFUSED, TRIGGER_AUTO, period.index, TRIGGER_OVERDUE_INITIAL,
+             start_utc, end_utc),
         ).fetchone()
         if refused:
             return "refused"
@@ -847,6 +927,68 @@ class PayableAmountRepository:
         has_amount, refused, checked_today, attempts = row
         return not has_amount and not refused and not checked_today and attempts < OVERDUE_INITIAL_MAX_ATTEMPTS
 
+    def stale_refresh_pending(
+        self, car_number: str, protocol_no: str, check_date: date, *, stale_before: datetime,
+    ) -> bool:
+        """Догоняющее уточнение ещё нужно и возможно сегодня: сохранённая сумма
+        получена раньше stale_before, МВД не отказывало такой проверке, сегодня
+        по квитанции сессий не было (любой триггер), попытки не исчерпаны
+        (403/429 и прерванные перезапуском не в счёт). Те же условия ещё раз
+        проверяет begin_check в одном INSERT."""
+        row = self._conn.execute(
+            """
+            SELECT
+                EXISTS (SELECT 1 FROM georgia_fine_payable_amounts
+                        WHERE car_number = :car AND protocol_no = :protocol AND observed_at < :stale_before),
+                EXISTS (SELECT 1 FROM georgia_fine_amount_checks
+                        WHERE car_number = :car AND protocol_no = :protocol AND trigger = :stale_refresh
+                          AND outcome = :refused),
+                EXISTS (SELECT 1 FROM georgia_fine_amount_checks
+                        WHERE car_number = :car AND protocol_no = :protocol AND check_date = :check_date),
+                (SELECT COUNT(*) FROM georgia_fine_amount_checks
+                 WHERE car_number = :car AND protocol_no = :protocol AND trigger = :stale_refresh
+                   AND outcome NOT IN (:blocked, :abandoned))
+            """,
+            {"car": car_number, "protocol": protocol_no, "stale_before": _fmt(stale_before),
+             "stale_refresh": TRIGGER_STALE_REFRESH, "refused": OUTCOME_REFUSED,
+             "check_date": check_date.isoformat(), "blocked": OUTCOME_BLOCKED, "abandoned": OUTCOME_ABANDONED},
+        ).fetchone()
+        old_amount, refused, checked_today, attempts = row
+        return bool(old_amount) and not refused and not checked_today and attempts < STALE_REFRESH_MAX_ATTEMPTS
+
+    # ---- Все номера с действующим мониторингом ----
+
+    def all_monitored_since(self) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT all_monitored_since FROM georgia_payable_amount_coverage WHERE id = 1"
+        ).fetchone()
+        return _parse_ts(row[0]) if row else None
+
+    def mark_all_monitored(self, *, at: datetime) -> datetime:
+        """Отмечает (один раз) начало автоматических проверок всех номеров с
+        действующим мониторингом; возвращает отмеченный момент."""
+        self._conn.execute(
+            "UPDATE georgia_payable_amount_coverage SET all_monitored_since = ? "
+            "WHERE id = 1 AND all_monitored_since IS NULL",
+            (_fmt(at),),
+        )
+        self._conn.commit()
+        return self.all_monitored_since()
+
+    def immediate_paused_on(self) -> date | None:
+        """День, до конца которого немедленное уточнение приостановлено
+        (ошибки Georgian Card подряд); в базе — переживает перезапуск."""
+        row = self._conn.execute(
+            "SELECT immediate_paused_on FROM georgia_payable_amount_coverage WHERE id = 1"
+        ).fetchone()
+        return date.fromisoformat(row[0]) if row and row[0] else None
+
+    def pause_immediate(self, day: date) -> None:
+        self._conn.execute(
+            "UPDATE georgia_payable_amount_coverage SET immediate_paused_on = ? WHERE id = 1", (day.isoformat(),),
+        )
+        self._conn.commit()
+
     def last_check_started_at(self, car_number: str, protocol_no: str) -> datetime | None:
         row = self._conn.execute(
             "SELECT MAX(started_at) FROM georgia_fine_amount_checks WHERE car_number = ? AND protocol_no = ?",
@@ -854,7 +996,12 @@ class PayableAmountRepository:
         ).fetchone()
         return _parse_ts(row[0]) if row else None
 
-    def sessions_on(self, check_date: date) -> int:
+    def sessions_on(self, check_date: date, *, trigger: str | None = None) -> int:
+        if trigger is not None:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = ? AND trigger = ?",
+                (check_date.isoformat(), trigger),
+            ).fetchone()[0]
         return self._conn.execute(
             "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = ?", (check_date.isoformat(),),
         ).fetchone()[0]

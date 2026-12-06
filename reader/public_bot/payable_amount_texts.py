@@ -22,6 +22,8 @@ from reader.fines.payable_amount import is_increase
 
 REFRESH_BUTTON_LABEL = "🔄 Уточнить сумму"
 NEEDS_REFRESH_TEXT = "требуется уточнение"
+# Сумму без актуального значения бот уточнит сам (решение владельца 2026-12-06).
+PLANNED_REFRESH_TEXT = "🔄 Уточнение суммы запланировано."
 AMOUNTS_FOOTNOTE = "ℹ️ 💰 К оплате — сумма с начислениями по данным платёжной страницы на момент уточнения."
 
 
@@ -44,13 +46,15 @@ class ReceiptAmount:
     """Одна квитанция «к оплате»: payable — актуальная сумма Georgian Card
     (None — нет или устарела), observed_at — когда она получена (naive UTC),
     overdue — окончательный срок оплаты истёк (предварительный срок
-    просрочкой не считается)."""
+    просрочкой не считается), planned — суммы нет, и бот уточнит её сам
+    (немедленно, в дневном проходе или в окне периода)."""
 
     protocol_no: str
     base_amount: float | None
     payable: float | None
     observed_at: datetime | None
     overdue: bool = False
+    planned: bool = False
 
     @property
     def increase_confirmed(self) -> bool:
@@ -90,6 +94,8 @@ class AmountSummary:
     unrefreshed_count: int = 0
     # Просроченные, по которым Georgian Card подтвердил исходную сумму.
     overdue_unchanged_count: int = 0
+    # Без актуальной суммы, но её уточнение запланировано (ReceiptAmount.planned).
+    planned_count: int = 0
 
     @property
     def all_known(self) -> bool:
@@ -122,6 +128,7 @@ class AmountSummary:
             overdue_increased_count=self.overdue_increased_count + other.overdue_increased_count,
             unrefreshed_count=self.unrefreshed_count + other.unrefreshed_count,
             overdue_unchanged_count=self.overdue_unchanged_count + other.overdue_unchanged_count,
+            planned_count=self.planned_count + other.planned_count,
         )
 
 
@@ -140,7 +147,10 @@ def summarize(receipts: Iterable[ReceiptAmount]) -> AmountSummary:
                 oldest_observed_at=receipt.observed_at, unrefreshed_count=int(receipt.observed_at is None), **overdue,
             )
         else:
-            part = AmountSummary(count=1, base_total=base, unknown_count=1, unknown_base_total=base, **overdue)
+            part = AmountSummary(
+                count=1, base_total=base, unknown_count=1, unknown_base_total=base,
+                planned_count=int(receipt.planned), **overdue,
+            )
         summary = summary.add(part)
     return summary
 
@@ -215,7 +225,8 @@ def format_payable_lines(
     - часть — «Предварительно к оплате» (известные суммы плюс исходные суммы
       остальных, нижняя граница) и сколько квитанций требуют уточнения.
     with_overdue — сразу под суммой строка просрочки (format_overdue_line),
-    если окончательный срок оплаты истёк."""
+    если окончательный срок оплаты истёк. Если уточнение неизвестных сумм
+    запланировано (planned_count) — последней строкой PLANNED_REFRESH_TEXT."""
     if summary.count == 0:
         return []
     if summary.all_known:
@@ -233,6 +244,8 @@ def format_payable_lines(
     overdue = format_overdue_line(summary) if with_overdue else None
     if overdue is not None:
         lines.insert(1, overdue)
+    if summary.planned_count and not summary.all_known:
+        lines.append(PLANNED_REFRESH_TEXT)
     return lines
 
 
