@@ -344,6 +344,18 @@ class FineMonitorSettings(BaseModel):
     # Таких сессий в сутки (внутри общего лимита); не задан — половина
     # payable_amount_max_sessions_per_day.
     payable_amount_max_overdue_initial_per_day: int | None = None
+    # Немедленное уточнение (решение владельца 2026-12-06): просроченный штраф
+    # без суммы уточняется сразу, как появился в базе (добавили номер, нашли
+    # новый штраф), а не в дневном проходе, если свободная квота позволяет.
+    # false — только дневной проход.
+    payable_amount_immediate_enabled: bool = True
+    # Автоматические проверки берут все номера с действующим мониторингом, в
+    # том числе менеджерские без клиента (решение владельца 2026-12-06). false —
+    # только номера с действующей клиентской подпиской.
+    payable_amount_all_monitored_cars_enabled: bool = True
+    # Догоняющие уточнения устаревших сумм номеров без клиента в сутки (0 —
+    # не догонять).
+    payable_amount_max_stale_refresh_per_day: int = 5
     payable_amount_max_consecutive_errors: int = 2
     payable_amount_manual_min_interval_hours: float = 12.0
     payable_amount_manual_max_sessions_per_user_per_day: int = 5
@@ -644,6 +656,13 @@ def _parse_request_timeout(value) -> float:
     return timeout
 
 
+def _parse_non_negative_int(raw: dict, key: str, default: int) -> int:
+    value = int(raw.get(key, default))
+    if value < 0:
+        raise ConfigError(f"fine_monitor.{key} не может быть меньше 0")
+    return value
+
+
 def _parse_positive_int(raw: dict, key: str, default: int) -> int:
     value = int(raw.get(key, default))
     if value < 1:
@@ -935,6 +954,15 @@ def load_settings(config_path: Path) -> Settings:
                 payable_amount_max_overdue_initial_per_day=(
                     _parse_positive_int(fine_monitor_raw, "payable_amount_max_overdue_initial_per_day", 1)
                     if fine_monitor_raw.get("payable_amount_max_overdue_initial_per_day") is not None else None
+                ),
+                payable_amount_immediate_enabled=bool(
+                    fine_monitor_raw.get("payable_amount_immediate_enabled", True)
+                ),
+                payable_amount_all_monitored_cars_enabled=bool(
+                    fine_monitor_raw.get("payable_amount_all_monitored_cars_enabled", True)
+                ),
+                payable_amount_max_stale_refresh_per_day=_parse_non_negative_int(
+                    fine_monitor_raw, "payable_amount_max_stale_refresh_per_day", 5,
                 ),
                 payable_amount_max_consecutive_errors=_parse_positive_int(
                     fine_monitor_raw, "payable_amount_max_consecutive_errors", 2,

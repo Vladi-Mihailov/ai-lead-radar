@@ -134,10 +134,12 @@ class _Context:
                 max_sessions_per_day=fm.payable_amount_max_sessions_per_day,
                 max_auto_sessions_per_day=fm.payable_amount_max_auto_sessions_per_day,
                 max_overdue_initial_per_day=fm.payable_amount_max_overdue_initial_per_day,
+                max_stale_refresh_per_day=fm.payable_amount_max_stale_refresh_per_day,
                 blocked_suspension=timedelta(hours=fm.payable_amount_blocked_suspension_hours),
             ),
             trusted_user_ids=frozenset(settings.public_bot.trusted_operator_user_ids),
             overdue_initial_enabled=fm.payable_amount_overdue_initial_enabled,
+            all_monitored_enabled=fm.payable_amount_all_monitored_cars_enabled,
         )
 
     def close(self) -> None:
@@ -183,13 +185,18 @@ def _plan(ctx: _Context, day: date) -> None:
         by_period[period.index] = by_period.get(period.index, 0) + 1
     cap = ctx.fine_monitor.payable_amount_max_auto_sessions_per_day or ctx.fine_monitor.payable_amount_max_sessions_per_day
     share = ctx.service.limits.overdue_initial_per_day
-    planned = min(len(initial), share) + len(candidates)
-    print(f"Автоматический проход {day}: квитанций к проверке {len(initial) + len(candidates)}; сессий Georgian Card "
+    backlog = ctx.service.stale_backlog_candidates(day)
+    stale_share = ctx.service.limits.max_stale_refresh_per_day
+    planned = min(len(initial), share) + len(candidates) + min(len(backlog), stale_share)
+    total = len(initial) + len(candidates) + len(backlog)
+    print(f"Автоматический проход {day}: квитанций к проверке {total}; сессий Georgian Card "
           f"будет не больше {min(planned, cap)} (общий дневной лимит "
           f"{ctx.fine_monitor.payable_amount_max_sessions_per_day}).")
     print(f"  первоначальное уточнение просроченных без суммы: {len(initial)} (не больше {share} в сутки)")
     for index in sorted(by_period):
         print(f"  период {index} ({index * 30} дней): {by_period[index]}")
+    print(f"  догоняющее уточнение устаревших сумм номеров без клиента: {len(backlog)} "
+          f"(не больше {stale_share} в сутки)")
     print("Сеть не использовалась.")
 
 

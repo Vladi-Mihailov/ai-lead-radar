@@ -156,14 +156,26 @@ period. Later amounts are compared with the stored Georgian Card amount:
 
 - 🔴 and 🟡 still in the police base (listed or missing once);
 - never 🟢, ⏳ history or ⚪;
-- only plates with a live client subscription (active, not expired, client
-  known, not a manager's own subscription);
+- every plate with live monitoring (owner's decision of 2026-12-06), managers'
+  plates without a client included. Live monitoring means the monitoring
+  task is active (police.ge checks it) and not all of its subscriptions were
+  stopped by hand. An old end date, no subscriptions at all, or an expired or
+  pending subscription do not exclude a plate; archived duplicates are
+  ignored. Before 2026-12-06 only plates with a live client subscription were
+  checked (`payable_amount_all_monitored_cars_enabled: false` brings that
+  back);
 - plates hidden by the suppression list are never checked.
 
 **Automatic pass.** Once a day in a window (default 13:00–14:00 Tbilisi):
 
 - one session at a time, with a pause between sessions (30 s);
-- the oldest periods go first;
+- order (owner's priorities of 2026-12-06):
+  1. period checks of client plates;
+  2. initial refinements of overdue fines of client plates;
+  3. the same for managers' plates;
+  4. period checks of managers' plates;
+  5. catch-up of stale amounts of managers' plates (below);
+- within the period checks, the oldest periods go first;
 - receipts go in turn: never-checked ones first, then the least recently
   checked, so with a cap below the number of receipts the same ones do not
   win every day; ties go to the earlier period;
@@ -204,9 +216,10 @@ same daily pass reads it first:
   the manual «🔄». A 403/429 block or a session cut by a restart does not use
   up an attempt (it still counts towards the daily limits). A stored amount
   or a refusal ends it.
-- **Priority without crowding out:** these receipts go first in the pass,
-  then the period checks, receipts without any amount before re-checks for an
-  increase. By default they take at most half of the daily cap, or of
+- **Priority without crowding out:** in the pass they go after the period
+  checks of client plates, client plates before managers' plates; period
+  checks take receipts without any amount before re-checks for an increase.
+  By default they take at most half of the daily cap, or of
   `payable_amount_max_auto_sessions_per_day` when that is set and smaller
   (`payable_amount_max_overdue_initial_per_day`, default 40 / 2 = 20); the
   rest wait for the next day and the period checks still run. Errors in a
@@ -223,6 +236,55 @@ same daily pass reads it first:
   every day, and on 06.12.2026 it held 1 receipt.
 - `payable_amount_overdue_initial_enabled: false` turns it off without a code
   rollback.
+
+**Immediate refinement** (owner's decision of 2026-12-06). The same receipts
+no longer wait for the next daily pass:
+
+- **When.** The bot's background loop looks at the queue every minute, so a
+  fine is refined within about a minute of the police.ge check that found it.
+  That covers a car added by a client or a manager and a new overdue fine on
+  a car already monitored.
+  - The queue is derived from the database, so it survives a restart.
+  - Inside a period window it takes a receipt without any amount too. The
+    period check of that day then skips it, since the receipt already had a
+    session today.
+- **Quota.**
+  - Same trigger (`overdue_initial`), same guards and the same share of 20
+    sessions a day as in the pass.
+  - Before that day's pass, it leaves the sessions the remaining period checks
+    of the day need (`reserved` in `begin_check`). After the pass, only the
+    daily cap applies.
+  - Whatever does not fit stays in the queue for the next allowed moment: a
+    later tick, the daily pass or the next day.
+- **Inside the window of the daily pass** it waits until the pass finishes.
+- **Errors.** Two errors in a row pause it for an hour. A 403/429 suspends
+  all sessions for 24 h, as always. Each receipt is still tried at most once a
+  day and 3 times in all.
+- **Display.** Until the amount arrives, the card shows «🔄 Уточнение суммы
+  запланировано.» under «💰 К оплате: требуется уточнение». No separate
+  message is sent when the amount arrives; the next card or check shows it.
+- `payable_amount_immediate_enabled: false` leaves only the daily pass.
+
+**Catch-up of stale amounts of managers' plates** (owner's decision of
+2026-12-06, trigger `stale_refresh`):
+
+- **What.** Amounts of plates without a client that were stored before
+  those plates joined the automatic checks (`all_monitored_since`, set once,
+  at the first tick after the release). These amounts have gone stale, since
+  a new control period began.
+- **How many.** At most `payable_amount_max_stale_refresh_per_day` (5) a
+  day, last in the pass and within the free daily cap. One attempt a day per
+  receipt, 3 in all; a refusal ends it.
+- **Silent.** No event and no message, even if the amount grew: such an
+  increase would be historical. A period check later in the same window
+  finds the period already closed by that increase.
+- **Fallback.** If the catch-up runs out of attempts, the ordinary period
+  checks take the receipt, and an increase over an amount stored before
+  `all_monitored_since` stays silent too.
+- **After that.** All amounts are newer than the mark, so increases at the
+  next periods are notified to the operator and the subscribers by the usual
+  rules. A plate without a client gets no client message, since there is no
+  subscriber.
 
 **One-off initial actualization** (`scripts/georgia_payable_amount.py actualize
 --execute`), the owner's decision of 2026-11-21:
@@ -258,7 +320,12 @@ concurrent calls or two processes cannot exceed them:
   refusal of an automatic check, one attempt a day, 3 in all, and its share
   of the daily cap;
 - the separate cap on automatic sessions, when set, counts both the period
-  checks and the initial refinements.
+  checks and the initial refinements;
+- for an immediate refinement before the day's pass: the sessions reserved
+  for the remaining period checks of the day;
+- for the catch-up of a stale amount: the amount is older than
+  `all_monitored_since`, no refusal, one attempt a day, 3 in all, and at most
+  5 a day.
 
 A session interrupted by a restart is closed as `abandoned` and still counts.
 A late answer never overwrites a fresher amount.
@@ -480,6 +547,9 @@ fine_monitor:
   # payable_amount_max_auto_sessions_per_day: N  # optional separate cap for automatic checks
   payable_amount_overdue_initial_enabled: true  # initial refinement of overdue fines (needs auto checks)
   # payable_amount_max_overdue_initial_per_day: N  # its share of the daily cap; default half of it
+  payable_amount_immediate_enabled: true     # refine new overdue fines right away, not only at 13:00
+  payable_amount_all_monitored_cars_enabled: true  # managers' plates without a client too
+  payable_amount_max_stale_refresh_per_day: 5  # catch-up of stale amounts of managers' plates; 0 = off
   payable_amount_max_consecutive_errors: 2
   payable_amount_manual_min_interval_hours: 12
   payable_amount_manual_max_sessions_per_user_per_day: 5

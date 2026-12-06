@@ -20,10 +20,19 @@ docs/georgia-payable-amount.md).
   половины дневного лимита в сутки, чтобы проверки периодов не вытеснялись;
   ошибки подряд в этой части не останавливают проход — остальные
   первоначальные откладываются на завтра, проверки периодов идут сегодня.
+- Немедленное уточнение (run_immediate_once, решение владельца 2026-12-06):
+  вне дневного прохода просроченные штрафы без суммы уточняются сразу, как
+  появились в базе (добавили номер, нашли новый штраф), если свободная квота
+  позволяет; остаток дневного лимита, нужный проверкам периодов, которые
+  сегодня ещё не прошли, не трогается. Очередь выводится из БД — переживает
+  перезапуск.
 
 Квитанции: только 🔴/🟡 в базе полиции (listed/missing) — без 🟢, ⏳ и ⚪ —
-номера без скрытия вывода. Автоматически — ещё и только номера с
-действующей клиентской подпиской (не менеджерской).
+номера без скрытия вывода. Автоматически — номера с действующей клиентской
+подпиской и (решение владельца 2026-12-06) все номера с действующим
+мониторингом, в том числе менеджерские без клиента (auto_car_numbers).
+Устаревшие суммы таких номеров, сохранённые до их включения, догоняются
+молча, не больше max_stale_refresh_per_day в сутки (stale_backlog_candidates).
 
 Ни уведомлений, ни Telegram здесь нет: подтверждённое увеличение
 записывается событием (georgia_fine_amount_events), рассылает его
@@ -49,13 +58,18 @@ from reader.fines.payable_amount import (
     REFUSAL_AUTO_DAILY_LIMIT,
     REFUSAL_DAILY_LIMIT,
     REFUSAL_OVERDUE_INITIAL_DAILY_LIMIT,
+    REFUSAL_OVERDUE_INITIAL_DONE,
+    REFUSAL_STALE_REFRESH_DAILY_LIMIT,
     TRIGGER_AUTO,
     TRIGGER_INITIAL,
     TRIGGER_MANUAL,
     TRIGGER_OVERDUE_INITIAL,
+    TRIGGER_STALE_REFRESH,
     ControlPeriod,
     PayableAmount,
     PayableAmountRepository,
+    amount_is_current,
+    control_periods,
     display_payable,
     is_increase,
     open_period,
@@ -80,6 +94,10 @@ STATUS_NOT_CONFIGURED = "not_configured"  # merch_id/page_id не заданы
 # (отказ МВД — обычный ответ, не ошибка).
 _NON_ERROR_OUTCOMES = frozenset({OUTCOME_OK, OUTCOME_REFUSED})
 
+# Пауза немедленных уточнений после max_consecutive_errors ошибок подряд
+# (шлюз, похоже, неисправен; каждая квитанция и так не чаще раза в сутки).
+IMMEDIATE_ERROR_PAUSE = timedelta(hours=1)
+
 
 @dataclass(frozen=True)
 class PayableAmountLimits:
@@ -92,6 +110,9 @@ class PayableAmountLimits:
     # лимита и max_auto_sessions_per_day — они тоже автоматические); None —
     # половина меньшего из этих двух лимитов.
     max_overdue_initial_per_day: int | None = None
+    # Догоняющие уточнения устаревших сумм номеров без клиента в сутки (внутри
+    # общего лимита, после всех остальных проверок прохода).
+    max_stale_refresh_per_day: int = 5
     max_consecutive_errors: int = 2
     manual_min_interval: timedelta = timedelta(hours=12)
     manual_max_sessions_per_user_per_day: int = 5
@@ -166,6 +187,8 @@ class PayableAmountService:
         trusted_user_ids: frozenset[int] = frozenset(),
         auto_enabled: bool = False,
         overdue_initial_enabled: bool = True,
+        immediate_enabled: bool = True,
+        all_monitored_enabled: bool = True,
         auto_start_time: time = time(13, 0),
         auto_cutoff_time: time = time(14, 0),
         clock: Callable[[], datetime] | None = None,
@@ -180,6 +203,10 @@ class PayableAmountService:
         self._trusted_user_ids = frozenset(trusted_user_ids)
         self._auto_enabled = auto_enabled
         self._overdue_initial_enabled = overdue_initial_enabled
+        self._immediate_enabled = immediate_enabled
+        self._all_monitored_enabled = all_monitored_enabled
+        self._immediate_paused_until: datetime | None = None
+        self._immediate_last_postponed: tuple[date, str] | None = None
         self._auto_start_time = auto_start_time
         self._auto_cutoff_time = auto_cutoff_time
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -240,6 +267,44 @@ class PayableAmountService:
                 linked.add(subscription.car_number)
         return linked
 
+    def auto_car_numbers(self, car_numbers: list[str], *, today: date) -> set[str]:
+        """Номера, которые берут автоматические проверки: с действующей
+        клиентской подпиской и (решение владельца 2026-12-06) все с действующим
+        мониторингом — задача активна и не все её подписки остановлены вручную,
+        в том числе номера менеджеров без клиента (см.
+        FineSubscriptionRepository.monitored_car_numbers)."""
+        cars = self.client_linked_car_numbers(car_numbers, today=today)
+        if self._all_monitored_enabled and car_numbers:
+            monitored = self._subscriptions.monitored_car_numbers()
+            cars |= {car for car in car_numbers if car in monitored}
+        return cars
+
+    def _listed_cars(self) -> list[str]:
+        return [car for car in self._statuses.listed_car_numbers() if not is_fine_output_suppressed(car)]
+
+    def _stale_before(self) -> datetime | None:
+        """Суммы номеров без клиента, сохранённые раньше этого момента (когда
+        автоматические проверки взяли все номера с мониторингом), догоняются
+        молча. До отметки (первый тик фонового цикла) — «сейчас»."""
+        if not self._all_monitored_enabled:
+            return None
+        since = self._repository.all_monitored_since()
+        return since if since is not None else _naive_utc(self._now())
+
+    def _ensure_all_monitored_marked(self) -> None:
+        if self._all_monitored_enabled and self._repository.all_monitored_since() is None:
+            since = self._repository.mark_all_monitored(at=self._now())
+            logger.info("Georgia payable amount: automatic checks cover all monitored cars since %s UTC", since)
+
+    def _silent_catch_up(self, ref: ReceiptRef, client_cars: set[str], stale_before: datetime | None) -> bool:
+        """Увеличение относительно суммы номера без клиента, сохранённой до
+        включения таких номеров в автоматические проверки, — догоняющее, не
+        рассылается (историческая рассылка запрещена)."""
+        if stale_before is None or ref.car_number in client_cars:
+            return False
+        amount = self._repository.get_amount(ref.car_number, ref.protocol_no)
+        return amount is not None and amount.observed_at < stale_before
+
     # ---- Одна сессия ----
 
     def suspended(self, *, now: datetime | None = None) -> bool:
@@ -250,9 +315,12 @@ class PayableAmountService:
     async def refresh(
         self, ref: ReceiptRef, *, trigger: str, period_index: int | None = None,
         requested_by: int | None = None, notify: bool = True, on_event: Callable[[int], None] | None = None,
+        reserved: int = 0,
     ) -> RefreshResult:
         """Одна сессия Georgian Card для одной квитанции — если лимиты
-        позволяют. notify=False — увеличение не создаёт события (пилот).
+        позволяют. notify=False — увеличение не создаёт события (пилот,
+        догоняющее уточнение). reserved — сколько сессий дневного лимита
+        оставить проверкам периодов (немедленное уточнение).
         on_event(event_id) вызывается сразу после записи события, без
         переключения задач — до того, как поллер доставки может его увидеть."""
         key = (ref.car_number, ref.protocol_no)
@@ -262,12 +330,12 @@ class PayableAmountService:
         async with lock:
             return await self._refresh_locked(
                 ref, trigger=trigger, period_index=period_index, requested_by=requested_by, notify=notify,
-                on_event=on_event,
+                on_event=on_event, reserved=reserved,
             )
 
     async def _refresh_locked(
         self, ref: ReceiptRef, *, trigger: str, period_index: int | None, requested_by: int | None, notify: bool,
-        on_event: Callable[[int], None] | None,
+        on_event: Callable[[int], None] | None, reserved: int = 0,
     ) -> RefreshResult:
         key = (ref.car_number, ref.protocol_no)
         if not self._client.configured:
@@ -284,11 +352,16 @@ class PayableAmountService:
             ),
             max_auto_per_day=(
                 self._limits.max_auto_sessions_per_day
-                if trigger in (TRIGGER_AUTO, TRIGGER_OVERDUE_INITIAL) else None
+                if trigger in (TRIGGER_AUTO, TRIGGER_OVERDUE_INITIAL, TRIGGER_STALE_REFRESH) else None
             ),
             max_overdue_initial_per_day=(
                 self._limits.overdue_initial_per_day if trigger == TRIGGER_OVERDUE_INITIAL else None
             ),
+            reserved=reserved,
+            max_stale_refresh_per_day=(
+                self._limits.max_stale_refresh_per_day if trigger == TRIGGER_STALE_REFRESH else None
+            ),
+            stale_before=self._stale_before() if trigger == TRIGGER_STALE_REFRESH else None,
         )
         if isinstance(begun, str):
             status = STATUS_BUSY if begun == REFUSAL_BUSY else STATUS_LIMITED
@@ -482,14 +555,18 @@ class PayableAmountService:
         """Квитанции, которым сегодня положена автоматическая проверка: окно
         контрольного периода открыто, период не закрыт (увеличение, отказ
         МВД, лимит проверок), сегодня по квитанции ещё ничего не открывали,
-        у номера есть действующая клиентская подписка. Порядок — по очереди:
+        номер берут автоматические проверки. Порядок — по очереди:
         сначала ни разу не проверявшиеся, затем дольше всех не проверявшиеся
         (при дневном лимите меньше числа квитанций одни и те же не
-        выигрывают каждый день), при равенстве — более ранние периоды."""
-        car_numbers = [car for car in self._statuses.listed_car_numbers() if not is_fine_output_suppressed(car)]
-        linked = self.client_linked_car_numbers(car_numbers, today=today)
-        cars = [car for car in car_numbers if car in linked]
+        выигрывают каждый день), при равенстве — более ранние периоды.
+        Номера — auto_car_numbers (с 2026-12-06 и менеджерские без клиента);
+        квитанции догоняющего уточнения (stale_backlog_candidates) — не здесь,
+        пока оно не закончено: их не больше max_stale_refresh_per_day в сутки."""
+        car_numbers = self._listed_cars()
+        eligible = self.auto_car_numbers(car_numbers, today=today)
+        cars = [car for car in car_numbers if car in eligible]
         term_ends = self._repository.term_ends_for_cars(cars)
+        backlog = {(ref.car_number, ref.protocol_no) for ref in self.stale_backlog_candidates(today)}
         candidates: list[tuple[ReceiptRef, ControlPeriod]] = []
         for car_number in cars:
             for ref in self.debt_receipts(car_number):
@@ -500,6 +577,8 @@ class PayableAmountService:
                 if period is None:
                     continue
                 if self._repository.checked_on(ref.car_number, ref.protocol_no, today):
+                    continue
+                if (ref.car_number, ref.protocol_no) in backlog:
                     continue
                 if self._repository.period_closed_reason(ref.car_number, ref.protocol_no, period, tz=self._tz):
                     continue
@@ -520,20 +599,25 @@ class PayableAmountService:
         ))
         return candidates
 
-    def overdue_initial_candidates(self, today: date) -> list[ReceiptRef]:
-        """Первоначальное уточнение (решение владельца 2026-12-06): 🔴/🟡
-        квитанции номеров с действующей клиентской подпиской (те же, что у
-        auto_candidates), у которых окончательный срок оплаты уже истёк, а
-        суммы Georgian Card нет, — если сегодня их не возьмёт обычная проверка
-        периода (вне окна или период закрыт). Не берутся: предварительный срок
-        (term_end_of -> None), отказ МВД, исчерпанные попытки, сессия сегодня
-        (см. PayableAmountRepository.overdue_initial_pending). Порядок — сначала
-        ни разу не проверявшиеся, затем дольше всех не проверявшиеся."""
+    def overdue_initial_candidates(self, today: date, *, include_open_windows: bool = False) -> list[ReceiptRef]:
+        """Первоначальное уточнение (решения владельца 2026-12-06): 🔴/🟡
+        квитанции номеров auto_car_numbers (клиентские и менеджерские), у
+        которых окончательный срок оплаты уже истёк, а суммы Georgian Card нет.
+        В дневном проходе — только те, что сегодня не возьмёт обычная проверка
+        периода (вне окна или период закрыт); немедленное уточнение
+        (include_open_windows) берёт и квитанции в окне: проверка периода в тот
+        же день по ним уже не откроется (auto_candidates — «сегодня ничего не
+        открывали»). Не берутся: предварительный срок (term_end_of -> None),
+        отказ МВД, исчерпанные попытки, сессия сегодня (см.
+        PayableAmountRepository.overdue_initial_pending). Порядок — сначала
+        клиентские номера, затем менеджерские; внутри — сначала ни разу не
+        проверявшиеся, затем дольше всех не проверявшиеся."""
         if not self._overdue_initial_enabled:
             return []
-        car_numbers = [car for car in self._statuses.listed_car_numbers() if not is_fine_output_suppressed(car)]
-        linked = self.client_linked_car_numbers(car_numbers, today=today)
-        cars = [car for car in car_numbers if car in linked]
+        car_numbers = self._listed_cars()
+        eligible = self.auto_car_numbers(car_numbers, today=today)
+        client = self.client_linked_car_numbers(car_numbers, today=today)
+        cars = [car for car in car_numbers if car in eligible]
         term_ends = self._repository.term_ends_for_cars(cars)
         refs: list[ReceiptRef] = []
         for car_number in cars:
@@ -542,10 +626,51 @@ class PayableAmountService:
                 term_end = term_ends.get(key)
                 if term_end is None or today <= term_end:
                     continue
-                period = open_period(term_end, today)
-                if period is not None and not self._repository.period_closed_reason(*key, period, tz=self._tz):
-                    continue  # её проверит обычная проверка периода в этом же проходе
+                if not include_open_windows:
+                    period = open_period(term_end, today)
+                    if period is not None and not self._repository.period_closed_reason(*key, period, tz=self._tz):
+                        continue  # её проверит обычная проверка периода в этом же проходе
                 if not self._repository.overdue_initial_pending(*key, today):
+                    continue
+                refs.append(ref)
+        last_checked = {
+            (ref.car_number, ref.protocol_no): self._repository.last_check_started_at(ref.car_number, ref.protocol_no)
+            for ref in refs
+        }
+        refs.sort(key=lambda ref: (
+            ref.car_number not in client,
+            last_checked[(ref.car_number, ref.protocol_no)] or datetime.min, ref.car_number, ref.protocol_no,
+        ))
+        return refs
+
+    def stale_backlog_candidates(self, today: date) -> list[ReceiptRef]:
+        """Догоняющее уточнение (решение владельца 2026-12-06): квитанции
+        номеров без клиентской подписки, взятых в автоматические проверки, у
+        которых сохранённая сумма получена раньше all_monitored_since и уже
+        устарела (начался новый контрольный период, amount_is_current — нет),
+        окончательный срок истёк, МВД такой проверке не отказывало, попытки не
+        исчерпаны, сегодня сессий не было. Молча, не больше
+        max_stale_refresh_per_day в сутки. Порядок — дольше всех не
+        проверявшиеся."""
+        stale_before = self._stale_before()
+        if stale_before is None:
+            return []
+        car_numbers = self._listed_cars()
+        eligible = self.auto_car_numbers(car_numbers, today=today)
+        client = self.client_linked_car_numbers(car_numbers, today=today)
+        cars = [car for car in car_numbers if car in eligible and car not in client]
+        term_ends = self._repository.term_ends_for_cars(cars)
+        refs: list[ReceiptRef] = []
+        for car_number in cars:
+            for ref in self.debt_receipts(car_number):
+                key = (ref.car_number, ref.protocol_no)
+                term_end = term_ends.get(key)
+                if term_end is None or today <= term_end:
+                    continue
+                amount = self._repository.get_amount(*key)
+                if amount is None or amount_is_current(amount, term_end, today=today, tz=self._tz):
+                    continue
+                if not self._repository.stale_refresh_pending(*key, today, stale_before=stale_before):
                     continue
                 refs.append(ref)
         last_checked = {
@@ -556,6 +681,31 @@ class PayableAmountService:
             last_checked[(ref.car_number, ref.protocol_no)] or datetime.min, ref.car_number, ref.protocol_no,
         ))
         return refs
+
+    def refinement_planned_cars(self, car_numbers: list[str], *, today: date) -> set[str]:
+        """Номера, по просроченным штрафам которых сумму уточнит фоновый цикл
+        сам (строка «🔄 Уточнение суммы запланировано.»). Только чтение."""
+        if not self._auto_enabled or not self._client.configured:
+            return set()
+        visible = [car for car in car_numbers if not is_fine_output_suppressed(car)]
+        return self.auto_car_numbers(visible, today=today)
+
+    def refinement_planned(
+        self, car_number: str, protocol_no: str, term_end: date | None, *, today: date, planned_cars: set[str],
+    ) -> bool:
+        """Сумму просроченной квитанции без актуального значения уточнит
+        фоновый цикл: номер в planned_cars, окончательный срок истёк, и впереди
+        есть окно контрольного периода или первоначальное уточнение (сегодня
+        или завтра)."""
+        if car_number not in planned_cars or term_end is None or today <= term_end:
+            return False
+        if any(period.window_end >= today for period in control_periods(term_end)):
+            return True
+        if self._repository.get_amount(car_number, protocol_no) is not None or not self._overdue_initial_enabled:
+            return False
+        return self._repository.overdue_initial_pending(car_number, protocol_no, today) or (
+            self._repository.overdue_initial_pending(car_number, protocol_no, today + timedelta(days=1))
+        )
 
     def _in_window(self, now: datetime) -> bool:
         local = now.astimezone(self._tz).time()
@@ -580,29 +730,49 @@ class PayableAmountService:
         if not self._client.configured:
             return self._finish(today, "stopped", "not_configured")
 
-        consecutive_errors = 0
-        # Сначала первоначальные уточнения просроченных штрафов без суммы, затем
-        # проверки периодов. Доля первых в сутки ограничена (begin_check), а их
-        # ошибки подряд закрывают только их часть прохода, так что проверки
-        # периодов не вытесняются; остаток — на следующий день.
+        self._ensure_all_monitored_marked()
+        stale_before = self._stale_before()
+        # Порядок (приоритеты владельца 2026-12-06): проверки периодов
+        # клиентских номеров; первоначальные уточнения клиентских, затем
+        # менеджерских; проверки периодов менеджерских; догоняющие уточнения
+        # устаревших сумм менеджерских (не больше max_stale_refresh_per_day).
+        # Доли первоначальных и догоняющих ограничены (begin_check), их ошибки
+        # подряд закрывают только их часть прохода.
+        client = self.client_linked_car_numbers(self._listed_cars(), today=today)
+        periods = self.auto_candidates(today)
         initial = self.overdue_initial_candidates(today)
         initial_keys = {(ref.car_number, ref.protocol_no) for ref in initial}
-        plan = [(ref, TRIGGER_OVERDUE_INITIAL, None) for ref in initial] + [
-            (ref, TRIGGER_AUTO, period.index) for ref, period in self.auto_candidates(today)
-            if (ref.car_number, ref.protocol_no) not in initial_keys
-        ]
-        logger.info(
-            "Georgia payable amount: auto run %s — %d overdue fines without an amount, %d control-period checks",
-            today.isoformat(), len(initial), len(plan) - len(initial),
+        periods = [(ref, period) for ref, period in periods if (ref.car_number, ref.protocol_no) not in initial_keys]
+        backlog = self.stale_backlog_candidates(today)
+        plan = (
+            [(ref, TRIGGER_AUTO, period.index) for ref, period in periods if ref.car_number in client]
+            + [(ref, TRIGGER_OVERDUE_INITIAL, None) for ref in initial if ref.car_number in client]
+            + [(ref, TRIGGER_OVERDUE_INITIAL, None) for ref in initial if ref.car_number not in client]
+            + [(ref, TRIGGER_AUTO, period.index) for ref, period in periods if ref.car_number not in client]
+            + [(ref, TRIGGER_STALE_REFRESH, None) for ref in backlog]
         )
-        initial_share_used = False
+        logger.info(
+            "Georgia payable amount: auto run %s — %d control-period checks (%d without a client), "
+            "%d overdue fines without an amount, %d stale amounts to catch up",
+            today.isoformat(), len(periods), sum(1 for ref, _ in periods if ref.car_number not in client),
+            len(initial), len(backlog),
+        )
+        closed_phases: set[str] = set()
+        consecutive_errors = 0
+        previous_trigger = None
         for ref, trigger, period_index in plan:
-            if trigger == TRIGGER_OVERDUE_INITIAL and initial_share_used:
+            if trigger in closed_phases:
                 continue
+            if trigger != previous_trigger:
+                consecutive_errors = 0
+                previous_trigger = trigger
             now = self._now()
             if not self._in_window(now) or self._today(now) != today:
                 return self._finish(today, "postponed", "cutoff")
-            result = await self.refresh(ref, trigger=trigger, period_index=period_index)
+            notify = trigger != TRIGGER_STALE_REFRESH and not (
+                trigger == TRIGGER_AUTO and self._silent_catch_up(ref, client, stale_before)
+            )
+            result = await self.refresh(ref, trigger=trigger, period_index=period_index, notify=notify)
             if result.status == STATUS_SUSPENDED or result.outcome == OUTCOME_BLOCKED:
                 if result.outcome is not None:
                     self._repository.add_run_progress(today, sessions=1, errors=1)
@@ -614,8 +784,10 @@ class PayableAmountService:
             if result.status == STATUS_LIMITED and result.refusal == REFUSAL_AUTO_DAILY_LIMIT:
                 # Остальные квитанции — в следующие дни окна; очереди повторов нет.
                 return self._finish(today, "stopped", "auto_daily_limit")
-            if result.status == STATUS_LIMITED and result.refusal == REFUSAL_OVERDUE_INITIAL_DAILY_LIMIT:
-                initial_share_used = True  # остальные первоначальные — завтра; проверки периодов — сейчас
+            if result.status == STATUS_LIMITED and result.refusal in (
+                REFUSAL_OVERDUE_INITIAL_DAILY_LIMIT, REFUSAL_STALE_REFRESH_DAILY_LIMIT,
+            ):
+                closed_phases.add(trigger)  # остальные этой доли — завтра; следующие части прохода — сейчас
                 continue
             if result.status in (STATUS_BUSY, STATUS_LIMITED):
                 continue
@@ -623,14 +795,80 @@ class PayableAmountService:
             self._repository.add_run_progress(today, sessions=1, errors=1 if is_error else 0)
             consecutive_errors = consecutive_errors + 1 if is_error else 0
             if consecutive_errors >= self._limits.max_consecutive_errors:
-                if trigger != TRIGGER_OVERDUE_INITIAL:
+                if trigger == TRIGGER_AUTO:
                     return self._finish(today, "stopped", "errors")
-                # Остальные первоначальные — завтра; проверки периодов — сейчас,
-                # со своим счётчиком ошибок (403/429 по-прежнему останавливает всё).
-                initial_share_used = True
+                # Остальные этой части — завтра; следующие части — сейчас, со
+                # своим счётчиком ошибок (403/429 по-прежнему останавливает всё).
+                closed_phases.add(trigger)
                 consecutive_errors = 0
             await self._sleep(self._limits.auto_delay_seconds)
         return self._finish(today, "completed", None)
+
+    async def run_immediate_once(self) -> int:
+        """Немедленное уточнение (решение владельца 2026-12-06): вне дневного
+        прохода просроченные штрафы без суммы Georgian Card
+        (overdue_initial_candidates, в том числе в окне периода) уточняются
+        сразу, как появились в базе (добавили номер — клиент или менеджер,
+        нашли новый штраф), строго по одной, с паузой, если свободная квота
+        позволяет. Пока дневной проход сегодня не прошёл, остаток дневного
+        лимита, нужный его проверкам периодов, не трогается (reserved). Что не
+        получилось сейчас, остаётся в очереди — она выводится из БД, переживает
+        перезапуск — и берётся в следующий тик или в дневной проход. Возвращает
+        число открытых сессий."""
+        if not (self._auto_enabled and self._immediate_enabled and self._overdue_initial_enabled):
+            return 0
+        if not self._client.configured:
+            return 0
+        now = self._now()
+        today = self._today(now)
+        run = self._repository.get_run(today)
+        pass_pending = run is None or run.status == "running"
+        if pass_pending and self._in_window(now):
+            return 0  # сейчас дневной проход
+        if self.suspended(now=now):
+            return 0
+        if self._immediate_paused_until is not None and now < self._immediate_paused_until:
+            return 0
+        self._ensure_all_monitored_marked()
+        queue = self.overdue_initial_candidates(today, include_open_windows=True)
+        sessions = 0
+        consecutive_errors = 0
+        for ref in queue:
+            now = self._now()
+            if self._today(now) != today or (pass_pending and self._in_window(now)):
+                break
+            reserved = len(self.auto_candidates(today)) if pass_pending else 0
+            result = await self.refresh(ref, trigger=TRIGGER_OVERDUE_INITIAL, reserved=reserved)
+            if result.outcome == OUTCOME_BLOCKED:
+                sessions += 1  # сессия была; приостановку записал refresh
+                break
+            if result.status in (STATUS_SUSPENDED, STATUS_NOT_CONFIGURED):
+                break
+            if result.status == STATUS_BUSY or (
+                result.status == STATUS_LIMITED and result.refusal == REFUSAL_OVERDUE_INITIAL_DONE
+            ):
+                continue
+            if result.status == STATUS_LIMITED:
+                # Квота сейчас не позволяет — квитанции остаются в очереди.
+                if self._immediate_last_postponed != (today, result.refusal):
+                    self._immediate_last_postponed = (today, result.refusal)
+                    logger.info(
+                        "Georgia payable amount: immediate refinement postponed (%s), %d in the queue",
+                        result.refusal, len(queue) - sessions,
+                    )
+                break
+            sessions += 1
+            is_error = result.outcome not in _NON_ERROR_OUTCOMES
+            consecutive_errors = consecutive_errors + 1 if is_error else 0
+            if consecutive_errors >= self._limits.max_consecutive_errors:
+                self._immediate_paused_until = self._now() + IMMEDIATE_ERROR_PAUSE
+                logger.warning(
+                    "Georgia payable amount: immediate refinement paused for %s after %d errors in a row",
+                    IMMEDIATE_ERROR_PAUSE, consecutive_errors,
+                )
+                break
+            await self._sleep(self._limits.auto_delay_seconds)
+        return sessions
 
     def _finish(self, today: date, status: str, reason: str | None) -> str:
         self._repository.finish_run(today, status=status, stop_reason=reason, at=self._now())
@@ -647,7 +885,10 @@ async def run_payable_amount_loop(service: PayableAmountService, *, poll_interva
     """Фоновый цикл процесса бота — ошибка одного тика не останавливает цикл."""
     while True:
         try:
-            await service.run_auto_once()
+            if await service.run_auto_once() is None:
+                # Не время дневного прохода (или он сегодня закончен) —
+                # немедленные уточнения новых просроченных штрафов.
+                await service.run_immediate_once()
         except Exception:
             logger.exception("Georgia payable amount: auto tick failed")
         await asyncio.sleep(poll_interval_seconds)

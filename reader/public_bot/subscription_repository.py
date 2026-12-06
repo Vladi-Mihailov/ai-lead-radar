@@ -827,6 +827,31 @@ class FineSubscriptionRepository:
         rows = self._conn.execute(_SELECT_BY_CAR_NUMBER, (car_number,)).fetchall()
         return [_row_to_subscription(row) for row in rows]
 
+    def monitored_car_numbers(self) -> set[str]:
+        """Номера с действующим мониторингом (решение владельца 2026-12-06):
+        задача мониторинга активна (её проверяет police.ge — тот же status, что
+        у FineMonitoringTaskRepository.list_active), и не все её подписки
+        остановлены вручную. Дата окончания, отсутствие подписок (номер
+        менеджера без клиента), истёкшие и ожидающие подписки не исключают;
+        архивные дубли не учитываются."""
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT t.car_number FROM fine_monitoring_tasks t
+            WHERE t.status = 'active'
+              AND NOT (
+                    EXISTS (
+                        SELECT 1 FROM fine_monitoring_subscriptions s
+                        WHERE s.monitoring_task_id = t.id AND s.status != 'archived'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM fine_monitoring_subscriptions s
+                        WHERE s.monitoring_task_id = t.id AND s.status NOT IN ('archived', 'stopped')
+                    )
+                )
+            """
+        ).fetchall()
+        return {row[0] for row in rows}
+
     def list_by_car_numbers(self, car_numbers: list[str]) -> list[FineMonitoringSubscription]:
         """list_by_car_number() сразу для нескольких номеров — ОДИН SELECT
         (см. задачу "дополнить статистику штрафов информацией о

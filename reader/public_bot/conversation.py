@@ -3146,14 +3146,16 @@ class ConversationController:
         amount_is_current); без неё, пока срок оплаты точно идёт (см.
         term_not_expired), — исходная сумма police.ge без даты уточнения (до
         конца срока сумма не растёт); иначе «нужно уточнить». overdue —
-        окончательный срок оплаты истёк. Только чтение БД — никаких запросов
-        к Georgian Card, сохранённые значения не меняются."""
+        окончательный срок оплаты истёк; planned — без суммы, но бот уточнит её
+        сам (PayableAmountService.refinement_planned). Только чтение БД —
+        никаких запросов к Georgian Card, сохранённые значения не меняются."""
         assert self._payable_amount is not None
         car_numbers = list(statuses_by_car)
         repository = self._payable_amount.repository
         stored = repository.amounts_for_cars(car_numbers)
         term_dates = repository.term_dates_for_cars(car_numbers)
         today = self._today()
+        planned_cars = self._payable_amount.refinement_planned_cars(car_numbers, today=today)
         result: dict[str, dict[str, ReceiptAmount]] = {}
         for car_number, statuses in statuses_by_car.items():
             by_protocol: dict[str, ReceiptAmount] = {}
@@ -3175,6 +3177,9 @@ class ConversationController:
                     payable=payable,
                     observed_at=observed_at,
                     overdue=term_end is not None and today > term_end,
+                    planned=payable is None and self._payable_amount.refinement_planned(
+                        car_number, status.protocol_no, term_end, today=today, planned_cars=planned_cars,
+                    ),
                 )
             result[car_number] = by_protocol
         return result
@@ -3205,6 +3210,7 @@ class ConversationController:
                 payable=display_payable(receipt.payable, fine.amount) if receipt else None,
                 observed_at=receipt.observed_at if receipt else None,
                 overdue=receipt.overdue if receipt else False,
+                planned=receipt.planned if receipt else False,
             )
         return result
 
