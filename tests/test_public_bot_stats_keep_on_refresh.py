@@ -154,6 +154,7 @@ class _Message:
         self.text = text
         self.buttons = buttons
         self.edits = 0
+        self.link_preview = True  # Telegram по умолчанию строит превью первой ссылки
 
     def labels(self) -> list[str]:
         return [button.text for row in (self.buttons or []) for button in row]
@@ -195,15 +196,18 @@ class _Event:
     async def answer(self, *args, **kwargs):
         self.answers.append((args, kwargs))
 
-    async def edit(self, text, *, buttons=None):
+    async def edit(self, text, *, buttons=None, link_preview=True):
         if self._not_modified:
             raise MessageNotModifiedError(request=None)
         self.message.text = text
         self.message.buttons = buttons
+        self.message.link_preview = link_preview
         self.message.edits += 1
 
-    async def respond(self, text, *, buttons=None):
-        return self.chat.post(text, buttons)
+    async def respond(self, text, *, buttons=None, link_preview=True):
+        message = self.chat.post(text, buttons)
+        message.link_preview = link_preview
+        return message
 
 
 @pytest.fixture
@@ -242,6 +246,51 @@ async def test_statistics_stay_after_pick_confirm_and_result(fx):
     # Отчёт до проверки — без изменений: те же данные и кнопки.
     assert _snapshot(statistics) == before
     assert len(fx.chat.messages) == 3
+
+
+async def test_statistics_never_build_link_previews_and_keep_names_and_logins(fx):
+    # Имя клиента в Telegram-профиле бывает ссылкой (приглашение в чужую
+    # группу) — Telegram показал бы её карточку внутри отчёта.
+    cars = {f"AA{index:03d}AA": 100 for index in range(11)}  # 11 машин — две страницы
+    await fx.seed(cars)
+    task = fx.task_repository.list_active()[0]
+    fx.subscription_repository.create(
+        monitoring_task_id=task.id, car_number=task.car_number, telegram_user_id=_ORDINARY_ID,
+        telegram_chat_id=_ORDINARY_ID, telegram_username=None, start_date=date(2026, 8, 1),
+        end_date=date(2099, 12, 31),
+    )
+    fx.known_users_repository.record_seen(
+        telegram_user_id=_ORDINARY_ID, telegram_chat_id=_ORDINARY_ID, telegram_username="client_login",
+        first_name="Ann", last_name="https://t.me/+InviteExample",
+    )
+
+    statistics = await fx.open_statistics()
+    pages = [statistics.text]
+    assert statistics.link_preview is False
+    await fx.press(statistics, "Вперёд")
+    pages.append(statistics.text)
+    assert statistics.link_preview is False
+    await fx.press(statistics, "◀️ Назад")
+    assert statistics.link_preview is False and statistics.text == pages[0]
+
+    # Текст отчёта не меняется: имя — как в профиле, @логин — упоминание.
+    shown = "\n".join(pages)
+    assert "👤 Пользователь: Ann https://t.me/+InviteExample" in shown
+    assert "🔗 Telegram: @client_login" in shown
+
+    await fx.press(statistics, texts.DEBT_REFRESH_BUTTON_LABEL)
+    prompt = fx.chat.messages[-1]
+    await fx.press(prompt, texts.DEBT_REFRESH_CONFIRM_BUTTON_LABEL)
+    result = fx.chat.messages[-1]
+    assert result.text.startswith("🔄 Проверка завершена")
+    assert result.link_preview is False
+    await fx.press(result, "Вперёд")
+    assert result.link_preview is False
+    # Старый отчёт после проверки листается — тоже без превью.
+    await fx.press(statistics, "Вперёд")
+    assert statistics.link_preview is False and statistics.text == pages[1]
+    # Остальные ответы (подтверждение проверки) — как раньше.
+    assert prompt.link_preview is True
 
 
 async def test_cancel_keeps_statistics_and_checks_nothing(fx):
