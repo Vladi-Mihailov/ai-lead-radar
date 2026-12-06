@@ -58,6 +58,19 @@ class ReceiptAmount:
         правилом максимума, см. display_payable)."""
         return self.payable is not None and self.base_amount is not None and is_increase(self.payable, self.base_amount)
 
+    @property
+    def unchanged_confirmed(self) -> bool:
+        """Georgian Card подтвердил, что к оплате — исходная сумма (уточнена,
+        не больше исходной)."""
+        return self.payable is not None and self.observed_at is not None and not self.increase_confirmed
+
+    @property
+    def original_label(self) -> bool:
+        """Исходную сумму называть «первоначальной»: срок оплаты истёк, а
+        Georgian Card не подтвердил, что к оплате она же (решение владельца
+        2026-12-06: уточнена без увеличения — «🧾 Штраф»)."""
+        return self.overdue and not self.unchanged_confirmed
+
 
 @dataclass(frozen=True)
 class AmountSummary:
@@ -75,10 +88,18 @@ class AmountSummary:
     # Сумма известна без уточнения Georgian Card (исходная сумма, пока срок
     # оплаты идёт): дату «🕒 Сумма уточнена» тогда не показываем.
     unrefreshed_count: int = 0
+    # Просроченные, по которым Georgian Card подтвердил исходную сумму.
+    overdue_unchanged_count: int = 0
 
     @property
     def all_known(self) -> bool:
         return self.count > 0 and self.unknown_count == 0
+
+    @property
+    def original_label(self) -> bool:
+        """«🧾 Первоначальный штраф»: есть просроченный штраф, по которому
+        Georgian Card не подтвердил, что к оплате исходная сумма."""
+        return self.overdue_count > self.overdue_unchanged_count
 
     @property
     def preliminary_total(self) -> float:
@@ -100,6 +121,7 @@ class AmountSummary:
             overdue_count=self.overdue_count + other.overdue_count,
             overdue_increased_count=self.overdue_increased_count + other.overdue_increased_count,
             unrefreshed_count=self.unrefreshed_count + other.unrefreshed_count,
+            overdue_unchanged_count=self.overdue_unchanged_count + other.overdue_unchanged_count,
         )
 
 
@@ -110,6 +132,7 @@ def summarize(receipts: Iterable[ReceiptAmount]) -> AmountSummary:
         overdue = {
             "overdue_count": int(receipt.overdue),
             "overdue_increased_count": int(receipt.overdue and receipt.increase_confirmed),
+            "overdue_unchanged_count": int(receipt.overdue and receipt.unchanged_confirmed),
         }
         if receipt.payable is not None:
             part = AmountSummary(
@@ -136,8 +159,9 @@ def format_refreshed_at(observed_at: datetime, *, tz: ZoneInfo, plural: bool = F
 
 
 def format_fines_line(count: int, base_total: float, *, original: bool = False) -> str:
-    """original — среди штрафов есть просроченные: исходная сумма называется
-    «первоначальной», чтобы её не приняли за сумму к оплате."""
+    """original — среди штрафов есть просроченные без подтверждения, что к
+    оплате исходная сумма (AmountSummary.original_label): исходная сумма
+    называется «первоначальной», чтобы её не приняли за сумму к оплате."""
     if count == 1:
         label = "Первоначальный штраф" if original else "Штраф"
         return f"🧾 {label}: {format_money(base_total)}"
