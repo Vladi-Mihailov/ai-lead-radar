@@ -345,8 +345,9 @@ def format_check_now_result(
     }
     if payable is not None and tz is not None:
         # Штрафы не «к оплате» (🟢 и т.п.) — тоже «🧾 Штраф», но без «💰 К оплате».
-        # Просроченный по окончательному сроку — «🧾 Первоначальный штраф» и
-        # строка просрочки под суммой к оплате.
+        # Просроченный по окончательному сроку — «🧾 Первоначальный штраф»
+        # (кроме уточнённого без увеличения: к оплате исходная сумма) и строка
+        # просрочки под суммой к оплате.
         payable_lines = {
             fine.external_fine_id: (
                 _receipt_payable_lines(payable[fine.external_fine_id])
@@ -355,7 +356,7 @@ def format_check_now_result(
             for fine in outcome.fines
             if fine.external_fine_id
         }
-        overdue_protocols = {protocol_no for protocol_no, receipt in payable.items() if receipt.overdue}
+        overdue_protocols = {protocol_no for protocol_no, receipt in payable.items() if receipt.original_label}
         blocks = format_check_now_fines_message(
             car_number=outcome.car_number, fines=outcome.fines, status_labels=labels, payable_lines=payable_lines,
             original_amount_protocols=overdue_protocols,
@@ -465,7 +466,7 @@ def format_check_now_payable_summary(
     summary = summarize(receipts)
     lines = []
     if summary.count:
-        lines.append(format_fines_line(summary.count, summary.base_total, original=summary.overdue_count > 0))
+        lines.append(format_fines_line(summary.count, summary.base_total, original=summary.original_label))
         lines.extend(format_payable_lines(summary, tz=tz))
     else:
         lines.append(f"💰 К оплате: {_format_search_amount(0.0)}")
@@ -497,16 +498,17 @@ def format_payable_amount_card(
         🧾 Штраф: 50 ₾
         💰 К оплате: 150 ₾
         🕒 Сумма уточнена: 21.11 в 15:20
-    Окончательный срок оплаты истёк — «🧾 Первоначальный штраф» и под суммой
-    «⚠️ Срок оплаты истёк.» (с «Сумма штрафа увеличилась.», только если
-    Georgian Card подтвердил сумму больше исходной).
+    Окончательный срок оплаты истёк — под суммой «⚠️ Срок оплаты истёк.» (с
+    «Сумма штрафа увеличилась.», только если Georgian Card подтвердил сумму
+    больше исходной) и «🧾 Первоначальный штраф», если Georgian Card не
+    подтвердил, что к оплате исходная сумма (иначе «🧾 Штраф»).
     notes — что произошло при уточнении (увеличение, недоступность, лимит)."""
     if not receipts:
         return PAYABLE_AMOUNT_NOTHING_TO_REFRESH_TEXT.format(car_number=format_plate_for_telegram(car_number))
     summary = summarize(receipts)
     lines = [
         f"🚗 Автомобиль: {format_plate_for_telegram(car_number)}",
-        format_fines_line(summary.count, summary.base_total, original=summary.overdue_count > 0),
+        format_fines_line(summary.count, summary.base_total, original=summary.original_label),
         *format_payable_lines(summary, tz=tz),
     ]
     if notes:

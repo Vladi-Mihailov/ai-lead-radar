@@ -141,7 +141,8 @@ one-receipt pilot below.
   closes the period; so does a refusal;
 - 10 days without an increase also end the period;
 - the next period starts a new cycle of at most 10 checks;
-- there are no checks between windows, and none after the 6th period.
+- there are no checks between windows, and none after the 6th period, except
+  the initial refinement of an overdue fine below.
 
 **First amount.** The first amount Georgian Card returns is stored silently,
 even if it is larger than the original. If it is larger, it closes the current
@@ -180,6 +181,42 @@ period. Later amounts are compared with the stored Georgian Card amount:
 - A restart resumes the day: a receipt already checked that day is skipped.
 - A day never runs twice.
 
+**Initial refinement of an overdue fine** (owner's decision of 2026-12-06,
+trigger `overdue_initial`). Before, a fine found already overdue between two
+windows (for example, a car added on day 15 after the term) waited up to 20
+days for the next window, showing «💰 К оплате: требуется уточнение». Now the
+same daily pass reads it first:
+
+- **Which receipts:** the same eligibility as automatic checks (🔴/🟡 in the
+  police base, a live client subscription, not suppressed), and also:
+  - the **final** term has passed (a provisional term is never enough);
+  - no Georgian Card amount is stored;
+  - the ministry has never refused payment for it;
+  - today's ordinary period check will not take it (outside a window, or the
+    window's period is closed). Inside an open window the period check does
+    the same job, so there is never a second session.
+- **When:** in the next daily pass (13:00–14:00 Tbilisi). A fine detected
+  after that day's pass waits until the next day. Opening a card, «🔎» or the
+  statistics never opens a session.
+- **Retries:** at most one attempt a day and 3 attempts in all
+  (`OVERDUE_INITIAL_MAX_ATTEMPTS`); after that only the period windows and
+  the manual «🔄». A stored amount or a refusal ends it.
+- **Priority without crowding out:** these receipts go first in the pass,
+  then the period checks, receipts without any amount before re-checks for an
+  increase. They take at most half of the daily cap
+  (`payable_amount_max_overdue_initial_per_day`, default 40 / 2 = 20); the
+  rest wait for the next day and the period checks still run. All of them
+  count towards the daily cap (40, manual refreshes included), so the load
+  never exceeds it.
+- **Notifications:** the amount is the first known one, so it is stored
+  silently, like every first amount: no «увеличилась» message, even if it is
+  three times the original. Only a later increase over the stored amount is
+  an event, delivered to the client and the operator by the usual rules.
+- There is no backfill of old fines: the queue is derived from the database
+  every day, and on 06.12.2026 it held 1 receipt.
+- `payable_amount_overdue_initial_enabled: false` turns it off without a code
+  rollback.
+
 **One-off initial actualization** (`scripts/georgia_payable_amount.py actualize
 --execute`), the owner's decision of 2026-11-21:
 
@@ -209,7 +246,9 @@ concurrent calls or two processes cannot exceed them:
 - one session per receipt at a time;
 - one automatic check per receipt per day;
 - 10 per period;
-- the daily cap.
+- the daily cap;
+- for the initial refinement of an overdue fine: no stored amount, no
+  refusal, one attempt a day, 3 in all, and its share of the daily cap.
 
 A session interrupted by a restart is closed as `abandoned` and still counts.
 A late answer never overwrites a fresher amount.
@@ -307,6 +346,21 @@ plus notes:
   ```
 - A Georgian Card amount is current if it was read after the start of the
   latest control period that has begun.
+- An overdue fine (final term passed) shows the original amount as
+  «🧾 Первоначальный штраф», unless Georgian Card confirmed that the original
+  amount is what is due: then it is «🧾 Штраф» (owner's decision, 2026-12-06):
+
+  ```
+  🧾 Первоначальный штраф: 100 ₾        🧾 Штраф: 100 ₾
+  💰 К оплате: 300 ₾                    💰 К оплате: 100 ₾
+  ⚠️ Срок оплаты истёк. Сумма штрафа    ⚠️ Срок оплаты истёк.
+     увеличилась.                       🕒 Сумма уточнена: 07.12 в 13:00
+  🕒 Сумма уточнена: 07.12 в 13:00
+  ```
+
+  Not refined yet, or the refinement failed: «🧾 Первоначальный штраф: 100 ₾ /
+  💰 К оплате: требуется уточнение / ⚠️ Срок оплаты истёк.» Nothing is
+  estimated, and ×3 is never calculated.
 - The shown amount to pay is never below the original fine (owner's decision,
   2026-11-21: once Georgian Card answered 40 GEL for a 50 GEL fine). The
   gateway's answer is stored unchanged; increases compare shown amounts, so
@@ -414,6 +468,8 @@ fine_monitor:
   payable_amount_auto_delay_seconds: 30
   payable_amount_max_sessions_per_day: 40    # all triggers together, hard cap
   # payable_amount_max_auto_sessions_per_day: N  # optional separate cap for automatic checks
+  payable_amount_overdue_initial_enabled: true  # initial refinement of overdue fines (needs auto checks)
+  # payable_amount_max_overdue_initial_per_day: N  # its share of the daily cap; default half of it
   payable_amount_max_consecutive_errors: 2
   payable_amount_manual_min_interval_hours: 12
   payable_amount_manual_max_sessions_per_user_per_day: 5
