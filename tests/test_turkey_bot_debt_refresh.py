@@ -538,6 +538,7 @@ class _FakeCallbackEvent:
         self.chat_id = chat_id
         self.is_private = True
         self.calls: list[tuple] = []
+        self.link_previews: list[bool] = []
 
     async def get_sender(self):
         return None
@@ -545,11 +546,13 @@ class _FakeCallbackEvent:
     async def answer(self, *args, **kwargs):
         self.calls.append(("answer", args, kwargs))
 
-    async def edit(self, text, *, buttons=None):
+    async def edit(self, text, *, buttons=None, link_preview=True):
         self.calls.append(("edit", text, buttons))
+        self.link_previews.append(link_preview)
 
-    async def respond(self, text, *, buttons=None):
+    async def respond(self, text, *, buttons=None, link_preview=True):
         self.calls.append(("respond", text, buttons))
+        self.link_previews.append(link_preview)
 
 
 async def test_debt_refresh_pick_callback_is_answered():
@@ -587,6 +590,7 @@ async def test_debt_refresh_confirm_callback_answered_before_slow_refresh_respon
     assert "answer" in call_names
     assert "respond" in call_names
     assert call_names.index("answer") < call_names.index("respond")
+    assert event.link_previews[-1] is False  # итог проверки — отчёт статистики, без превью ссылок
 
 
 async def test_debt_refresh_cancel_callback_is_answered():
