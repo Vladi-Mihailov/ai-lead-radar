@@ -327,6 +327,64 @@ def test_insert_enforces_the_daily_share(fx):
     ), int)
 
 
+def test_pending_is_false_once_amount_refusal_todays_session_or_attempts_exist(fx):
+    pending = fx.amounts.overdue_initial_pending
+    assert pending("AA111BB", "R1", _OUTSIDE)
+    # сессия сегодня — любой триггер
+    fx.amounts.begin_check(
+        car_number="AA111BB", protocol_no="R1", trigger=TRIGGER_MANUAL, period_index=None, requested_by=_CLIENT,
+        check_date=_OUTSIDE, started_at=_tbilisi(_OUTSIDE, 9, 0), max_sessions_per_day=40,
+    )
+    assert not pending("AA111BB", "R1", _OUTSIDE) and pending("AA111BB", "R1", _OUTSIDE + timedelta(days=1))
+    # попытки исчерпаны
+    for offset in range(OVERDUE_INITIAL_MAX_ATTEMPTS):
+        check_id = _begin(fx.amounts, car="B", day=_OUTSIDE + timedelta(days=offset))
+        fx.amounts.finish_check(check_id, outcome=OUTCOME_TIMEOUT, finished_at=_tbilisi(_OUTSIDE, 14, 0))
+    assert not pending("B", "R1", _OUTSIDE + timedelta(days=10))
+    # отказ МВД
+    check_id = _begin(fx.amounts, car="C")
+    fx.amounts.finish_check(check_id, outcome=OUTCOME_REFUSED, finished_at=_tbilisi(_OUTSIDE, 13, 6))
+    assert not pending("C", "R1", _OUTSIDE + timedelta(days=1))
+    # сумма сохранена
+    fx.amounts.store_amount(car_number="D", protocol_no="R1", amount=50.0, currency="GEL",
+                            observed_at=datetime(2026, 11, 1), source=TRIGGER_MANUAL, check_id=None)
+    assert not pending("D", "R1", _OUTSIDE)
+
+
+def test_period_checks_take_receipts_without_an_amount_before_increase_rechecks(fx):
+    fx.receipt(car="AA111BB", protocol="R1")  # сумма есть, проверяли давно
+    fx.receipt(car="BB222CC", protocol="R2")  # суммы нет, попытка вчера была с ошибкой
+    fx.amounts.store_amount(car_number="AA111BB", protocol_no="R1", amount=150.0, currency="GEL",
+                            observed_at=datetime(2026, 10, 1), source=TRIGGER_MANUAL, check_id=None)
+    old = fx.amounts.begin_check(
+        car_number="AA111BB", protocol_no="R1", trigger=TRIGGER_MANUAL, period_index=None, requested_by=_CLIENT,
+        check_date=date(2026, 10, 1), started_at=_tbilisi(date(2026, 10, 1)), max_sessions_per_day=40,
+    )
+    fx.amounts.finish_check(old, outcome=OUTCOME_OK, finished_at=_tbilisi(date(2026, 10, 1)), amount=150.0)
+    failed = fx.amounts.begin_check(
+        car_number="BB222CC", protocol_no="R2", trigger=TRIGGER_AUTO, period_index=1, requested_by=None,
+        check_date=date(2026, 11, 1), started_at=_tbilisi(date(2026, 11, 1)), max_sessions_per_day=40,
+    )
+    fx.amounts.finish_check(failed, outcome=OUTCOME_TIMEOUT, finished_at=_tbilisi(date(2026, 11, 1)))
+    order = [ref.protocol_no for ref, _ in fx.service.auto_candidates(date(2026, 11, 2))]
+    assert order == ["R2", "R1"]
+
+
+def test_overdue_amount_label_needs_a_gateway_confirmation():
+    from reader.public_bot.payable_amount_texts import ReceiptAmount, summarize
+
+    confirmed = ReceiptAmount("X", 100.0, 100.0, datetime(2026, 12, 7, 9, 0), overdue=True)
+    unrefined = ReceiptAmount("X", 100.0, 100.0, None, overdue=True)  # не от Georgian Card
+    increased = ReceiptAmount("X", 100.0, 300.0, datetime(2026, 12, 7, 9, 0), overdue=True)
+    unknown = ReceiptAmount("X", 100.0, None, None, overdue=True)
+    in_term = ReceiptAmount("X", 100.0, 100.0, None, overdue=False)
+    assert [r.original_label for r in (confirmed, unrefined, increased, unknown, in_term)] == [
+        False, True, True, True, False,
+    ]
+    assert not summarize([confirmed, in_term]).original_label
+    assert summarize([confirmed, increased]).original_label
+
+
 # ---- 9–11. Не запускается: оплачен, срок неизвестен, сумма уже есть ----
 
 
