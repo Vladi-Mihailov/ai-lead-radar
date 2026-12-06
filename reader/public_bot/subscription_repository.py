@@ -79,6 +79,13 @@ CREATE INDEX IF NOT EXISTS idx_fine_subscriptions_user_status
     ON fine_monitoring_subscriptions (telegram_user_id, status)
 """
 
+# monitored_car_numbers(): подписки задачи по monitoring_task_id — без индекса
+# запрос перебирал бы все подписки на каждую задачу.
+_TASK_STATUS_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_fine_subscriptions_task_status
+    ON fine_monitoring_subscriptions (monitoring_task_id, status)
+"""
+
 # Не более одного НЕЗАВЕРШЁННОГО приглашения на одного и того же
 # owner_username_hint для одной и той же задачи мониторинга одновременно —
 # повторный ввод того же @username тем же (или другим) trusted-оператором
@@ -485,6 +492,7 @@ class FineSubscriptionRepository:
         self._conn.execute(_UNIQUE_ACTIVE_INDEX)
         self._conn.execute(_CAR_STATUS_INDEX)
         self._conn.execute(_USER_STATUS_INDEX)
+        self._conn.execute(_TASK_STATUS_INDEX)
         self._conn.execute(_PENDING_CLAIM_UNIQUE_INDEX)
         self._conn.execute(_CLAIM_TOKEN_UNIQUE_INDEX)
         for statement in _MANAGER_STOP_SCHEMA:

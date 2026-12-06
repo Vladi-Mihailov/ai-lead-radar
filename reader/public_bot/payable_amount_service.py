@@ -94,9 +94,10 @@ STATUS_NOT_CONFIGURED = "not_configured"  # merch_id/page_id не заданы
 # (отказ МВД — обычный ответ, не ошибка).
 _NON_ERROR_OUTCOMES = frozenset({OUTCOME_OK, OUTCOME_REFUSED})
 
-# Пауза немедленных уточнений после max_consecutive_errors ошибок подряд
-# (шлюз, похоже, неисправен; каждая квитанция и так не чаще раза в сутки).
-IMMEDIATE_ERROR_PAUSE = timedelta(hours=1)
+# Дневной проход сегодня остановился на ошибках Georgian Card (или 403/429) —
+# немедленное уточнение до завтра не пытается: каждая попытка расходует одну
+# из трёх попыток квитанции.
+_IMMEDIATE_STOPPING_RUN_REASONS = frozenset({"errors", "blocked"})
 
 
 @dataclass(frozen=True)
@@ -205,8 +206,7 @@ class PayableAmountService:
         self._overdue_initial_enabled = overdue_initial_enabled
         self._immediate_enabled = immediate_enabled
         self._all_monitored_enabled = all_monitored_enabled
-        self._immediate_paused_until: datetime | None = None
-        self._immediate_last_postponed: tuple[date, str] | None = None
+        self._immediate_last_postponed: tuple[date, str | None] | None = None
         self._auto_start_time = auto_start_time
         self._auto_cutoff_time = auto_cutoff_time
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -653,7 +653,9 @@ class PayableAmountService:
         max_stale_refresh_per_day в сутки. Порядок — дольше всех не
         проверявшиеся."""
         stale_before = self._stale_before()
-        if stale_before is None:
+        if stale_before is None or self._limits.max_stale_refresh_per_day == 0:
+            # 0 — догоняющее уточнение выключено: такие квитанции остаются в
+            # обычных проверках периодов (их увеличения — молча, _silent_catch_up).
             return []
         car_numbers = self._listed_cars()
         eligible = self.auto_car_numbers(car_numbers, today=today)
@@ -710,6 +712,9 @@ class PayableAmountService:
     def _in_window(self, now: datetime) -> bool:
         local = now.astimezone(self._tz).time()
         return self._auto_start_time <= local < self._auto_cutoff_time
+
+    def _before_cutoff(self, now: datetime) -> bool:
+        return now.astimezone(self._tz).time() < self._auto_cutoff_time
 
     async def run_auto_once(self) -> str | None:
         """Один тик фонового цикла. None — сегодня делать нечего (выключено,
@@ -810,11 +815,14 @@ class PayableAmountService:
         (overdue_initial_candidates, в том числе в окне периода) уточняются
         сразу, как появились в базе (добавили номер — клиент или менеджер,
         нашли новый штраф), строго по одной, с паузой, если свободная квота
-        позволяет. Пока дневной проход сегодня не прошёл, остаток дневного
-        лимита, нужный его проверкам периодов, не трогается (reserved). Что не
-        получилось сейчас, остаётся в очереди — она выводится из БД, переживает
-        перезапуск — и берётся в следующий тик или в дневной проход. Возвращает
-        число открытых сессий."""
+        позволяет. Пока дневной проход сегодня ещё впереди (до конца его окна),
+        остаток дневного лимита, нужный его проверкам периодов, не трогается
+        (reserved). Номера без клиента берут не больше половины суточной доли
+        первоначальных уточнений — вторая половина ждёт клиентские. Ошибки
+        Georgian Card подряд (здесь или в сегодняшнем проходе) приостанавливают
+        немедленное уточнение до завтра. Что не получилось сейчас, остаётся в
+        очереди — она выводится из БД, переживает перезапуск — и берётся в
+        следующий тик или в дневной проход. Возвращает число открытых сессий."""
         if not (self._auto_enabled and self._immediate_enabled and self._overdue_initial_enabled):
             return 0
         if not self._client.configured:
@@ -822,21 +830,35 @@ class PayableAmountService:
         now = self._now()
         today = self._today(now)
         run = self._repository.get_run(today)
-        pass_pending = run is None or run.status == "running"
+        # После конца окна сегодняшний проход уже не начнётся (процесс лежал
+        # всё окно или упал посреди прохода) — резерв ему не нужен.
+        pass_pending = (run is None or run.status == "running") and self._before_cutoff(now)
         if pass_pending and self._in_window(now):
             return 0  # сейчас дневной проход
-        if self.suspended(now=now):
+        if run is not None and run.status == "stopped" and run.stop_reason in _IMMEDIATE_STOPPING_RUN_REASONS:
             return 0
-        if self._immediate_paused_until is not None and now < self._immediate_paused_until:
+        if self._repository.immediate_paused_on() == today:
+            return 0
+        if self.suspended(now=now):
             return 0
         self._ensure_all_monitored_marked()
         queue = self.overdue_initial_candidates(today, include_open_windows=True)
+        client = self.client_linked_car_numbers(self._listed_cars(), today=today)
+        share = self._limits.overdue_initial_per_day
+        manager_cap = share - share // 2  # вторая половина доли — клиентским номерам
         sessions = 0
         consecutive_errors = 0
         for ref in queue:
             now = self._now()
             if self._today(now) != today or (pass_pending and self._in_window(now)):
                 break
+            if not self._repository.overdue_initial_pending(ref.car_number, ref.protocol_no, today):
+                continue  # сегодня уже была сессия (например, ручное «🔄 Уточнить сумму»)
+            if ref.car_number not in client and (
+                self._repository.sessions_on(today, trigger=TRIGGER_OVERDUE_INITIAL) >= manager_cap
+            ):
+                self._log_immediate_postponed(today, "client_share", len(queue) - sessions)
+                continue  # номера без клиента — в дневной проход, после клиентских
             reserved = len(self.auto_candidates(today)) if pass_pending else 0
             result = await self.refresh(ref, trigger=TRIGGER_OVERDUE_INITIAL, reserved=reserved)
             if result.outcome == OUTCOME_BLOCKED:
@@ -850,25 +872,25 @@ class PayableAmountService:
                 continue
             if result.status == STATUS_LIMITED:
                 # Квота сейчас не позволяет — квитанции остаются в очереди.
-                if self._immediate_last_postponed != (today, result.refusal):
-                    self._immediate_last_postponed = (today, result.refusal)
-                    logger.info(
-                        "Georgia payable amount: immediate refinement postponed (%s), %d in the queue",
-                        result.refusal, len(queue) - sessions,
-                    )
+                self._log_immediate_postponed(today, result.refusal, len(queue) - sessions)
                 break
             sessions += 1
             is_error = result.outcome not in _NON_ERROR_OUTCOMES
             consecutive_errors = consecutive_errors + 1 if is_error else 0
             if consecutive_errors >= self._limits.max_consecutive_errors:
-                self._immediate_paused_until = self._now() + IMMEDIATE_ERROR_PAUSE
+                self._repository.pause_immediate(today)
                 logger.warning(
-                    "Georgia payable amount: immediate refinement paused for %s after %d errors in a row",
-                    IMMEDIATE_ERROR_PAUSE, consecutive_errors,
+                    "Georgia payable amount: immediate refinement paused until tomorrow after %d errors in a row",
+                    consecutive_errors,
                 )
                 break
             await self._sleep(self._limits.auto_delay_seconds)
         return sessions
+
+    def _log_immediate_postponed(self, today: date, reason: str | None, queued: int) -> None:
+        if self._immediate_last_postponed != (today, reason):
+            self._immediate_last_postponed = (today, reason)
+            logger.info("Georgia payable amount: immediate refinement postponed (%s), %d in the queue", reason, queued)
 
     def _finish(self, today: date, status: str, reason: str | None) -> str:
         self._repository.finish_run(today, status=status, stop_reason=reason, at=self._now())

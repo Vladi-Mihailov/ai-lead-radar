@@ -21,6 +21,7 @@ from reader.fines.models import UNLIMITED_END_DATE  # noqa: E402
 from reader.fines.payable_amount import (  # noqa: E402
     OUTCOME_BLOCKED,
     OUTCOME_OK,
+    OUTCOME_REFUSED,
     OUTCOME_TIMEOUT,
     REFUSAL_RESERVED,
     REFUSAL_STALE_REFRESH_DAILY_LIMIT,
@@ -32,7 +33,7 @@ from reader.fines.payable_amount import (  # noqa: E402
     TRIGGER_STALE_REFRESH,
 )
 from reader.fines.payment_status import PAYMENT_PAID  # noqa: E402
-from reader.public_bot.payable_amount_service import IMMEDIATE_ERROR_PAUSE, run_payable_amount_loop  # noqa: E402
+from reader.public_bot.payable_amount_service import run_payable_amount_loop  # noqa: E402
 from reader.public_bot.payable_amount_texts import (  # noqa: E402
     PLANNED_REFRESH_TEXT,
     ReceiptAmount,
@@ -300,6 +301,47 @@ def test_immediate_refinement_leaves_the_quota_of_todays_period_checks(tmp_path)
     fixture.close()
 
 
+def _period_and_initial_receipts(fixture) -> None:
+    """Две клиентские квитанции в окне периода 1 (сумма есть — сегодня их
+    проверка периода) и две просроченные без суммы вне окна."""
+    for car, protocol in (("CC033DD", "C1"), ("CC333DD", "C2")):
+        fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10))
+        fixture.amounts.store_amount(car_number=car, protocol_no=protocol, amount=50.0, currency="GEL",
+                                     observed_at=_tbilisi(date(2026, 11, 12), 13, 5), source=TRIGGER_AUTO,
+                                     check_id=None)
+    for car, protocol in (("AA011BB", "A1"), ("BB022CC", "B1")):
+        fixture.receipt(car=car, protocol=protocol)
+
+
+def test_reserve_also_holds_within_the_automatic_cap(tmp_path):
+    fixture = _Fixture(tmp_path, max_auto_sessions_per_day=3, max_overdue_initial_per_day=3)
+    _period_and_initial_receipts(fixture)
+    fixture.at(_DAY, 9, 0)  # до дневного прохода
+    assert _immediate(fixture) == 1  # автоматический лимит 3 − 2 в резерве = 1
+    refused = fixture.amounts.begin_check(
+        car_number="BB022CC", protocol_no="B1", trigger=TRIGGER_OVERDUE_INITIAL, period_index=None,
+        requested_by=None, check_date=_DAY, started_at=_tbilisi(_DAY, 9, 1), max_sessions_per_day=40,
+        max_auto_per_day=3, reserved=2,
+    )
+    assert refused == REFUSAL_RESERVED
+    fixture.at(_DAY)
+    fixture.run()
+    # Клиентские проверки периодов прошли, хотя утром уже было уточнение.
+    assert sorted(fixture.gc.calls[1:3]) == [("CC033DD", "C1"), ("CC333DD", "C2")]
+    fixture.close()
+
+
+@pytest.mark.parametrize("run_state", ["missing", "stuck_running"])
+def test_no_reserve_after_the_window_when_todays_pass_can_no_longer_run(tmp_path, run_state):
+    fixture = _Fixture(tmp_path, max_sessions_per_day=3, max_overdue_initial_per_day=3)
+    _period_and_initial_receipts(fixture)
+    if run_state == "stuck_running":
+        fixture.amounts.start_run(_DAY, at=_tbilisi(_DAY, 13, 0))  # процесс упал посреди прохода
+    fixture.at(_DAY, 15, 0)  # окно 13:00–14:00 прошло: сегодня проход уже не начнётся
+    assert _immediate(fixture) == 2  # резерв не держится
+    fixture.close()
+
+
 def test_immediate_waits_for_the_daily_pass_inside_its_window(fx):
     fx.receipt()
     fx.at(_DAY, 13, 0)  # окно прохода, проход ещё не начат
@@ -348,6 +390,26 @@ def test_session_cut_by_a_restart_is_not_repeated_the_same_day(fx):
     assert _immediate(fx) == 1
 
 
+def test_receipt_refreshed_by_hand_while_the_queue_runs_is_not_refined_again_that_day(fx):
+    _after_pass(fx)
+    fx.receipt(protocol="R1")
+    fx.receipt(protocol="R2")
+    original = fx.gc.fetch_amount
+
+    async def fetch_while_r2_is_refreshed_by_hand(**kwargs):
+        if kwargs["protocol_no"] == "R1":  # тем временем клиент нажал «🔄 Уточнить сумму» по R2 — не вышло
+            check_id = fx.amounts.begin_check(
+                car_number="AA111BB", protocol_no="R2", trigger=TRIGGER_MANUAL, period_index=None,
+                requested_by=_CLIENT, check_date=_DAY, started_at=_tbilisi(_DAY, 15, 44), max_sessions_per_day=40,
+            )
+            fx.amounts.finish_check(check_id, outcome=OUTCOME_TIMEOUT, finished_at=_tbilisi(_DAY, 15, 45))
+        return await original(**kwargs)
+
+    fx.gc.fetch_amount = fetch_while_r2_is_refreshed_by_hand
+    assert _immediate(fx) == 1
+    assert fx.gc.calls == [("AA111BB", "R1")]  # по R2 сегодня сессия уже была
+
+
 # ---- 9–10. Нет окончательного срока, оплачен ----
 
 
@@ -393,6 +455,16 @@ def test_period_checks_continue_after_an_immediate_refinement_inside_a_window(fx
     assert [(c.trigger, c.check_date.day) for c in _checks(fx)] == [
         (TRIGGER_OVERDUE_INITIAL, 15), (TRIGGER_AUTO, 16), (TRIGGER_AUTO, 17),
     ]
+
+
+def test_refusal_of_the_refinement_inside_a_window_closes_that_period(fx):
+    fx.receipt(term_end=date(2026, 11, 10))  # окно периода 1: 11.11–20.11
+    fx.gc.outcomes = [OUTCOME_REFUSED]
+    fx.at(_DAY, 9, 0)
+    assert _immediate(fx) == 1
+    fx.run_days(_DAY, _DAY + timedelta(days=2))
+    # МВД отказало в оплате — проверки этого периода больше не нужны.
+    assert [c.trigger for c in _checks(fx)] == [TRIGGER_OVERDUE_INITIAL]
 
 
 # ---- 14. Устаревшие суммы номеров без клиента: не больше 5 в сутки, молча ----
@@ -526,12 +598,17 @@ def test_failed_catch_up_falls_back_to_silent_period_checks(tmp_path):
     fixture.close()
 
 
-def test_switched_off_stale_catch_up_and_all_monitored(tmp_path):
+def test_switched_off_stale_catch_up_leaves_old_amounts_to_silent_period_checks(tmp_path):
     fixture = _Fixture(tmp_path, max_stale_refresh_per_day=0)
-    _stale_operator_receipts(fixture, 2)
+    keys = _stale_operator_receipts(fixture, 2)
+    for _, protocol in keys:
+        fixture.gc.amounts[protocol] = 300.0
     fixture.at(date(2026, 12, 5))
     fixture.run()
-    assert fixture.gc.calls == []  # 0 в сутки: в догоняющей очереди, проверки периода ждут
+    # 0 — догоняющее уточнение выключено: обычные проверки периода 2, молча.
+    assert sorted(fixture.gc.calls) == sorted(keys)
+    assert {c.trigger for key in keys for c in fixture.amounts.checks_for_receipt(*key)} == {TRIGGER_AUTO}
+    assert fixture.amounts.count_events() == 0
     fixture.close()
 
 
@@ -554,20 +631,58 @@ def test_gateway_block_stops_immediate_refinements_and_suspends_sessions(fx):
                                               _DAY + timedelta(days=2))
 
 
-def test_errors_in_a_row_pause_immediate_refinements(fx):
-    _after_pass(fx)
+def test_errors_in_a_row_pause_immediate_refinements_until_tomorrow_even_after_a_restart(tmp_path):
+    first = _Fixture(tmp_path)
+    _after_pass(first)
     for protocol in ("R1", "R2", "R3"):
-        fx.receipt(protocol=protocol)
-    fx.gc.outcomes = [OUTCOME_TIMEOUT, OUTCOME_TIMEOUT]
-    assert _immediate(fx) == 2
-    fx.at(_DAY, 16, 0)
-    assert _immediate(fx) == 0  # пауза
-    fx.at(_DAY, 15, 44)
-    paused_until = fx.service._immediate_paused_until
-    assert paused_until is not None
-    fx.clock.now = paused_until + timedelta(minutes=1)
-    assert _immediate(fx) == 1  # R3; R1 и R2 — завтра
-    assert IMMEDIATE_ERROR_PAUSE == timedelta(hours=1)
+        first.receipt(protocol=protocol)
+    first.gc.outcomes = [OUTCOME_TIMEOUT, OUTCOME_TIMEOUT]
+    assert _immediate(first) == 2
+    first.at(_DAY, 20, 0)
+    assert _immediate(first) == 0  # пауза до конца дня
+    first.close()
+    second = _Fixture(tmp_path)  # перезапуск процесса — пауза в базе
+    second.at(_DAY, 21, 0)
+    assert _immediate(second) == 0 and second.gc.calls == []
+    second.at(_DAY + timedelta(days=1), 9, 0)
+    assert _immediate(second) == 3  # R3 и снова R1, R2 (по одной попытке потрачено)
+    second.close()
+
+
+def test_daily_pass_stopped_on_errors_keeps_immediate_refinements_off_until_tomorrow(fx):
+    _period_and_initial_receipts(fx)
+    fx.gc.outcomes = [OUTCOME_TIMEOUT, OUTCOME_TIMEOUT]  # клиентские проверки периодов — ошибки подряд
+    fx.at(_DAY)
+    assert fx.run() == "stopped" and fx.amounts.get_run(_DAY).stop_reason == "errors"
+    fx.receipt(protocol="R1")  # новый просроченный штраф после прохода
+    fx.at(_DAY, 13, 30)
+    assert _immediate(fx) == 0
+    fx.at(_DAY, 18, 0)
+    assert _immediate(fx) == 0 and len(fx.gc.calls) == 2  # Georgian Card сегодня отвечал ошибками
+    fx.at(_DAY + timedelta(days=1), 9, 0)
+    assert _immediate(fx) == 3  # A1, B1 и R1 — на следующий день
+
+
+def test_cars_without_a_client_leave_half_of_the_initial_share_to_clients(tmp_path):
+    fixture = _Fixture(tmp_path, max_overdue_initial_per_day=4)
+    _after_pass(fixture)
+    for index in range(4):
+        fixture.receipt(car=f"OP{index}00AA", protocol=f"M{index}", owner=None)
+    assert _immediate(fixture) == 2  # половина доли (4) — номерам без клиента
+    fixture.at(_DAY, 16, 0)
+    assert _immediate(fixture) == 0
+    fixture.receipt(car="AA111BB", protocol="R1")  # клиент добавил номер позже
+    fixture.at(_DAY, 17, 0)
+    assert _immediate(fixture) == 1 and fixture.gc.calls[-1] == ("AA111BB", "R1")
+    fixture.at(_DAY + timedelta(days=1), 9, 0)
+    assert _immediate(fixture) == 2  # остальные номера без клиента — на следующий день
+    assert len(set(fixture.gc.calls)) == 5
+    fixture.close()
+
+
+def test_subscriptions_have_an_index_for_the_monitored_cars_query(fx):
+    names = {row[0] for row in fx.subscriptions._conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "idx_fine_subscriptions_task_status" in names
 
 
 def test_switched_off_immediate_keeps_the_daily_pass_only(fx):

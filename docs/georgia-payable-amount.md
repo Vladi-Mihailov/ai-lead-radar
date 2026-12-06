@@ -138,7 +138,8 @@ one-receipt pilot below.
 - at most one automatic check per day, only on the first 10 calendar days, and
   at most 10 checks in the period;
 - an increase (also one found by a manual «Уточнить сумму» inside the window)
-  closes the period; so does a refusal;
+  closes the period; so does a refusal to an automatic check of the period or
+  to an initial refinement inside its window;
 - 10 days without an increase also end the period;
 - the next period starts a new cycle of at most 10 checks;
 - there are no checks between windows, and none after the 6th period, except
@@ -252,14 +253,24 @@ no longer wait for the next daily pass:
   - Same trigger (`overdue_initial`), same guards and the same share of 20
     sessions a day as in the pass.
   - Before that day's pass, it leaves the sessions the remaining period checks
-    of the day need (`reserved` in `begin_check`). After the pass, only the
-    daily cap applies.
+    of the day need (`reserved` in `begin_check`), within the daily cap and
+    within `payable_amount_max_auto_sessions_per_day` when that is set. After
+    the pass, only the caps apply. After the end of the pass window there is
+    no reserve even if the pass did not run that day (the process was down,
+    or crashed mid-pass): it can no longer start before the next day.
+  - Plates without a client take at most half of the daily share (10 of 20);
+    the other half waits for client plates added later that day. The rest of
+    the managers' receipts go to the next daily pass, after the client ones,
+    or to the next day.
   - Whatever does not fit stays in the queue for the next allowed moment: a
     later tick, the daily pass or the next day.
 - **Inside the window of the daily pass** it waits until the pass finishes.
-- **Errors.** Two errors in a row pause it for an hour. A 403/429 suspends
-  all sessions for 24 h, as always. Each receipt is still tried at most once a
-  day and 3 times in all.
+- **Errors.** Two errors in a row pause it until the next day; the pause is
+  stored in the database and survives a restart. If that day's pass stopped on
+  errors or on a 403/429, it does not start either. A 403/429 suspends all
+  sessions for 24 h, as always. Each receipt is still tried at most once a day
+  (a manual refresh earlier that day counts) and 3 times in all, so an outage
+  costs at most 2 attempts a day in all.
 - **Display.** Until the amount arrives, the card shows «🔄 Уточнение суммы
   запланировано.» under «💰 К оплате: требуется уточнение». No separate
   message is sent when the amount arrives; the next card or check shows it.
@@ -280,11 +291,15 @@ no longer wait for the next daily pass:
   finds the period already closed by that increase.
 - **Fallback.** If the catch-up runs out of attempts, the ordinary period
   checks take the receipt, and an increase over an amount stored before
-  `all_monitored_since` stays silent too.
+  `all_monitored_since` stays silent too. The same happens with
+  `payable_amount_max_stale_refresh_per_day: 0` (catch-up off): the receipts
+  stay in the ordinary period checks, silently.
 - **After that.** All amounts are newer than the mark, so increases at the
   next periods are notified to the operator and the subscribers by the usual
-  rules. A plate without a client gets no client message, since there is no
-  subscriber.
+  rules. A plate without any subscription gets no client message, since there
+  is no subscriber. A manager's own subscription or an unclaimed invitation on
+  such a plate is delivered the same way as a new-fine notification to it
+  (delivery is unchanged).
 
 **One-off initial actualization** (`scripts/georgia_payable_amount.py actualize
 --execute`), the owner's decision of 2026-11-21:
@@ -322,7 +337,8 @@ concurrent calls or two processes cannot exceed them:
 - the separate cap on automatic sessions, when set, counts both the period
   checks and the initial refinements;
 - for an immediate refinement before the day's pass: the sessions reserved
-  for the remaining period checks of the day;
+  for the remaining period checks of the day, under both the daily cap and the
+  automatic cap;
 - for the catch-up of a stale amount: the amount is older than
   `all_monitored_since`, no refusal, one attempt a day, 3 in all, and at most
   5 a day.
@@ -549,7 +565,7 @@ fine_monitor:
   # payable_amount_max_overdue_initial_per_day: N  # its share of the daily cap; default half of it
   payable_amount_immediate_enabled: true     # refine new overdue fines right away, not only at 13:00
   payable_amount_all_monitored_cars_enabled: true  # managers' plates without a client too
-  payable_amount_max_stale_refresh_per_day: 5  # catch-up of stale amounts of managers' plates; 0 = off
+  payable_amount_max_stale_refresh_per_day: 5  # catch-up of stale amounts of managers' plates; 0 = off (silent period checks instead)
   payable_amount_max_consecutive_errors: 2
   payable_amount_manual_min_interval_hours: 12
   payable_amount_manual_max_sessions_per_user_per_day: 5

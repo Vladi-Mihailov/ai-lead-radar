@@ -223,7 +223,8 @@ _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS georgia_payable_amount_coverage (
         id                   INTEGER PRIMARY KEY CHECK (id = 1),
-        all_monitored_since  TIMESTAMP
+        all_monitored_since  TIMESTAMP,
+        immediate_paused_on  DATE
     )
     """,
     "INSERT OR IGNORE INTO georgia_payable_amount_coverage (id) VALUES (1)",
@@ -610,8 +611,9 @@ class PayableAmountRepository:
         проверке, не чаще раза в сутки, STALE_REFRESH_MAX_ATTEMPTS за всё
         время (403/429 и прерванные не в счёт) и не больше
         max_stale_refresh_per_day таких сессий в сутки. reserved — сколько
-        сессий дневного лимита оставить проверкам периодов, которые сегодня ещё
-        не прошли (немедленное уточнение вне дневного прохода)."""
+        сессий дневного лимита (и автоматического лимита max_auto_per_day, если
+        он задан) оставить проверкам периодов, которые сегодня ещё не прошли
+        (немедленное уточнение вне дневного прохода)."""
         self.abandon_stale_checks(now=started_at)
         lease_cutoff = _fmt(_as_naive_utc(started_at) - CHECK_LEASE)
         params = {
@@ -667,7 +669,7 @@ class PayableAmountRepository:
                     :trigger NOT IN (:auto, :overdue_initial, :stale_refresh) OR :max_auto IS NULL OR (
                         SELECT COUNT(*) FROM georgia_fine_amount_checks
                         WHERE check_date = :check_date AND trigger IN (:auto, :overdue_initial, :stale_refresh)
-                    ) < :max_auto
+                    ) + :reserved < :max_auto
                 )
               AND (
                     :trigger != :manual OR :max_user IS NULL OR (
@@ -769,6 +771,8 @@ class PayableAmountRepository:
             ).fetchone()[0]
             if auto_today >= params["max_auto"]:
                 return REFUSAL_AUTO_DAILY_LIMIT
+            if auto_today + params["reserved"] >= params["max_auto"]:
+                return REFUSAL_RESERVED
         if params["trigger"] == TRIGGER_STALE_REFRESH:
             if params["max_stale"] is not None and self._conn.execute(
                 "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = :check_date "
@@ -847,7 +851,8 @@ class PayableAmountRepository:
     ) -> str | None:
         """Почему автоматические проверки периода больше не нужны: найдено
         увеличение в окне периода (любой проверкой, включая ручную), МВД
-        отказало в оплате автоматической проверке периода, или исчерпан
+        отказало в оплате автоматической проверке периода (или первоначальному
+        уточнению в его окне), или исчерпан
         MAX_AUTO_CHECKS_PER_PERIOD. None — период открыт."""
         start_utc = _fmt(datetime.combine(period.start, datetime.min.time(), tzinfo=tz))
         end_utc = _fmt(datetime.combine(period.window_end + timedelta(days=1), datetime.min.time(), tzinfo=tz))
@@ -858,10 +863,13 @@ class PayableAmountRepository:
         ).fetchone()
         if increased:
             return "increased"
+        # Отказ первоначальному уточнению просроченного штрафа в окне периода —
+        # то же, что отказ автоматической проверке этого периода.
         refused = self._conn.execute(
-            "SELECT 1 FROM georgia_fine_amount_checks WHERE car_number = ? AND protocol_no = ? AND trigger = ? "
-            "AND period_index = ? AND outcome = ?",
-            (car_number, protocol_no, TRIGGER_AUTO, period.index, OUTCOME_REFUSED),
+            "SELECT 1 FROM georgia_fine_amount_checks WHERE car_number = ? AND protocol_no = ? AND outcome = ? "
+            "AND ((trigger = ? AND period_index = ?) OR (trigger = ? AND started_at >= ? AND started_at < ?))",
+            (car_number, protocol_no, OUTCOME_REFUSED, TRIGGER_AUTO, period.index, TRIGGER_OVERDUE_INITIAL,
+             start_utc, end_utc),
         ).fetchone()
         if refused:
             return "refused"
@@ -967,6 +975,20 @@ class PayableAmountRepository:
         self._conn.commit()
         return self.all_monitored_since()
 
+    def immediate_paused_on(self) -> date | None:
+        """День, до конца которого немедленное уточнение приостановлено
+        (ошибки Georgian Card подряд); в базе — переживает перезапуск."""
+        row = self._conn.execute(
+            "SELECT immediate_paused_on FROM georgia_payable_amount_coverage WHERE id = 1"
+        ).fetchone()
+        return date.fromisoformat(row[0]) if row and row[0] else None
+
+    def pause_immediate(self, day: date) -> None:
+        self._conn.execute(
+            "UPDATE georgia_payable_amount_coverage SET immediate_paused_on = ? WHERE id = 1", (day.isoformat(),),
+        )
+        self._conn.commit()
+
     def last_check_started_at(self, car_number: str, protocol_no: str) -> datetime | None:
         row = self._conn.execute(
             "SELECT MAX(started_at) FROM georgia_fine_amount_checks WHERE car_number = ? AND protocol_no = ?",
@@ -974,7 +996,12 @@ class PayableAmountRepository:
         ).fetchone()
         return _parse_ts(row[0]) if row else None
 
-    def sessions_on(self, check_date: date) -> int:
+    def sessions_on(self, check_date: date, *, trigger: str | None = None) -> int:
+        if trigger is not None:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = ? AND trigger = ?",
+                (check_date.isoformat(), trigger),
+            ).fetchone()[0]
         return self._conn.execute(
             "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = ?", (check_date.isoformat(),),
         ).fetchone()[0]
