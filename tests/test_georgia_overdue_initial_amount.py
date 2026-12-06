@@ -242,7 +242,8 @@ def test_initial_refinements_take_at_most_their_share_and_period_checks_still_ru
     fixture.receipt(car="CC033DD", protocol="C1", term_end=date(2026, 11, 10))  # 15.11 — окно периода 1
     fixture.at(_OUTSIDE)
     assert fixture.run() == "completed"
-    assert [(car, protocol) for car, protocol in fixture.gc.calls] == [("AA011BB", "A1"), ("CC033DD", "C1")]
+    # Приоритет владельца 2026-12-06: сначала проверки периодов клиентских номеров.
+    assert [(car, protocol) for car, protocol in fixture.gc.calls] == [("CC033DD", "C1"), ("AA011BB", "A1")]
     assert _checks(fixture, "C1", "CC033DD")[0].trigger == TRIGGER_AUTO
     fixture.at(_OUTSIDE + timedelta(days=1))
     fixture.run()
@@ -270,7 +271,8 @@ def test_separate_auto_cap_counts_initial_refinements_too(tmp_path):
     fixture.at(_OUTSIDE)
     assert fixture.run() == "stopped"
     assert fixture.amounts.get_run(_OUTSIDE).stop_reason == "auto_daily_limit"
-    assert len(fixture.gc.calls) == 2 and fixture.gc.calls[0] == ("AA011BB", "A1")
+    # проверки периодов клиентских номеров — первыми, первоначальные — уже за пределом
+    assert fixture.gc.calls == [("CC033DD", "C1"), ("DD044EE", "D1")]
     fixture.close()
 
 
@@ -294,54 +296,69 @@ def test_insert_counts_initial_refinements_against_the_auto_cap(fx):
     ) == REFUSAL_AUTO_DAILY_LIMIT
 
 
-# ---- ошибки первоначальных уточнений не отменяют проверки периодов ----
+# ---- ошибки первоначальных уточнений не отменяют следующие части прохода ----
 
 
-def test_errors_in_a_row_of_initial_refinements_do_not_cancel_period_checks(tmp_path):
+def test_errors_in_a_row_of_initial_refinements_do_not_cancel_the_later_period_checks(tmp_path):
+    """Порядок: периоды клиентских → первоначальные → периоды номеров без
+    клиента. Две ошибки подряд в первоначальных закрывают только их часть."""
     fixture = _Fixture(tmp_path)  # max_consecutive_errors=2
+    fixture.receipt(car="CC033DD", protocol="C1", term_end=date(2026, 11, 10))  # окно, клиент
     fixture.receipt(car="AA011BB", protocol="A1")  # вне окна
     fixture.receipt(car="BB022CC", protocol="B1")  # вне окна
     fixture.receipt(car="BB222CC", protocol="B2")  # вне окна — после двух ошибок подряд завтра
-    fixture.receipt(car="CC033DD", protocol="C1", term_end=date(2026, 11, 10))  # окно периода 1
-    fixture.gc.outcomes = [OUTCOME_TIMEOUT, OUTCOME_INVALID_RESPONSE]
+    fixture.receipt(car="EE055FF", protocol="E1", term_end=date(2026, 11, 10), owner=None)  # окно, без клиента
+    fixture.gc.outcomes = [OUTCOME_OK, OUTCOME_TIMEOUT, OUTCOME_INVALID_RESPONSE]
     fixture.at(_OUTSIDE)
     assert fixture.run() == "completed"
-    assert fixture.gc.calls == [("AA011BB", "A1"), ("BB022CC", "B1"), ("CC033DD", "C1")]
-    assert _checks(fixture, "C1", "CC033DD")[0].trigger == TRIGGER_AUTO
+    assert fixture.gc.calls == [("CC033DD", "C1"), ("AA011BB", "A1"), ("BB022CC", "B1"), ("EE055FF", "E1")]
+    assert _checks(fixture, "E1", "EE055FF")[0].trigger == TRIGGER_AUTO
     run = fixture.amounts.get_run(_OUTSIDE)
-    assert (run.sessions, run.errors) == (3, 2)
+    assert (run.sessions, run.errors) == (4, 2)
     fixture.at(_OUTSIDE + timedelta(days=1))
     fixture.run()
-    assert {("AA011BB", "A1"), ("BB022CC", "B1"), ("BB222CC", "B2")} <= set(fixture.gc.calls[3:])
+    assert {("AA011BB", "A1"), ("BB022CC", "B1"), ("BB222CC", "B2")} <= set(fixture.gc.calls[4:])
     fixture.close()
 
 
 def test_errors_in_a_row_of_period_checks_still_stop_the_run(tmp_path):
     fixture = _Fixture(tmp_path)
-    fixture.receipt(car="AA011BB", protocol="A1")  # вне окна — успешно
+    fixture.receipt(car="AA011BB", protocol="A1")  # вне окна — первоначальное, после периодов
     for car, protocol in (("CC033DD", "C1"), ("CC333DD", "C2"), ("CC777DD", "C3")):
         fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10))
     fixture.gc.outcomes = [OUTCOME_OK, OUTCOME_TIMEOUT, OUTCOME_TIMEOUT]
     fixture.at(_OUTSIDE)
     assert fixture.run() == "stopped"
     assert fixture.amounts.get_run(_OUTSIDE).stop_reason == "errors"
-    assert len(fixture.gc.calls) == 3
+    assert [protocol for _, protocol in fixture.gc.calls] == ["C1", "C2", "C3"]
     fixture.close()
 
 
 def test_errors_of_initial_then_period_checks_stop_after_the_period_streak(tmp_path):
-    """Шлюз сломан целиком: 2 ошибки первоначальных + 2 ошибки периодов —
-    и стоп; больше сессий в этот день нет."""
+    """Шлюз сломан целиком: 2 ошибки первоначальных + 2 ошибки периодов
+    номеров без клиента — и стоп; больше сессий в этот день нет."""
     fixture = _Fixture(tmp_path)
     for car, protocol in (("AA011BB", "A1"), ("BB022CC", "B1"), ("BB222CC", "B2")):
         fixture.receipt(car=car, protocol=protocol)
     for car, protocol in (("CC033DD", "C1"), ("CC333DD", "C2"), ("CC777DD", "C3")):
-        fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10))
+        fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10), owner=None)
     fixture.gc.outcomes = [OUTCOME_TIMEOUT] * 10
     fixture.at(_OUTSIDE)
     assert fixture.run() == "stopped"
     assert fixture.amounts.get_run(_OUTSIDE).stop_reason == "errors"
     assert [protocol for _, protocol in fixture.gc.calls] == ["A1", "B1", "C1", "C2"]
+    fixture.close()
+
+
+def test_errors_of_client_period_checks_stop_the_run_before_any_refinement(tmp_path):
+    fixture = _Fixture(tmp_path)
+    fixture.receipt(car="AA011BB", protocol="A1")  # вне окна
+    for car, protocol in (("CC033DD", "C1"), ("CC333DD", "C2")):
+        fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10))
+    fixture.gc.outcomes = [OUTCOME_TIMEOUT] * 10
+    fixture.at(_OUTSIDE)
+    assert fixture.run() == "stopped"
+    assert [protocol for _, protocol in fixture.gc.calls] == ["C1", "C2"]
     fixture.close()
 
 
@@ -565,8 +582,17 @@ def test_receipt_with_an_amount_is_not_refined_again(fx):
 
 
 @pytest.mark.parametrize("link", ["none", "manager_only"])
-def test_cars_without_a_client_link_are_not_refined_automatically(fx, link):
+def test_monitored_cars_without_a_client_are_refined_too(fx, link):
+    """Решение владельца 2026-12-06: номера менеджеров без клиента — тоже."""
     fx.receipt(owner=None if link == "none" else _MANAGER)
+    fx.run_days(_OUTSIDE, _OUTSIDE + timedelta(days=2))
+    assert [(c.trigger, c.check_date) for c in _checks(fx)] == [(TRIGGER_OVERDUE_INITIAL, _OUTSIDE)]
+
+
+@pytest.mark.parametrize("link", ["none", "manager_only"])
+def test_switched_off_all_monitored_keeps_cars_without_a_client_out(fx, link):
+    fx.receipt(owner=None if link == "none" else _MANAGER)
+    fx.service._all_monitored_enabled = False
     fx.run_days(_OUTSIDE, _OUTSIDE + timedelta(days=2))
     assert fx.gc.calls == []
 

@@ -360,13 +360,27 @@ def test_receipt_missing_once_and_uncertain_payment_are_still_checked(fx):
     assert sorted(protocol for _, protocol in fx.gc.calls) == ["R1", "R2"]
 
 
-@pytest.mark.parametrize("link", ["none", "manager_only", "stopped"])
-def test_cars_without_a_live_client_link_are_not_checked_automatically(fx, link):
-    owner = {"none": None, "manager_only": _MANAGER, "stopped": _CLIENT}[link]
-    fx.receipt(owner=owner)
-    if link == "stopped":
-        subscription = fx.subscriptions.list_by_car_number("AA111BB")[0]
-        fx.subscriptions.stop_by_owner_or_creator(subscription.id, telegram_user_id=_CLIENT)
+@pytest.mark.parametrize("link", ["none", "manager_only"])
+def test_monitored_cars_without_a_client_are_checked_automatically(fx, link):
+    """Решение владельца 2026-12-06: автоматические проверки берут все номера
+    с действующим мониторингом, в том числе менеджерские без клиента."""
+    fx.receipt(owner={"none": None, "manager_only": _MANAGER}[link])
+    fx.run_days(date(2026, 11, 1), date(2026, 11, 3))
+    assert [check.check_date.day for check in fx.auto_checks()] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("link", ["none", "manager_only"])
+def test_switched_off_all_monitored_checks_only_client_cars(fx, link):
+    fx.receipt(owner={"none": None, "manager_only": _MANAGER}[link])
+    fx.service._all_monitored_enabled = False
+    fx.run_days(date(2026, 11, 1), date(2026, 11, 3))
+    assert fx.gc.calls == []
+
+
+def test_manually_stopped_monitoring_is_not_checked_automatically(fx):
+    fx.receipt(owner=_CLIENT)
+    subscription = fx.subscriptions.list_by_car_number("AA111BB")[0]
+    fx.subscriptions.stop_by_owner_or_creator(subscription.id, telegram_user_id=_CLIENT)
     fx.run_days(date(2026, 11, 1), date(2026, 11, 3))
     assert fx.gc.calls == []
 
