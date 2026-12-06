@@ -571,13 +571,15 @@ class PayableAmountRepository:
         в сутки и не больше MAX_AUTO_CHECKS_PER_PERIOD в периоде; для
         TRIGGER_MANUAL — не больше max_manual_per_user ручных сессий
         пользователя в сутки; для TRIGGER_INITIAL — одна такая сессия на
-        квитанцию за всё время; для TRIGGER_AUTO — ещё и не больше
-        max_auto_per_day автоматических сессий в сутки (внутри общего
-        max_sessions_per_day); для TRIGGER_OVERDUE_INITIAL — только пока у
-        квитанции нет сохранённой суммы и ни одного отказа МВД, не больше
-        одной такой попытки в сутки и OVERDUE_INITIAL_MAX_ATTEMPTS за всё
-        время, и не больше max_overdue_initial_per_day таких сессий в сутки
-        (внутри общего max_sessions_per_day)."""
+        квитанцию за всё время; для TRIGGER_AUTO и TRIGGER_OVERDUE_INITIAL —
+        не больше max_auto_per_day автоматических сессий (оба триггера) в
+        сутки (внутри общего max_sessions_per_day); для TRIGGER_OVERDUE_INITIAL
+        — только пока у квитанции нет сохранённой суммы и отказа МВД
+        автоматической проверке (после срока оплаты), не больше одной такой
+        попытки в сутки и OVERDUE_INITIAL_MAX_ATTEMPTS за всё время (403/429 и
+        прерванные перезапуском не в счёт), и не больше
+        max_overdue_initial_per_day таких сессий в сутки (внутри общего
+        max_sessions_per_day)."""
         self.abandon_stale_checks(now=started_at)
         lease_cutoff = _fmt(_as_naive_utc(started_at) - CHECK_LEASE)
         params = {
@@ -588,7 +590,7 @@ class PayableAmountRepository:
             "manual": TRIGGER_MANUAL, "max_user": max_manual_per_user, "max_auto": max_auto_per_day,
             "initial": TRIGGER_INITIAL, "overdue_initial": TRIGGER_OVERDUE_INITIAL,
             "max_overdue_attempts": OVERDUE_INITIAL_MAX_ATTEMPTS, "max_overdue": max_overdue_initial_per_day,
-            "refused": OUTCOME_REFUSED,
+            "refused": OUTCOME_REFUSED, "blocked": OUTCOME_BLOCKED, "abandoned": OUTCOME_ABANDONED,
         }
         cursor = self._conn.execute(
             """
@@ -627,9 +629,9 @@ class PayableAmountRepository:
                     )
                 )
               AND (
-                    :trigger != :auto OR :max_auto IS NULL OR (
+                    :trigger NOT IN (:auto, :overdue_initial) OR :max_auto IS NULL OR (
                         SELECT COUNT(*) FROM georgia_fine_amount_checks
-                        WHERE check_date = :check_date AND trigger = :auto
+                        WHERE check_date = :check_date AND trigger IN (:auto, :overdue_initial)
                     ) < :max_auto
                 )
               AND (
@@ -647,6 +649,7 @@ class PayableAmountRepository:
                         AND NOT EXISTS (
                             SELECT 1 FROM georgia_fine_amount_checks
                             WHERE car_number = :car_number AND protocol_no = :protocol_no AND outcome = :refused
+                              AND trigger IN (:auto, :overdue_initial)
                         )
                         AND NOT EXISTS (
                             SELECT 1 FROM georgia_fine_amount_checks
@@ -656,7 +659,7 @@ class PayableAmountRepository:
                         AND (
                             SELECT COUNT(*) FROM georgia_fine_amount_checks
                             WHERE car_number = :car_number AND protocol_no = :protocol_no
-                              AND trigger = :overdue_initial
+                              AND trigger = :overdue_initial AND outcome NOT IN (:blocked, :abandoned)
                         ) < :max_overdue_attempts
                         AND (
                             :max_overdue IS NULL OR (
@@ -694,6 +697,14 @@ class PayableAmountRepository:
         ).fetchone()[0]
         if today >= params["max_per_day"]:
             return REFUSAL_DAILY_LIMIT
+        if params["trigger"] in (TRIGGER_AUTO, TRIGGER_OVERDUE_INITIAL) and params["max_auto"] is not None:
+            auto_today = self._conn.execute(
+                "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = :check_date "
+                "AND trigger IN (:auto, :overdue_initial)",
+                params,
+            ).fetchone()[0]
+            if auto_today >= params["max_auto"]:
+                return REFUSAL_AUTO_DAILY_LIMIT
         if params["trigger"] == TRIGGER_OVERDUE_INITIAL:
             if params["max_overdue"] is not None and self._conn.execute(
                 "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = :check_date "
@@ -704,13 +715,6 @@ class PayableAmountRepository:
             return REFUSAL_OVERDUE_INITIAL_DONE
         if params["trigger"] == TRIGGER_MANUAL and params["max_user"] is not None:
             return REFUSAL_USER_LIMIT
-        if params["trigger"] == TRIGGER_AUTO and params["max_auto"] is not None:
-            auto_today = self._conn.execute(
-                "SELECT COUNT(*) FROM georgia_fine_amount_checks WHERE check_date = :check_date AND trigger = :auto",
-                params,
-            ).fetchone()[0]
-            if auto_today >= params["max_auto"]:
-                return REFUSAL_AUTO_DAILY_LIMIT
         already = self._conn.execute(
             "SELECT 1 FROM georgia_fine_amount_checks WHERE car_number = :car_number AND protocol_no = :protocol_no "
             "AND trigger = :auto AND check_date = :check_date",
@@ -816,8 +820,11 @@ class PayableAmountRepository:
 
     def overdue_initial_pending(self, car_number: str, protocol_no: str, check_date: date) -> bool:
         """Первоначальное уточнение просроченной квитанции ещё нужно и
-        возможно сегодня: суммы Georgian Card нет, МВД не отказывало, сегодня
-        по квитанции сессий не было (любой триггер), попытки не исчерпаны.
+        возможно сегодня: суммы Georgian Card нет, МВД не отказывало
+        автоматической проверке (auto или overdue_initial — обе только после
+        срока оплаты; отказ ручной проверке в сроке не в счёт), сегодня по
+        квитанции сессий не было (любой триггер), попытки не исчерпаны
+        (403/429 и прерванные перезапуском не в счёт).
         Те же условия (кроме «любой триггер сегодня») ещё раз проверяет
         begin_check в одном INSERT."""
         row = self._conn.execute(
@@ -825,14 +832,17 @@ class PayableAmountRepository:
             SELECT
                 EXISTS (SELECT 1 FROM georgia_fine_payable_amounts WHERE car_number = :car AND protocol_no = :protocol),
                 EXISTS (SELECT 1 FROM georgia_fine_amount_checks
-                        WHERE car_number = :car AND protocol_no = :protocol AND outcome = :refused),
+                        WHERE car_number = :car AND protocol_no = :protocol AND outcome = :refused
+                          AND trigger IN (:auto, :overdue_initial)),
                 EXISTS (SELECT 1 FROM georgia_fine_amount_checks
                         WHERE car_number = :car AND protocol_no = :protocol AND check_date = :check_date),
                 (SELECT COUNT(*) FROM georgia_fine_amount_checks
-                 WHERE car_number = :car AND protocol_no = :protocol AND trigger = :overdue_initial)
+                 WHERE car_number = :car AND protocol_no = :protocol AND trigger = :overdue_initial
+                   AND outcome NOT IN (:blocked, :abandoned))
             """,
-            {"car": car_number, "protocol": protocol_no, "refused": OUTCOME_REFUSED,
-             "check_date": check_date.isoformat(), "overdue_initial": TRIGGER_OVERDUE_INITIAL},
+            {"car": car_number, "protocol": protocol_no, "refused": OUTCOME_REFUSED, "auto": TRIGGER_AUTO,
+             "check_date": check_date.isoformat(), "overdue_initial": TRIGGER_OVERDUE_INITIAL,
+             "blocked": OUTCOME_BLOCKED, "abandoned": OUTCOME_ABANDONED},
         ).fetchone()
         has_amount, refused, checked_today, attempts = row
         return not has_amount and not refused and not checked_today and attempts < OVERDUE_INITIAL_MAX_ATTEMPTS

@@ -191,7 +191,8 @@ same daily pass reads it first:
   police base, a live client subscription, not suppressed), and also:
   - the **final** term has passed (a provisional term is never enough);
   - no Georgian Card amount is stored;
-  - the ministry has never refused payment for it;
+  - the ministry has not refused an automatic check of it (a refusal to a
+    manual refresh while the term was still running does not count);
   - today's ordinary period check will not take it (outside a window, or the
     window's period is closed). Inside an open window the period check does
     the same job, so there is never a second session.
@@ -200,14 +201,20 @@ same daily pass reads it first:
   statistics never opens a session.
 - **Retries:** at most one attempt a day and 3 attempts in all
   (`OVERDUE_INITIAL_MAX_ATTEMPTS`); after that only the period windows and
-  the manual «🔄». A stored amount or a refusal ends it.
+  the manual «🔄». A 403/429 block or a session cut by a restart does not use
+  up an attempt (it still counts towards the daily limits). A stored amount
+  or a refusal ends it.
 - **Priority without crowding out:** these receipts go first in the pass,
   then the period checks, receipts without any amount before re-checks for an
-  increase. They take at most half of the daily cap
+  increase. By default they take at most half of the daily cap, or of
+  `payable_amount_max_auto_sessions_per_day` when that is set and smaller
   (`payable_amount_max_overdue_initial_per_day`, default 40 / 2 = 20); the
-  rest wait for the next day and the period checks still run. All of them
-  count towards the daily cap (40, manual refreshes included), so the load
-  never exceeds it.
+  rest wait for the next day and the period checks still run. Errors in a
+  row among them end only their part of the pass: the rest wait for the next
+  day, and the period checks run with their own error count (a 403/429 still
+  stops everything). All of them count towards the daily cap (40, manual
+  refreshes included) and towards `payable_amount_max_auto_sessions_per_day`,
+  so the load never exceeds either.
 - **Notifications:** the amount is the first known one, so it is stored
   silently, like every first amount: no «увеличилась» message, even if it is
   three times the original. Only a later increase over the stored amount is
@@ -248,7 +255,10 @@ concurrent calls or two processes cannot exceed them:
 - 10 per period;
 - the daily cap;
 - for the initial refinement of an overdue fine: no stored amount, no
-  refusal, one attempt a day, 3 in all, and its share of the daily cap.
+  refusal of an automatic check, one attempt a day, 3 in all, and its share
+  of the daily cap;
+- the separate cap on automatic sessions, when set, counts both the period
+  checks and the initial refinements.
 
 A session interrupted by a restart is closed as `abandoned` and still counts.
 A late answer never overwrites a fresher amount.

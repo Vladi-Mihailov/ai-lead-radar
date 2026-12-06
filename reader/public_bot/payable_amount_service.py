@@ -16,8 +16,10 @@ docs/georgia-payable-amount.md).
   и после max_consecutive_errors ошибок подряд. Включается отдельным флагом.
   Первыми в том же проходе — уже просроченные штрафы без суммы Georgian
   Card вне окна периода (первоначальное уточнение, решение владельца
-  2026-12-06, см. overdue_initial_candidates): не больше половины дневного
-  лимита в сутки, чтобы проверки периодов не вытеснялись.
+  2026-12-06, см. overdue_initial_candidates): по умолчанию не больше
+  половины дневного лимита в сутки, чтобы проверки периодов не вытеснялись;
+  ошибки подряд в этой части не останавливают проход — остальные
+  первоначальные откладываются на завтра, проверки периодов идут сегодня.
 
 Квитанции: только 🔴/🟡 в базе полиции (listed/missing) — без 🟢, ⏳ и ⚪ —
 номера без скрытия вывода. Автоматически — ещё и только номера с
@@ -87,7 +89,8 @@ class PayableAmountLimits:
     # «10» — это 10 дней окна у квитанции, а не 10 проверок в сутки).
     max_auto_sessions_per_day: int | None = None
     # Первоначальные уточнения просроченных штрафов в сутки (внутри общего
-    # лимита); None — половина max_sessions_per_day.
+    # лимита и max_auto_sessions_per_day — они тоже автоматические); None —
+    # половина меньшего из этих двух лимитов.
     max_overdue_initial_per_day: int | None = None
     max_consecutive_errors: int = 2
     manual_min_interval: timedelta = timedelta(hours=12)
@@ -99,7 +102,10 @@ class PayableAmountLimits:
     def overdue_initial_per_day(self) -> int:
         if self.max_overdue_initial_per_day is not None:
             return self.max_overdue_initial_per_day
-        return max(1, self.max_sessions_per_day // 2)
+        cap = self.max_sessions_per_day
+        if self.max_auto_sessions_per_day is not None:
+            cap = min(cap, self.max_auto_sessions_per_day)
+        return max(1, cap // 2)
 
 
 @dataclass(frozen=True)
@@ -194,6 +200,10 @@ class PayableAmountService:
     def auto_enabled(self) -> bool:
         return self._auto_enabled
 
+    @property
+    def limits(self) -> PayableAmountLimits:
+        return self._limits
+
     def _now(self) -> datetime:
         now = self._clock()
         return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
@@ -272,7 +282,10 @@ class PayableAmountService:
             max_manual_per_user=(
                 self._limits.manual_max_sessions_per_user_per_day if trigger == TRIGGER_MANUAL else None
             ),
-            max_auto_per_day=self._limits.max_auto_sessions_per_day if trigger == TRIGGER_AUTO else None,
+            max_auto_per_day=(
+                self._limits.max_auto_sessions_per_day
+                if trigger in (TRIGGER_AUTO, TRIGGER_OVERDUE_INITIAL) else None
+            ),
             max_overdue_initial_per_day=(
                 self._limits.overdue_initial_per_day if trigger == TRIGGER_OVERDUE_INITIAL else None
             ),
@@ -569,8 +582,9 @@ class PayableAmountService:
 
         consecutive_errors = 0
         # Сначала первоначальные уточнения просроченных штрафов без суммы, затем
-        # проверки периодов. Доля первых в сутки ограничена (begin_check), так
-        # что проверки периодов не вытесняются; остаток — на следующий день.
+        # проверки периодов. Доля первых в сутки ограничена (begin_check), а их
+        # ошибки подряд закрывают только их часть прохода, так что проверки
+        # периодов не вытесняются; остаток — на следующий день.
         initial = self.overdue_initial_candidates(today)
         initial_keys = {(ref.car_number, ref.protocol_no) for ref in initial}
         plan = [(ref, TRIGGER_OVERDUE_INITIAL, None) for ref in initial] + [
@@ -609,7 +623,12 @@ class PayableAmountService:
             self._repository.add_run_progress(today, sessions=1, errors=1 if is_error else 0)
             consecutive_errors = consecutive_errors + 1 if is_error else 0
             if consecutive_errors >= self._limits.max_consecutive_errors:
-                return self._finish(today, "stopped", "errors")
+                if trigger != TRIGGER_OVERDUE_INITIAL:
+                    return self._finish(today, "stopped", "errors")
+                # Остальные первоначальные — завтра; проверки периодов — сейчас,
+                # со своим счётчиком ошибок (403/429 по-прежнему останавливает всё).
+                initial_share_used = True
+                consecutive_errors = 0
             await self._sleep(self._limits.auto_delay_seconds)
         return self._finish(today, "completed", None)
 

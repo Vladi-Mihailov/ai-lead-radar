@@ -17,6 +17,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import pytest  # noqa: E402
 
 from reader.fines.payable_amount import (  # noqa: E402
+    OUTCOME_ABANDONED,
     OUTCOME_BLOCKED,
     OUTCOME_ERROR,
     OUTCOME_INVALID_RESPONSE,
@@ -24,6 +25,7 @@ from reader.fines.payable_amount import (  # noqa: E402
     OUTCOME_REFUSED,
     OUTCOME_TIMEOUT,
     OVERDUE_INITIAL_MAX_ATTEMPTS,
+    REFUSAL_AUTO_DAILY_LIMIT,
     REFUSAL_OVERDUE_INITIAL_DAILY_LIMIT,
     REFUSAL_OVERDUE_INITIAL_DONE,
     TRIGGER_AUTO,
@@ -138,9 +140,12 @@ def test_car_added_inside_a_period_window_is_refined_by_the_period_check_once(fx
     assert [(c.trigger, c.period_index) for c in _checks(fx)] == [(TRIGGER_AUTO, 1)]
 
 
-def test_overdue_fine_whose_period_is_closed_without_an_amount_is_refined_outside_it(tmp_path):
-    """В окне все 10 проверок периода — с ошибкой, суммы нет: после окна —
-    первоначальное уточнение (ограниченное, OVERDUE_INITIAL_MAX_ATTEMPTS)."""
+def test_fine_whose_window_ended_with_errors_only_is_refined_after_the_window(tmp_path):
+    """В окне все 10 проверок периода — с ошибкой, суммы нет: на следующий
+    день после окна — первоначальное уточнение (ограниченное,
+    OVERDUE_INITIAL_MAX_ATTEMPTS). Ветка «окно открыто, но период закрыт»
+    для такой квитанции недостижима: 10-я проверка бывает только в последний
+    день окна, а сессия в тот же день исключает повтор."""
     fixture = _Fixture(tmp_path, max_consecutive_errors=99)
     fixture.receipt()
     fixture.gc.outcomes = [OUTCOME_TIMEOUT] * 10
@@ -249,6 +254,114 @@ def test_default_share_is_half_of_the_daily_limit():
     assert PayableAmountLimits(max_sessions_per_day=40).overdue_initial_per_day == 20
     assert PayableAmountLimits(max_sessions_per_day=1).overdue_initial_per_day == 1
     assert PayableAmountLimits(max_overdue_initial_per_day=7).overdue_initial_per_day == 7
+    # отдельный предел автоматических меньше общего — половина его
+    assert PayableAmountLimits(max_sessions_per_day=40, max_auto_sessions_per_day=10).overdue_initial_per_day == 5
+    assert PayableAmountLimits(max_sessions_per_day=8, max_auto_sessions_per_day=30).overdue_initial_per_day == 4
+
+
+def test_separate_auto_cap_counts_initial_refinements_too(tmp_path):
+    """payable_amount_max_auto_sessions_per_day ограничивает все
+    автоматические сессии: и первоначальные уточнения, и проверки периодов."""
+    fixture = _Fixture(tmp_path, max_auto_sessions_per_day=2)
+    fixture.receipt(car="AA011BB", protocol="A1")  # вне окна — первоначальное
+    fixture.receipt(car="BB022CC", protocol="B1")  # вне окна — первоначальное (доля 1 — завтра)
+    fixture.receipt(car="CC033DD", protocol="C1", term_end=date(2026, 11, 10))  # окно периода 1
+    fixture.receipt(car="DD044EE", protocol="D1", term_end=date(2026, 11, 10))  # окно периода 1
+    fixture.at(_OUTSIDE)
+    assert fixture.run() == "stopped"
+    assert fixture.amounts.get_run(_OUTSIDE).stop_reason == "auto_daily_limit"
+    assert len(fixture.gc.calls) == 2 and fixture.gc.calls[0] == ("AA011BB", "A1")
+    fixture.close()
+
+
+def test_initial_refinements_alone_stop_at_the_auto_cap(tmp_path):
+    fixture = _Fixture(tmp_path, max_auto_sessions_per_day=1, max_overdue_initial_per_day=5)
+    fixture.receipt(car="AA011BB", protocol="A1")
+    fixture.receipt(car="BB022CC", protocol="B1")
+    fixture.at(_OUTSIDE)
+    assert fixture.run() == "stopped"
+    assert fixture.amounts.get_run(_OUTSIDE).stop_reason == "auto_daily_limit"
+    assert fixture.gc.calls == [("AA011BB", "A1")]
+    fixture.close()
+
+
+def test_insert_counts_initial_refinements_against_the_auto_cap(fx):
+    assert isinstance(_begin(fx.amounts, car="C1", max_auto_per_day=1), int)
+    assert _begin(fx.amounts, car="C2", minute=6, max_auto_per_day=1) == REFUSAL_AUTO_DAILY_LIMIT
+    assert fx.amounts.begin_check(
+        car_number="C3", protocol_no="R1", trigger=TRIGGER_AUTO, period_index=1, requested_by=None,
+        check_date=_OUTSIDE, started_at=_tbilisi(_OUTSIDE, 13, 7), max_sessions_per_day=40, max_auto_per_day=1,
+    ) == REFUSAL_AUTO_DAILY_LIMIT
+
+
+# ---- ошибки первоначальных уточнений не отменяют проверки периодов ----
+
+
+def test_errors_in_a_row_of_initial_refinements_do_not_cancel_period_checks(tmp_path):
+    fixture = _Fixture(tmp_path)  # max_consecutive_errors=2
+    fixture.receipt(car="AA011BB", protocol="A1")  # вне окна
+    fixture.receipt(car="BB022CC", protocol="B1")  # вне окна
+    fixture.receipt(car="BB222CC", protocol="B2")  # вне окна — после двух ошибок подряд завтра
+    fixture.receipt(car="CC033DD", protocol="C1", term_end=date(2026, 11, 10))  # окно периода 1
+    fixture.gc.outcomes = [OUTCOME_TIMEOUT, OUTCOME_INVALID_RESPONSE]
+    fixture.at(_OUTSIDE)
+    assert fixture.run() == "completed"
+    assert fixture.gc.calls == [("AA011BB", "A1"), ("BB022CC", "B1"), ("CC033DD", "C1")]
+    assert _checks(fixture, "C1", "CC033DD")[0].trigger == TRIGGER_AUTO
+    run = fixture.amounts.get_run(_OUTSIDE)
+    assert (run.sessions, run.errors) == (3, 2)
+    fixture.at(_OUTSIDE + timedelta(days=1))
+    fixture.run()
+    assert {("AA011BB", "A1"), ("BB022CC", "B1"), ("BB222CC", "B2")} <= set(fixture.gc.calls[3:])
+    fixture.close()
+
+
+def test_errors_in_a_row_of_period_checks_still_stop_the_run(tmp_path):
+    fixture = _Fixture(tmp_path)
+    fixture.receipt(car="AA011BB", protocol="A1")  # вне окна — успешно
+    for car, protocol in (("CC033DD", "C1"), ("CC333DD", "C2"), ("CC777DD", "C3")):
+        fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10))
+    fixture.gc.outcomes = [OUTCOME_OK, OUTCOME_TIMEOUT, OUTCOME_TIMEOUT]
+    fixture.at(_OUTSIDE)
+    assert fixture.run() == "stopped"
+    assert fixture.amounts.get_run(_OUTSIDE).stop_reason == "errors"
+    assert len(fixture.gc.calls) == 3
+    fixture.close()
+
+
+def test_errors_of_initial_then_period_checks_stop_after_the_period_streak(tmp_path):
+    """Шлюз сломан целиком: 2 ошибки первоначальных + 2 ошибки периодов —
+    и стоп; больше сессий в этот день нет."""
+    fixture = _Fixture(tmp_path)
+    for car, protocol in (("AA011BB", "A1"), ("BB022CC", "B1"), ("BB222CC", "B2")):
+        fixture.receipt(car=car, protocol=protocol)
+    for car, protocol in (("CC033DD", "C1"), ("CC333DD", "C2"), ("CC777DD", "C3")):
+        fixture.receipt(car=car, protocol=protocol, term_end=date(2026, 11, 10))
+    fixture.gc.outcomes = [OUTCOME_TIMEOUT] * 10
+    fixture.at(_OUTSIDE)
+    assert fixture.run() == "stopped"
+    assert fixture.amounts.get_run(_OUTSIDE).stop_reason == "errors"
+    assert [protocol for _, protocol in fixture.gc.calls] == ["A1", "B1", "C1", "C2"]
+    fixture.close()
+
+
+# ---- 403/429 и перезапуск не расходуют попытки квитанции ----
+
+
+@pytest.mark.parametrize("outcome", [OUTCOME_BLOCKED, OUTCOME_ABANDONED])
+def test_gateway_block_or_restart_does_not_use_up_an_attempt(fx, outcome):
+    for offset in range(OVERDUE_INITIAL_MAX_ATTEMPTS):
+        check_id = _begin(fx.amounts, day=_OUTSIDE + timedelta(days=offset))
+        fx.amounts.finish_check(check_id, outcome=outcome, finished_at=_tbilisi(_OUTSIDE, 14, 0))
+    later = _OUTSIDE + timedelta(days=10)
+    assert fx.amounts.overdue_initial_pending("AA111BB", "R1", later)
+    assert isinstance(_begin(fx.amounts, day=later), int)
+    # а временные ошибки — расходуют: столько же таймаутов закрывают квитанцию
+    for offset in range(OVERDUE_INITIAL_MAX_ATTEMPTS):
+        check_id = _begin(fx.amounts, car="BB222CC", day=_OUTSIDE + timedelta(days=offset))
+        fx.amounts.finish_check(check_id, outcome=OUTCOME_TIMEOUT, finished_at=_tbilisi(_OUTSIDE, 14, 0))
+    assert not fx.amounts.overdue_initial_pending("BB222CC", "R1", later)
+    assert _begin(fx.amounts, car="BB222CC", day=later) == REFUSAL_OVERDUE_INITIAL_DONE
 
 
 # ---- 8. Повторный запуск планировщика -> без дублирования сессий ----
@@ -305,13 +418,32 @@ def test_insert_refuses_when_an_amount_is_already_saved(fx):
     assert isinstance(_begin(fx.amounts, car="BB222CC"), int)  # другая квитанция — можно
 
 
-def test_insert_refuses_after_any_refusal_of_the_ministry(fx):
+@pytest.mark.parametrize("trigger, period_index", [(TRIGGER_AUTO, 1), (TRIGGER_OVERDUE_INITIAL, None)])
+def test_insert_refuses_after_a_refusal_of_an_automatic_check(fx, trigger, period_index):
     check_id = fx.amounts.begin_check(
-        car_number="AA111BB", protocol_no="R1", trigger=TRIGGER_AUTO, period_index=1, requested_by=None,
+        car_number="AA111BB", protocol_no="R1", trigger=trigger, period_index=period_index, requested_by=None,
         check_date=date(2026, 11, 1), started_at=_tbilisi(date(2026, 11, 1)), max_sessions_per_day=40,
     )
     fx.amounts.finish_check(check_id, outcome=OUTCOME_REFUSED, finished_at=_tbilisi(date(2026, 11, 1), 13, 6))
     assert _begin(fx.amounts) == REFUSAL_OVERDUE_INITIAL_DONE
+    assert not fx.amounts.overdue_initial_pending("AA111BB", "R1", _OUTSIDE)
+
+
+def test_refusal_of_a_manual_refresh_within_the_term_does_not_cancel_the_refinement(fx):
+    """Клиент нажал «🔄» ещё в сроке оплаты и попал на временный fail.php:
+    после срока квитанция всё равно уточняется в ближайшем проходе."""
+    fx.receipt(base=100.0)
+    in_term = date(2026, 10, 20)
+    check_id = fx.amounts.begin_check(
+        car_number="AA111BB", protocol_no="R1", trigger=TRIGGER_MANUAL, period_index=None, requested_by=_CLIENT,
+        check_date=in_term, started_at=_tbilisi(in_term, 10, 0), max_sessions_per_day=40,
+    )
+    fx.amounts.finish_check(check_id, outcome=OUTCOME_REFUSED, finished_at=_tbilisi(in_term, 10, 1))
+    assert fx.service.overdue_initial_candidates(_OUTSIDE) == [ReceiptRef("AA111BB", "R1", 100.0)]
+    fx.gc.amounts["R1"] = 300.0
+    fx.at(_OUTSIDE)
+    assert fx.run() == "completed"
+    assert fx.amounts.get_amount("AA111BB", "R1").amount == 300.0
 
 
 def test_insert_enforces_the_daily_share(fx):
@@ -546,3 +678,21 @@ def test_settings_default_on_and_can_be_switched_off(tmp_path, monkeypatch):
     })
     assert custom.payable_amount_overdue_initial_enabled is False
     assert custom.payable_amount_max_overdue_initial_per_day == 5
+
+
+def test_cli_plan_shows_the_initial_refinement_queue(fx, capsys):
+    from types import SimpleNamespace
+
+    from scripts import georgia_payable_amount as cli
+
+    fx.receipt(car="AA011BB", protocol="A1")  # вне окна — первоначальное
+    fx.receipt(car="CC033DD", protocol="C1", term_end=date(2026, 11, 10))  # окно периода 1
+    ctx = SimpleNamespace(service=fx.service, fine_monitor=SimpleNamespace(
+        payable_amount_max_auto_sessions_per_day=None, payable_amount_max_sessions_per_day=40,
+    ))
+    cli._plan(ctx, _OUTSIDE)
+    out = capsys.readouterr().out
+    assert "квитанций к проверке 2; сессий Georgian Card будет не больше 2" in out
+    assert "первоначальное уточнение просроченных без суммы: 1 (не больше 20 в сутки)" in out
+    assert "период 1 (30 дней): 1" in out
+    assert "AA011BB" not in out and fx.gc.calls == []
