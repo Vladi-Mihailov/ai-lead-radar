@@ -33,6 +33,7 @@ from reader.turkey_bot.debt_report import (
     paginate_debt_blocks,
 )
 from reader.turkey_bot.handlers import (
+    _send_reply,
     _TELEGRAM_SAFE_TEXT_LIMIT,
     _first_message_buttons,
     _split_telegram_text,
@@ -412,6 +413,7 @@ class _FakeCallback:
         self.is_private = True
         self.not_modified = not_modified
         self.calls: list[tuple] = []
+        self.link_previews: list[bool] = []
 
     async def get_sender(self):
         return None
@@ -419,13 +421,15 @@ class _FakeCallback:
     async def answer(self, *args, **kwargs):
         self.calls.append(("answer", args, kwargs))
 
-    async def edit(self, text, *, buttons=None):
+    async def edit(self, text, *, buttons=None, link_preview=True):
         if self.not_modified:
             raise MessageNotModifiedError(request=None)
         self.calls.append(("edit", text, buttons))
+        self.link_previews.append(link_preview)
 
-    async def respond(self, text, *, buttons=None):
+    async def respond(self, text, *, buttons=None, link_preview=True):
         self.calls.append(("respond", text, buttons))
+        self.link_previews.append(link_preview)
 
     def names(self) -> list[str]:
         return [call[0] for call in self.calls]
@@ -445,9 +449,24 @@ async def test_page_button_edits_the_same_message(fx):
     await _handler(fx)(event)
 
     assert event.names() == ["answer", "edit"]
+    assert event.link_previews == [False]  # листание — без превью ссылок
     _, text, buttons = event.calls[1]
     assert text.endswith("Страница 2 из 3")
     assert [button.text for button in buttons[0]] == ["◀️ Назад", "2 / 3", "Вперёд ▶️"]
+
+
+async def test_statistics_message_is_sent_without_link_preview(fx):
+    # Имя клиента в Telegram-профиле бывает ссылкой — Telegram показал бы её
+    # карточку внутри отчёта. Отчёт уходит без превью, текст не меняется.
+    _cars(fx, 12)
+    reply = await fx.statistics_reply()
+    event = _FakeCallback(b"")
+
+    await _send_reply(event, reply, is_trusted=True)
+
+    assert event.names() == ["respond"]
+    assert event.calls[0][1] == reply.text
+    assert event.link_previews == [False]
 
 
 async def test_current_page_button_does_not_send_a_copy(fx):
@@ -507,6 +526,9 @@ async def test_check_button_keeps_the_statistics_and_the_result_is_a_new_report(
     assert result_text.endswith("Страница 1 из 2")
     result_id = decode_debt_report_page_callback(result_buttons[0][2].data)[0]
     assert result_id != before.debt_report_id
+    # Итог проверки — без превью; подтверждение и «проверка началась» — как раньше.
+    assert pick.link_previews == [True]
+    assert confirm.link_previews == [True, False]
     old_page = fx.controller.handle_debt_report_page(before.debt_report_id, 0, telegram_user_id=_MANAGER)
     assert old_page.text == before.text  # отчёт «до» не изменился
     assert sorted(set(fx.check_service.calls)) == sorted(plates)

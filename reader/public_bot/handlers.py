@@ -1173,13 +1173,21 @@ async def _send_reply(
     # (один edit/respond, buttons на нём одном). buttons вешаются ТОЛЬКО
     # на ПОСЛЕДНИЙ chunk (см. задачу: "так что normal navigation/menu
     # remains below the result") — предыдущие chunks идут без кнопок.
+    # Отчёт статистики (📊 Статистика, листание, итог проверки) печатает имена
+    # пользователей из Telegram-профиля как есть, а в имени бывает ссылка
+    # (например, приглашение в чужую группу) — Telegram построил бы из неё
+    # карточку-превью внутри отчёта. Предпросмотр ссылок в отчёте отключён и
+    # при отправке, и при редактировании; @логины остаются кликабельными
+    # (это упоминания, не ссылки). Остальные ответы отправляются как раньше,
+    # без нового аргумента.
+    no_preview = {"link_preview": False} if getattr(reply, "debt_refresh_available", False) else {}
     chunks = _split_telegram_text(reply.text)
     last_index = len(chunks) - 1
 
     send_from = 0
     if prefer_edit:
         try:
-            await event.edit(chunks[0], buttons=buttons if last_index == 0 else None)
+            await event.edit(chunks[0], buttons=buttons if last_index == 0 else None, **no_preview)
             send_from = 1
         except MessageNotModifiedError:
             # Сообщение уже показывает ровно этот текст и кнопки (например,
@@ -1200,7 +1208,9 @@ async def _send_reply(
             )
     elif edit_message is not None:
         try:
-            await edit_message.edit(chunks[0], buttons=buttons if last_index == 0 else None)
+            await edit_message.edit(
+                chunks[0], buttons=buttons if last_index == 0 else None, **no_preview,
+            )
             send_from = 1
         except Exception:
             # Тот же fallback, что и у prefer_edit выше (например, "⏳"
@@ -1213,4 +1223,4 @@ async def _send_reply(
             )
 
     for index in range(send_from, len(chunks)):
-        await event.respond(chunks[index], buttons=buttons if index == last_index else None)
+        await event.respond(chunks[index], buttons=buttons if index == last_index else None, **no_preview)

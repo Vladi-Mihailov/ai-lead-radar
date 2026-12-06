@@ -610,13 +610,22 @@ async def _send_reply(
     has_extra = bool(reply.extra_texts)
 
     first_buttons = _first_message_buttons(reply, is_trusted=is_trusted, is_admin=is_admin, has_extra=has_extra)
+    # Отчёт статистики (debt_report_id задан: 📊 Статистика, листание, итог
+    # проверки) печатает имена пользователей из Telegram-профиля как есть, а в
+    # имени бывает ссылка — Telegram построил бы из неё карточку-превью внутри
+    # отчёта. Предпросмотр ссылок в отчёте отключён и при отправке, и при
+    # редактировании; @логины остаются кликабельными. Остальные ответы
+    # отправляются как раньше, без нового аргумента.
+    no_preview = {"link_preview": False} if getattr(reply, "debt_report_id", None) is not None else {}
     main_chunks = _split_telegram_text(reply.text)
     main_last_index = len(main_chunks) - 1
 
     send_from = 0
     if prefer_edit:
         try:
-            await event.edit(main_chunks[0], buttons=first_buttons if main_last_index == 0 else None)
+            await event.edit(
+                main_chunks[0], buttons=first_buttons if main_last_index == 0 else None, **no_preview,
+            )
             send_from = 1
         except MessageNotModifiedError:
             # Сообщение уже показывает ровно этот текст и кнопки (например,
@@ -634,7 +643,9 @@ async def _send_reply(
             logger.warning("Не удалось отредактировать сообщение Turkey test bot, отправляю новое", exc_info=True)
 
     for index in range(send_from, len(main_chunks)):
-        await event.respond(main_chunks[index], buttons=first_buttons if index == main_last_index else None)
+        await event.respond(
+            main_chunks[index], buttons=first_buttons if index == main_last_index else None, **no_preview,
+        )
 
     for extra_index, extra_text in enumerate(reply.extra_texts):
         is_last_extra = extra_index == len(reply.extra_texts) - 1
@@ -651,4 +662,6 @@ async def _send_reply(
         extra_last_index = len(extra_chunks) - 1
         for chunk_index, chunk in enumerate(extra_chunks):
             is_last_chunk_of_last_extra = is_last_extra and chunk_index == extra_last_index
-            await event.respond(chunk, buttons=extra_buttons if is_last_chunk_of_last_extra else None)
+            await event.respond(
+                chunk, buttons=extra_buttons if is_last_chunk_of_last_extra else None, **no_preview,
+            )

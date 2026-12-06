@@ -199,10 +199,10 @@ class _FakeCallbackEvent:
             error, self._answer_error = self._answer_error, None
             raise error
 
-    async def edit(self, text, *, buttons=None):
+    async def edit(self, text, *, buttons=None, link_preview=True):
         self.calls.append(("edit", text, buttons))
 
-    async def respond(self, text, *, buttons=None):
+    async def respond(self, text, *, buttons=None, link_preview=True):
         self.calls.append(("respond", text, buttons))
         return _FakeMessage(self.calls, text, buttons)
 
