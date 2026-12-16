@@ -59,6 +59,7 @@ from typing import Protocol
 
 import httpx
 
+from reader.turkey_bot.avrasya.availability import AvrasyaAvailability
 from reader.turkey_bot.avrasya.models import AvrasyaDebtItem, AvrasyaSubmitOutcome
 from reader.turkey_bot.avrasya.provider import AvrasyaProvider
 from reader.turkey_bot.avrasya.session import (
@@ -109,6 +110,12 @@ _USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
 _REQUEST_TIMEOUT_SECONDS = 30.0
+# Только Avrasya: соединение (TCP + TLS) не дольше 5 с, чтение/запись/пул —
+# 30 с, как у всех. С 11.12.2026 avrasyatuneli.com принимает TCP только с
+# турецких адресов: с сервера бота соединение не устанавливается, и каждая
+# проверка ждала полные 30 с (см. reader/turkey_bot/avrasya/availability.py).
+# GİB и KGM (_build_client) — без изменений.
+_AVRASYA_TIMEOUT = httpx.Timeout(_REQUEST_TIMEOUT_SECONDS, connect=5.0)
 
 
 def _build_client() -> httpx.AsyncClient:
@@ -121,8 +128,10 @@ def default_gib_check_factory() -> tuple[httpx.AsyncClient, GibProvider]:
 
 
 def default_avrasya_check_factory() -> tuple[httpx.AsyncClient, AvrasyaProvider]:
-    client = _build_client()
-    return client, AvrasyaProvider(AvrasyaSession(client))
+    # Тот же Timeout и сессии: AvrasyaSession передаёт timeout в КАЖДЫЙ
+    # запрос, и прежнее число 30.0 перекрыло бы connect=5 клиента.
+    client = httpx.AsyncClient(timeout=_AVRASYA_TIMEOUT, headers={"User-Agent": _USER_AGENT})
+    return client, AvrasyaProvider(AvrasyaSession(client, request_timeout=_AVRASYA_TIMEOUT))
 
 
 def default_kgm_check_factory() -> tuple[httpx.AsyncClient, KgmProvider]:
@@ -408,6 +417,7 @@ class UnifiedTurkeyCheckService:
         gib_translator: GibFineTranslatorLike | None = None,
         gib_rate_limiter: GibRateLimiter | None = None,
         gib_daily_budget: GibDailyBudget | None = None,
+        avrasya_availability: AvrasyaAvailability | None = None,
     ):
         self._gib_check_factory = gib_check_factory
         self._avrasya_check_factory = avrasya_check_factory
@@ -424,6 +434,13 @@ class UnifiedTurkeyCheckService:
         # "scheduled" GİB не запрашивается вовсе. None — без бюджета (тесты,
         # тестовый клон).
         self._gib_daily_budget = gib_daily_budget
+        # Пауза Avrasya после ошибок соединения (см. reader/turkey_bot/
+        # avrasya/availability.py) — одна на instance; в production instance
+        # один на процесс (reader/turkey_bot/main.py), значит и пауза одна
+        # для ручных проверок, планового прохода и обновления менеджера.
+        self._avrasya_availability = (
+            avrasya_availability if avrasya_availability is not None else AvrasyaAvailability()
+        )
         # См. задачу "reduce Turkey OCR memory pressure" — READ-ONLY
         # диагностика production OOM установила: manual check, plановый
         # monitoring и manager mass refresh все делят ОДИН и тот же
@@ -631,18 +648,33 @@ class UnifiedTurkeyCheckService:
     async def _check_avrasya(
         self, plate: str, *, max_attempts: int, mode: str,
     ) -> ProviderCheckResult:
+        availability = self._avrasya_availability
+        if not availability.allows_attempt():
+            # Пауза после ошибок соединения (см. reader/turkey_bot/avrasya/
+            # availability.py): ни клиента, ни запросов, ни CAPTCHA. Тот же
+            # ERROR "transport_error", что и у настоящей неудачной попытки, —
+            # не "долга нет"; GİB и KGM этой же проверки идут как обычно.
+            logger.info(
+                "Turkey unified check attempt: provider=avrasya mode=%s result=paused "
+                "(пауза после ошибок соединения, осталось %d с)",
+                mode, availability.remaining_pause_seconds(),
+            )
+            return _error_result("avrasya", "transport_error", checked_at=_now())
         client, provider = self._avrasya_check_factory()
         try:
             last_error_type = "captcha_unavailable"
             for attempt in range(1, max_attempts + 1):
                 try:
                     challenge = await provider.start() if attempt == 1 else await provider.refresh_captcha()
-                except AvrasyaRateLimitedError:
+                except AvrasyaRateLimitedError as exc:
                     _log_attempt(plate, "avrasya", mode, attempt, max_attempts, "rate_limited")
+                    availability.note_error(exc)
                     return _error_result("avrasya", "rate_limited", checked_at=_now())
-                except AvrasyaTransportError:
+                except AvrasyaTransportError as exc:
                     _log_attempt(plate, "avrasya", mode, attempt, max_attempts, "transport_error")
+                    availability.note_error(exc)
                     return _error_result("avrasya", "transport_error", checked_at=_now())
+                availability.note_answered()
 
                 captcha_code = await self._captcha_resolver.resolve(
                     provider="avrasya", image_png=challenge.image_png,
@@ -654,12 +686,15 @@ class UnifiedTurkeyCheckService:
 
                 try:
                     outcome = await provider.submit(plate=plate, captcha_code=captcha_code)
-                except AvrasyaRateLimitedError:
+                except AvrasyaRateLimitedError as exc:
                     _log_attempt(plate, "avrasya", mode, attempt, max_attempts, "rate_limited")
+                    availability.note_error(exc)
                     return _error_result("avrasya", "rate_limited", checked_at=_now())
-                except AvrasyaTransportError:
+                except AvrasyaTransportError as exc:
                     _log_attempt(plate, "avrasya", mode, attempt, max_attempts, "transport_error")
+                    availability.note_error(exc)
                     return _error_result("avrasya", "transport_error", checked_at=_now())
+                availability.note_answered()
 
                 if outcome.kind == "rejected":
                     last_error_type = "captcha_rejected"

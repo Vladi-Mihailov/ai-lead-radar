@@ -99,9 +99,13 @@ class AvrasyaSession:
     одного номера (см. design report: тот же принцип, что и GibSession —
     не переиспользуется между разными пользователями/проверками).
     Вызывающий код (manual_test.py, позже — Stage 2B conversation.py)
-    отвечает за создание и закрытие httpx.AsyncClient."""
+    отвечает за создание и закрытие httpx.AsyncClient.
 
-    def __init__(self, client: httpx.AsyncClient, *, request_timeout: float = 30.0):
+    request_timeout передаётся в КАЖДЫЙ запрос и перекрывает timeout
+    клиента: число — одно значение на все фазы, httpx.Timeout — отдельный
+    connect (см. unified/check_service.py::default_avrasya_check_factory)."""
+
+    def __init__(self, client: httpx.AsyncClient, *, request_timeout: float | httpx.Timeout = 30.0):
         self._client = client
         self._timeout = request_timeout
         self._last_request_at: float | None = None
