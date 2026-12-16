@@ -1202,7 +1202,8 @@ _PROVIDER_ERROR_REASONS = {
     "internal_error": "сбой при обработке ответа",
 }
 # Только GİB (суточная очередь, см. reader/turkey_bot/gib/daily_queue.py);
-# GİB rate_limited — своя строка GIB_RATE_LIMITED_LINE.
+# GİB rate_limited — своя строка GIB_RATE_LIMITED_LINE, Avrasya disabled —
+# AVRASYA_DISABLED_LINE.
 _GIB_ERROR_REASONS = {
     "daily_quota": "исчерпан суточный лимит проверок GİB",
     "not_requested": "не запрашивался",
@@ -1240,6 +1241,10 @@ def _format_unified_provider_line(result: ProviderCheckResult) -> str:
         if result.provider == "gib" and result.error_type == "rate_limited":
             # HTTP 429 / пауза GİB (см. reader/turkey_bot/gib/rate_limit.py).
             return f"{name} — {GIB_RATE_LIMITED_LINE}"
+        if result.provider == "avrasya" and result.error_type == "disabled":
+            # Автоматические проверки Avrasya выключены (см. reader/turkey_bot/
+            # avrasya/switch.py): запрос не отправлялся.
+            return f"{name} — {AVRASYA_DISABLED_LINE}"
         line = f"{name} — ⚠️ временно не удалось проверить"
         reason = _provider_error_reason(result)
         return f"{line}: {reason}" if reason else line
@@ -1249,6 +1254,12 @@ def _format_unified_provider_line(result: ProviderCheckResult) -> str:
 
 
 GIB_RATE_LIMITED_LINE = "⚠️ сайт временно ограничил число проверок, повторите позже"
+# Avrasya в этой проверке не запрашивалась: автоматические проверки
+# выключены (TURKEY_AVRASYA_CHECKS). Не «сайт не отвечает» и не «задолженностей
+# нет»; в остальном — как любая непроверенная служба:
+# UNCHECKED_IS_NOT_NO_DEBT_LINE, итог «не определена»/«может быть неполной» и
+# последние известные данные с датой (см. format_unified_check_result).
+AVRASYA_DISABLED_LINE = "⏸ проверка временно приостановлена"
 
 
 def _format_unified_provider_detail_block(result: ProviderCheckResult) -> str | None:

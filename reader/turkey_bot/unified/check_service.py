@@ -67,6 +67,7 @@ from reader.turkey_bot.avrasya.session import (
     AvrasyaSession,
     AvrasyaTransportError,
 )
+from reader.turkey_bot.avrasya.switch import AVRASYA_CHECKS_ENV
 from reader.turkey_bot.gib.daily_queue import GibDailyBudget
 from reader.turkey_bot.gib.models import GibFineRecord, GibSubmitOutcome
 from reader.turkey_bot.gib.provider import GibProvider
@@ -418,6 +419,7 @@ class UnifiedTurkeyCheckService:
         gib_rate_limiter: GibRateLimiter | None = None,
         gib_daily_budget: GibDailyBudget | None = None,
         avrasya_availability: AvrasyaAvailability | None = None,
+        avrasya_enabled: bool = True,
     ):
         self._gib_check_factory = gib_check_factory
         self._avrasya_check_factory = avrasya_check_factory
@@ -441,6 +443,12 @@ class UnifiedTurkeyCheckService:
         self._avrasya_availability = (
             avrasya_availability if avrasya_availability is not None else AvrasyaAvailability()
         )
+        # Выключатель автоматических проверок Avrasya (TURKEY_AVRASYA_CHECKS,
+        # см. reader/turkey_bot/avrasya/switch.py): выключено — Avrasya не
+        # запрашивается ни в одном режиме. По умолчанию True — прежнее
+        # поведение (тесты и другие конструкторы); production передаёт значение
+        # переменной (reader/turkey_bot/main.py). Включает только явное True.
+        self._avrasya_enabled = avrasya_enabled is True
         # См. задачу "reduce Turkey OCR memory pressure" — READ-ONLY
         # диагностика production OOM установила: manual check, plановый
         # monitoring и manager mass refresh все делят ОДИН и тот же
@@ -648,6 +656,17 @@ class UnifiedTurkeyCheckService:
     async def _check_avrasya(
         self, plate: str, *, max_attempts: int, mode: str,
     ) -> ProviderCheckResult:
+        if not self._avrasya_enabled:
+            # Автоматические проверки Avrasya выключены (см. reader/turkey_bot/
+            # avrasya/switch.py) — до паузы и до фабрики: ни клиента, ни
+            # запросов, ни CAPTCHA, состояние паузы не меняется. ERROR
+            # "disabled" — не "долга нет" и не повод для повтора; GİB и KGM
+            # этой же проверки идут как обычно. Номер в лог не пишется.
+            logger.info(
+                "Turkey unified check attempt: provider=avrasya mode=%s result=disabled (%s выключен)",
+                mode, AVRASYA_CHECKS_ENV,
+            )
+            return _error_result("avrasya", "disabled", checked_at=_now())
         availability = self._avrasya_availability
         if not availability.allows_attempt():
             # Пауза после ошибок соединения (см. reader/turkey_bot/avrasya/
