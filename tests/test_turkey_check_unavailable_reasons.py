@@ -695,6 +695,26 @@ async def test_a_manager_gets_check_monitoring_and_client_rows_after_adding_a_ca
 
 # ---- Последние известные данные (A2) ----
 
+@pytest.mark.parametrize("at, date", [
+    (datetime(2026, 12, 7, 17, 37, tzinfo=timezone.utc), "07.12.2026"),  # 20:37 по Стамбулу (как в жалобе)
+    (datetime(2026, 12, 7, 20, 59, tzinfo=timezone.utc), "07.12.2026"),  # 23:59 по Стамбулу
+    (datetime(2026, 12, 7, 21, 0, tzinfo=timezone.utc), "08.12.2026"),   # 00:00 по Стамбулу — уже 08.12
+])
+async def test_the_last_known_date_is_the_istanbul_date(tmp_path, at, date):
+    """Дата последней известной проверки — по Стамбулу, а не по UTC: и в
+    строке под провайдером, и в заголовке «Детализация»."""
+    repos = _Repos(tmp_path)
+    _seed_history(repos, _OWNER, at=at)
+    car = repos.garage.add_car(telegram_user_id=_OWNER, car_number=_PLATE)
+
+    reply = await _check_now(_controller(repos, _ManualCheck(_failed("avrasya"), _failed("kgm"))), car, _OWNER)
+
+    lines = reply.text.split("\n")
+    assert f"⚠️ KGM: последняя известная задолженность 386 ₺, проверка {date}" in lines
+    assert f"⚠️ Avrasya: при последней известной проверке {date} задолженности не было" in lines
+    assert f"{_KGM} — последняя известная проверка {date}, сейчас не подтверждено" in lines
+
+
 async def test_partial_kgm_is_never_used_as_last_known(tmp_path):
     repos = _Repos(tmp_path)
     _seed_history(repos, _OWNER)  # 07.12: KGM 386 ₺
@@ -815,9 +835,18 @@ async def _search(controller, query):
     return await controller.handle_text(query, chat_id=_MANAGER_TA, telegram_user_id=_MANAGER_TA)
 
 
-async def test_search_shows_last_known_data_plate_wide_and_marks_nothing_seen(tmp_path):
+# Чья проверка 07.12 — источник последних известных данных: владельца блока
+# или другого владельца номера (у _OWNER_2 машины нет — своего блока в Поиске
+# у него нет). Поиск менеджера берёт их по всему номеру (правило #89).
+_HISTORY_OWNERS = pytest.mark.parametrize(
+    "history_owner", [_OWNER, _OWNER_2], ids=["block_owner_history", "other_owner_history"],
+)
+
+
+@_HISTORY_OWNERS
+async def test_search_shows_last_known_data_plate_wide_and_marks_nothing_seen(tmp_path, history_owner):
     repos = _Repos(tmp_path)
-    _seed_history(repos, _OWNER)
+    _seed_history(repos, history_owner)
     repos.garage.add_car(telegram_user_id=_OWNER, car_number=_PLATE)
     repos.runs.save(  # последняя проверка владельца (её показывает Поиск) — сайты не ответили
         _unified(_failed("avrasya"), _failed("kgm")), telegram_user_id=_OWNER, telegram_chat_id=_OWNER,
@@ -834,12 +863,13 @@ async def test_search_shows_last_known_data_plate_wide_and_marks_nothing_seen(tm
         texts.LAST_KNOWN_NOTE_LINE, _OLD_NOTE_NONE,
     ]
     assert "Итоговая сумма не определена" in lines and "Попытка проверки: 14.12.2026 13:00" in lines
-    assert _seen(repos.runs, _MANAGER_TA) == {} and _seen(repos.runs, _OWNER) == {}
+    assert all(_seen(repos.runs, user) == {} for user in (_MANAGER_TA, _OWNER, _OWNER_2))
 
 
-async def test_search_shows_last_known_gib_when_gib_failed_in_the_shown_run(tmp_path):
+@_HISTORY_OWNERS
+async def test_search_shows_last_known_gib_when_gib_failed_in_the_shown_run(tmp_path, history_owner):
     repos = _Repos(tmp_path)
-    _seed_gib_run(repos.runs, _PLATE, _OWNER, status=ProviderStatus.HAS_DEBT, amount=Decimal("2000.00"),
+    _seed_gib_run(repos.runs, _PLATE, history_owner, status=ProviderStatus.HAS_DEBT, amount=Decimal("2000.00"),
                   at=_REFRESH_AT)
     repos.garage.add_car(telegram_user_id=_OWNER, car_number=_PLATE)
     at = datetime(2026, 12, 13, 18, 0, tzinfo=timezone.utc)
@@ -854,7 +884,7 @@ async def test_search_shows_last_known_gib_when_gib_failed_in_the_shown_run(tmp_
     gib = lines.index(f"{_GIB} — {_UNAVAILABLE}: исчерпан суточный лимит проверок GİB")
     assert lines[gib + 1] == "⚠️ GİB: последняя известная задолженность 2 000 ₺, проверка 07.12.2026"
     assert "Итоговая сумма может быть неполной" in lines and "Проверено: 13.12.2026 21:00" in lines
-    assert _seen(repos.runs, _MANAGER_TA) == {}
+    assert all(_seen(repos.runs, user) == {} for user in (_MANAGER_TA, _OWNER, _OWNER_2))
 
 
 # ---- Справка (A6) ----
@@ -862,9 +892,11 @@ async def test_search_shows_last_known_gib_when_gib_failed_in_the_shown_run(tmp_
 def test_help_texts_describe_the_manual_and_the_scheduled_check_truthfully():
     assert "включить регулярный мониторинг (раз в день, 21:00 по времени Турции)." in texts.WELCOME_TEXT
     assert "дважды" not in texts.WELCOME_TEXT
-    for text in (texts.HELP_TERMS_TEXT, texts.HELP_GIB_TEXT, texts.HELP_AVRASYA_TEXT):
+    for text in (texts.WELCOME_TEXT, texts.HELP_TERMS_TEXT, texts.HELP_GIB_TEXT, texts.HELP_AVRASYA_TEXT):
         assert "Проверить сейчас" in text and "Avrasya Tüneli и KGM" in text
         assert "GİB" in text and "автоматически раз в день" in text and "мониторинг" in text
+    assert "ОДНИМ действием" not in texts.WELCOME_TEXT
+    assert "_" not in texts.WELCOME_TEXT and "*" not in texts.WELCOME_TEXT  # разметка Telethon
     assert "проверит штрафы GİB, Avrasya Tüneli и KGM" not in texts.HELP_GIB_TEXT
     assert "Бот проверяет GİB, Avrasya Tüneli и KGM ОДНИМ действием" not in texts.HELP_TERMS_TEXT
     assert "мгновенная проверка" not in texts.HELP_AVRASYA_TEXT
