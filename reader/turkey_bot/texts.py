@@ -1755,6 +1755,13 @@ CLIENT_TELEGRAM_ERROR_TEXTS = {
     ),
 }
 CLIENT_DATA_INPUT_EXPIRED_TEXT = "⌛ Ввод истёк — откройте «👤 Данные клиента» ещё раз."
+# Текст пришёл, когда ввод уже закрыт другой кнопкой или истёк (см.
+# ConversationController.handle_text): ни имя, ни логин, ни новая машина.
+CLIENT_DATA_INPUT_CLOSED_TEXT = "\n".join([
+    "⚠️ Ввод данных клиента закрыт — текст не сохранён и автомобиль не добавлен.",
+    "Имя или Telegram: откройте «👤 Данные клиента» и нажмите «✏️ Изменить имя» или «🔗 Указать Telegram».",
+    "Добавить автомобиль: «➕ Добавить авто» или отправьте номер ещё раз.",
+])
 CLIENT_DATA_INPUT_CANCELLED_TEXT = "Ввод отменён."
 CLIENT_DATA_NO_LINK_LINE = "🔒 Привязки к боту нет — клиент не видит автомобиль и не получает уведомления."
 CLIENT_INVITE_REPLACING_TEXT = "Текущий клиент остаётся привязанным, пока новый не подтвердит привязку."
@@ -1788,14 +1795,22 @@ def format_client_telegram_saved(username: str) -> str:
 
 def format_client_data_screen(
     plate: str, *, display_name: str | None, contact: str | None, link_lines: list[str],
+    contact_linked: bool = False,
 ) -> str:
     """Экран «👤 Данные клиента»: имя и Telegram-контакт, которые ввёл
     менеджер (только показ), и строки привязки к боту (подтверждённая
     привязка, приглашение — см. ConversationController._client_link_screen).
-    Имя экранируется для Telegram markdown; контакт — только настоящий логин."""
+    contact_linked — контакт и есть аккаунт с подтверждённой привязкой (иначе
+    «привязка не подтверждена»). Имя экранируется для Telegram markdown;
+    контакт — только настоящий логин."""
     name = escape_telethon_markdown(display_name) if display_name else "не указано"
     safe_contact = safe_telegram_username(contact)
-    telegram = f"@{safe_contact} — контакт, привязка не подтверждена" if safe_contact else "не указан"
+    if not safe_contact:
+        telegram = "не указан"
+    elif contact_linked:
+        telegram = f"@{safe_contact} — контакт, совпадает с подтверждённой привязкой"
+    else:
+        telegram = f"@{safe_contact} — контакт, привязка не подтверждена"
     return "\n".join([
         f"👤 Данные клиента — 🚗 {format_plate_for_telegram(plate)}",
         "",
@@ -1831,6 +1846,11 @@ def format_client_invite_contact_known(username: str) -> str:
 
 def format_client_invite_contact_unknown(username: str) -> str:
     return f"@{username} ещё не писал этому боту — отправьте ему ссылку-приглашение."
+
+
+def format_client_invite_contact_pending(username: str, *, expires_at: datetime) -> str:
+    """Запрос этому аккаунту уже ждёт подтверждения — второй не отправляется."""
+    return f"⏳ Запрос @{username} уже отправлен — ждёт подтверждения до {_link_moment(expires_at)}."
 
 
 def format_client_invite_request_label(username: str) -> str:

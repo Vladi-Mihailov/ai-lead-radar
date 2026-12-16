@@ -89,6 +89,12 @@ _CLIENT_DATA_STEPS = frozenset({
 })
 # Ввод «👤 Данных клиента» живёт 15 минут (по updated_at состояния диалога).
 _CLIENT_DATA_STEP_TTL = timedelta(minutes=15)
+# Метка закрытого ввода «👤 Данных клиента» (другая кнопка или 15 минут; payload
+# тот же): следующий текст — набранный в старую подсказку имя или логин — не
+# сохраняется и не становится машиной, а получает подсказку (один раз, пока
+# метке не больше 15 минут). Не входит в _CLIENT_DATA_STEPS: к машине не
+# применяется.
+_STEP_CLIENT_DATA_CLOSED = "client_data_closed"
 # Кнопки главного меню: любая закрывает незавершённый ввод «👤 Данных клиента».
 _MAIN_MENU_LABELS = frozenset({
     texts.ADD_CAR_LABEL, texts.MY_CARS_LABEL, texts.CHECK_NOW_LABEL, texts.STATISTICS_LABEL,
@@ -367,11 +373,17 @@ class ConversationController:
     def drop_client_data_step(self, chat_id: int) -> None:
         """Любая другая кнопка (inline или главного меню) закрывает ввод имени/
         Telegram «👤 Данных клиента»: текст, набранный потом, не должен попасть
-        к машине, которую менеджер уже покинул. Другие шаги не трогаются;
-        ✏️/🔗 открывают ввод заново."""
+        к машине, которую менеджер уже покинул, и не должен стать новой машиной
+        (шаг заменяется меткой закрытого ввода, см. handle_text). Другие шаги
+        не трогаются; ✏️/🔗 открывают ввод заново."""
         state = self._states.get(chat_id)
         if state is not None and state.step in _CLIENT_DATA_STEPS:
-            self._states.clear(chat_id)
+            self._close_client_data_input(chat_id, state)
+
+    def _close_client_data_input(self, chat_id: int, state: ConversationState) -> None:
+        self._states.set(
+            chat_id, telegram_user_id=state.telegram_user_id, step=_STEP_CLIENT_DATA_CLOSED, payload=state.payload,
+        )
 
     def is_admin(self, telegram_user_id: int) -> bool:
         """Администратор бота — «🔗 Привязки без менеджера» (только если
@@ -478,6 +490,15 @@ class ConversationController:
                 stripped, state, chat_id=chat_id, telegram_user_id=telegram_user_id,
             )
 
+        if state is not None and state.step == _STEP_CLIENT_DATA_CLOSED:
+            # Ввод «👤 Данных клиента» закрыт другой кнопкой или истёк, а текст
+            # набран в его старую подсказку: имя «Ahmet 007» или логин
+            # «Client007» не сохраняются и не становятся машиной. Подсказка —
+            # один раз; метка старше 15 минут ничего не перехватывает.
+            self._states.clear(chat_id)
+            if not self._client_data_step_expired(state):
+                return BotReply(text=texts.CLIENT_DATA_INPUT_CLOSED_TEXT, show_main_menu=True)
+
         # Голый ввод номера БЕЗ предварительного нажатия "➕ Добавить авто"
         # (см. design report: тот же принцип "bare plate still works",
         # что и в старом UX) — трактуется как то же "добавить автомобиль".
@@ -490,7 +511,9 @@ class ConversationController:
         self._states.clear(chat_id)
         if state is None:
             return BotReply(text=texts.NOTHING_TO_CANCEL_TEXT, show_main_menu=True)
-        if state.step in _CLIENT_DATA_STEPS:
+        if state.step in _CLIENT_DATA_STEPS or state.step == _STEP_CLIENT_DATA_CLOSED:
+            # «❌ Отмена» под подсказкой ввода — и после того, как другая
+            # кнопка этот ввод уже закрыла.
             return self._client_data_cancelled(
                 state, telegram_user_id=telegram_user_id if telegram_user_id is not None else state.telegram_user_id,
             )
@@ -1042,8 +1065,19 @@ class ConversationController:
             link_lines.append(texts.CLIENT_DATA_NO_LINK_LINE)
         display_name = self._garage.get_client_display_name(car.id)
         contact = self._garage.get_client_telegram_username(car.id)
+        # Контакт — тот самый аккаунт, что подтвердил привязку (поиск среди
+        # пользователей бота — тот же, без учёта регистра, что и у «📨 Отправить
+        # запрос»): строка контакта не называет привязку неподтверждённой.
+        # Ожидающий запрос, истёкшее приглашение, чужой или неизвестный боту
+        # логин — по-прежнему «привязка не подтверждена».
+        saved_contact = self._saved_contact(car)
+        contact_linked = (
+            active is not None and saved_contact is not None
+            and self._client_links.find_user_id_by_username(saved_contact) == active.client_telegram_user_id
+        )
         text = texts.format_client_data_screen(
             car.car_number, display_name=display_name, contact=contact, link_lines=link_lines,
+            contact_linked=contact_linked,
         )
         if notice:
             text = f"{notice}\n\n{text}"
@@ -1064,8 +1098,10 @@ class ConversationController:
         """«📨 Пригласить клиента». Сохранённый контакт ищется среди
         пользователей бота в момент показа: запрос можно отправить только тому,
         кто уже писал боту (не владельцу машины и не уже привязанному клиенту).
-        Есть подтверждённая привязка — режим замены."""
-        active, pending_state, _pending = self._client_link_state(car)
+        Этому же аккаунту запрос уже отправлен и ждёт подтверждения — кнопки
+        нет (второй запрос отменил бы первый и пришёл бы клиенту ещё раз);
+        истёк — кнопка снова есть. Есть подтверждённая привязка — режим замены."""
+        active, pending_state, pending = self._client_link_state(car)
         contact = self._saved_contact(car)
         contact_line = None
         request_username = None
@@ -1076,8 +1112,11 @@ class ConversationController:
             elif client_id != car.telegram_user_id and (
                 active is None or active.client_telegram_user_id != client_id
             ):
-                contact_line = texts.format_client_invite_contact_known(contact)
-                request_username = contact
+                if self._request_pending_for(pending_state, pending, client_id):
+                    contact_line = texts.format_client_invite_contact_pending(contact, expires_at=pending.expires_at)
+                else:
+                    contact_line = texts.format_client_invite_contact_known(contact)
+                    request_username = contact
         return BotReply(
             text=texts.format_client_invite_screen(
                 car.car_number, contact_line=contact_line, replacing=active is not None,
@@ -1085,13 +1124,24 @@ class ConversationController:
             client_invite_screen=(car.id, page, request_username, pending_state != "none"),
         )
 
+    @staticmethod
+    def _request_pending_for(pending_state: str, pending, client_id: int) -> bool:
+        """Этому аккаунту уже отправлен запрос (или он открыл ссылку-
+        приглашение), и подтверждение ещё не истекло."""
+        return pending_state == "pending_user" and pending.invited_user_id == client_id
+
     def _request_saved_contact(self, car: TurkeyUserCar, page: int, *, telegram_user_id: int) -> BotReply:
         """«📨 Отправить запрос @…»: контакт заново читается из БД и заново
         ищется среди пользователей бота (кнопка могла устареть); не нашёлся —
-        снова экран приглашения со строкой «ещё не писал этому боту»."""
+        снова экран приглашения со строкой «ещё не писал этому боту». Запрос
+        этому же аккаунту уже ждёт подтверждения (старая кнопка, повторное
+        нажатие) — ничего не отправляется: экран приглашения с этой строкой."""
         contact = self._saved_contact(car)
         client_id = self._client_links.find_user_id_by_username(contact) if contact is not None else None
         if client_id is None:
+            return self._client_invite_screen(car, page)
+        _active, pending_state, pending = self._client_link_state(car)
+        if self._request_pending_for(pending_state, pending, client_id):
             return self._client_invite_screen(car, page)
         return self._request_client(car, page, client_id, method=METHOD_USERNAME, telegram_user_id=telegram_user_id)
 
@@ -1118,7 +1168,13 @@ class ConversationController:
             return None
 
         if action == "screen":
-            self._states.clear(chat_id)
+            # Прочие шаги экран сбрасывает, как и раньше, а ввод «👤 Данных
+            # клиента» закрывает меткой и её не стирает: текст, набранный в
+            # старую подсказку после «⬅️ Назад», не станет машиной.
+            self.drop_client_data_step(chat_id)
+            state = self._states.get(chat_id)
+            if state is not None and state.step != _STEP_CLIENT_DATA_CLOSED:
+                self._states.clear(chat_id)
             return self._client_link_screen(car, page)
         if action in ("invite_screen", "replace"):
             # replace — старая «🔄 Заменить привязку»: тот же экран приглашения.
@@ -1229,10 +1285,11 @@ class ConversationController:
         self, raw_text: str, state: ConversationState, *, chat_id: int, telegram_user_id: int,
     ) -> BotReply:
         """Текст на шаге ввода имени/Telegram «👤 Данных клиента». Шаг старше
-        15 минут закрывается без применения текста (и без добавления машины).
-        Права и машина перепроверяются на каждом вводе."""
+        15 минут закрывается без применения текста (и без добавления машины);
+        вместо него — метка закрытого ввода, так что и повторённый текст не
+        станет машиной. Права и машина перепроверяются на каждом вводе."""
         if self._client_data_step_expired(state):
-            self._states.clear(chat_id)
+            self._close_client_data_input(chat_id, state)
             return BotReply(text=texts.CLIENT_DATA_INPUT_EXPIRED_TEXT, show_main_menu=True)
         car_id, page = self._client_data_payload(state)
         car = self._link_anchor(car_id) if car_id is not None else None

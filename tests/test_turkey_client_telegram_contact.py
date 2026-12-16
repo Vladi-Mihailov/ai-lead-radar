@@ -33,12 +33,16 @@ from reader.turkey_bot.keyboards import (
 from reader.turkey_bot.unified.models import ProviderStatus
 from reader.turkey_bot.user_cars_repository import TurkeyUserCarsRepository
 from reader.turkey_bot.validation import looks_like_telegram_login, normalize_client_telegram_username
-from tests.test_turkey_client_linking import _CLIENT, _MANAGER, _PLATE, _T0, _Fixture, _result
+from tests.test_turkey_client_linking import _CLIENT, _MANAGER, _OTHER, _PLATE, _T0, _Fixture, _result
 from tests.test_turkey_orphan_links import _FORMER, _MANAGER2, _Fx
 
 _PLATE_MD = texts.format_plate_for_telegram(_PLATE)
 _OTHER_PLATE = "06XYZ99"
 _GHOST = "ghost_client"  # логин, который ни разу не писал этому боту
+# Шаги, на которых текст применяется к машине (имя, Telegram, старый ввод @username).
+_INPUT_STEPS = frozenset({"awaiting_client_name", "awaiting_client_telegram", "awaiting_link_username"})
+# Ввод закрыт другой кнопкой или истёк: следующий текст — подсказка, не машина.
+_CLOSED = "client_data_closed"
 
 
 @pytest.fixture
@@ -107,6 +111,10 @@ async def _set_name(fx, car, raw):
 async def _set_telegram(fx, car, raw):
     assert fx.action("telegram", car).show_cancel_button
     return await _type(fx, raw)
+
+
+def _plates(fx, user=_MANAGER):
+    return sorted(car.car_number for car in fx.garage.list_cars(user))
 
 
 # ---- Проверка логина (B2) ----
@@ -441,15 +449,49 @@ async def test_request_to_a_known_contact_then_confirmation_shows_the_link(fx):
     assert (pending.client_link_screen.invite_pending, pending.client_link_screen.link_active) == (True, False)
     assert texts.CLIENT_DATA_NO_LINK_LINE not in pending.text
     assert "❌ Отменить приглашение" in _flat_labels(_buttons(pending))
+    # Запрос этому же аккаунту ещё ждёт ответа — привязка не подтверждена.
+    assert pending.text.splitlines()[-2:] == [
+        "🔗 Telegram: @Client_One — контакт, привязка не подтверждена",
+        "⏳ Ждёт подтверждения: Client (@client_one) · до 23.11 21:00",
+    ]
 
     assert fx.answer(request.confirm_link_id).car_card is not None
     linked = fx.action("screen", car)
+    # Контакт — тот самый аккаунт, что подтвердил привязку (регистр логина не
+    # важен): экран не называет её неподтверждённой.
     assert linked.text.splitlines()[-2:] == [
-        "🔗 Telegram: @Client_One — контакт, привязка не подтверждена",
+        "🔗 Telegram: @Client_One — контакт, совпадает с подтверждённой привязкой",
         "✅ Привязка к боту: @client_one · привязан 20.11.2026",
     ]
     assert (linked.client_link_screen.invite_pending, linked.client_link_screen.link_active) == (False, True)
     assert fx.links.active_for_anchor(_MANAGER, _PLATE).client_telegram_user_id == _CLIENT
+
+
+@pytest.mark.parametrize("contact", [_GHOST, "client_two", "manager_x"])
+async def test_a_contact_that_is_not_the_linked_account_stays_unconfirmed(fx, contact):
+    """Привязан client_one, а контакт — логин, которого бот не знает, другой
+    пользователь бота или владелец машины: «привязка не подтверждена»."""
+    car, _ = await fx.manager_car()
+    await fx.link_client(car)
+    fx.garage.set_client_telegram_username(car.id, contact)
+    screen = fx.action("screen", car)
+    assert screen.text.splitlines()[-2:] == [
+        f"🔗 Telegram: @{contact} — контакт, привязка не подтверждена",
+        "✅ Привязка к боту: @client_one · привязан 20.11.2026",
+    ]
+
+
+async def test_a_pending_replacement_request_to_the_contact_stays_unconfirmed(fx):
+    car, _ = await fx.manager_car()
+    await fx.link_client(car)
+    await _set_telegram(fx, car, "@client_two")
+    assert [message.chat_id for message in fx.action("request", car).outgoing_messages] == [_OTHER]
+    screen = fx.action("screen", car)
+    assert screen.text.splitlines()[-3:] == [
+        "🔗 Telegram: @client_two — контакт, привязка не подтверждена",
+        "✅ Привязка к боту: @client_one · привязан 20.11.2026",
+        "⏳ Ждёт подтверждения: Other (@client_two) · до 23.11 21:00",
+    ]
 
 
 async def test_request_button_rechecks_the_saved_contact(fx):
@@ -482,6 +524,69 @@ async def test_invite_screen_offers_no_request_to_the_owner_or_the_current_clien
     assert replacing.text.splitlines()[-1] == "Текущий клиент остаётся привязанным, пока новый не подтвердит привязку."
     assert fx.action("request", car).outgoing_messages == ()
     assert fx.links.pending_for_anchor(_MANAGER, _PLATE) is None
+
+
+async def test_no_second_request_while_one_to_the_same_contact_is_pending(fx):
+    """Второй запрос отменил бы первый, а клиент получил бы то же сообщение
+    ещё раз (✅ под первым — «недействительно»): кнопки нет, нажатие старой
+    ничего не отправляет."""
+    car, _ = await fx.manager_car()
+    await _set_telegram(fx, car, "@client_one")
+    first = fx.action("request", car)
+    assert [message.chat_id for message in first.outgoing_messages] == [_CLIENT]
+
+    invite = fx.action("invite_screen", car)
+    assert invite.client_invite_screen == (car.id, 0, None, True)  # без «📨 Отправить запрос»
+    assert invite.text.splitlines()[-1] == "⏳ Запрос @client_one уже отправлен — ждёт подтверждения до 23.11 21:00."
+    assert not any(label.startswith("📨 Отправить запрос") for label in _flat_labels(_buttons(invite)))
+
+    again = fx.action("request", car)  # старая кнопка «📨 Отправить запрос @client_one»
+    assert again.outgoing_messages == () and again.client_invite_screen == (car.id, 0, None, True)
+    assert _rows(fx, "SELECT status FROM turkey_client_links") == [("pending",)]
+
+    assert fx.answer(first.outgoing_messages[0].confirm_link_id).car_card is not None  # первый запрос действует
+    assert fx.links.active_for_anchor(_MANAGER, _PLATE).client_telegram_user_id == _CLIENT
+
+
+async def test_no_request_to_a_contact_who_already_opened_the_invite_link(fx):
+    car, _ = await fx.manager_car()
+    fx.garage.set_client_telegram_username(car.id, "client_one")
+    token, _ = await fx.invite_token(car)
+    opened = await fx.controller.handle_text(f"/start trlink_{token}", chat_id=_CLIENT, telegram_user_id=_CLIENT)
+    assert opened.client_link_confirm_id is not None  # у клиента уже есть ✅ / ❌
+    assert fx.action("invite_screen", car).client_invite_screen == (car.id, 0, None, True)
+    assert fx.action("request", car).outgoing_messages == ()
+    assert fx.answer(opened.client_link_confirm_id).car_card is not None
+
+
+async def test_after_a_pending_request_expires_the_button_sends_exactly_one_new_request(fx):
+    car, _ = await fx.manager_car()
+    await _set_telegram(fx, car, "@client_one")
+    fx.action("request", car)
+    fx.now = _T0 + timedelta(hours=73)
+    invite = fx.action("invite_screen", car)
+    assert invite.client_invite_screen == (car.id, 0, "client_one", True)
+    assert invite.text.splitlines()[-1] == texts.format_client_invite_contact_known("client_one")
+    resent = fx.action("request", car)
+    assert [message.chat_id for message in resent.outgoing_messages] == [_CLIENT]
+    assert _rows(fx, "SELECT status FROM turkey_client_links ORDER BY id") == [("cancelled",), ("pending",)]
+    assert fx.action("request", car).outgoing_messages == ()  # новый запрос снова ждёт — третьего нет
+
+
+async def test_pressing_the_old_request_button_again_sends_the_client_nothing(fx):
+    car, _ = await fx.manager_car()
+    fx.garage.set_client_telegram_username(car.id, "client_one")
+    bot = _Bot(fx)
+    invite = await bot.press(encode_client_link_callback("invite_screen", car.id, 0))
+    request_button = invite.calls[1][2][0][0]
+    assert request_button.text == "📨 Отправить запрос @client_one"
+    await bot.press(request_button.data)
+    assert len(bot.client.sent) == 1
+    again = await bot.press(request_button.data)  # та же кнопка на том же сообщении
+    assert again.kinds() == ["answer", "edit"]
+    assert again.calls[1][1].splitlines()[-1].startswith("⏳ Запрос @client_one уже отправлен")
+    assert len(bot.client.sent) == 1
+    assert _rows(fx, "SELECT status FROM turkey_client_links") == [("pending",)]
 
 
 async def test_old_username_and_replace_buttons_are_safe(fx):
@@ -531,19 +636,62 @@ async def test_client_data_step_expires_after_15_minutes(fx):
     _age_step(fx, 20)
     reply = await _type(fx, _OTHER_PLATE)  # похоже на номер — машина тоже не добавляется
     assert reply.text == "⌛ Ввод истёк — откройте «👤 Данные клиента» ещё раз." and reply.show_main_menu
-    assert _step(fx) is None and fx.garage.get_client_display_name(car.id) is None
+    assert _step(fx) not in _INPUT_STEPS and fx.garage.get_client_display_name(car.id) is None
     assert fx.garage.get_owned_car_by_number(_MANAGER, _OTHER_PLATE) is None
+    # Тот же текст ещё раз — подсказка, а не новая машина.
+    again = await _type(fx, _OTHER_PLATE)
+    assert again.text == texts.CLIENT_DATA_INPUT_CLOSED_TEXT and again.show_main_menu
+    assert _plates(fx) == [_PLATE] and fx.garage.get_client_display_name(car.id) is None
+
+    fx.action("telegram", car)
+    _age_step(fx, 16)
+    reply = await _type(fx, "ivanov")
+    assert reply.text == texts.CLIENT_DATA_INPUT_EXPIRED_TEXT and reply.outgoing_messages == ()
+    assert fx.garage.get_client_telegram_username(car.id) is None
+    again = await _type(fx, "ivanov")  # логин без «@» ещё раз — не машина IVANOV
+    assert again.text == texts.CLIENT_DATA_INPUT_CLOSED_TEXT and again.outgoing_messages == ()
+    assert _plates(fx) == [_PLATE] and fx.garage.get_client_telegram_username(car.id) is None
+    assert _rows(fx, "SELECT COUNT(*) FROM turkey_client_links") == [(0,)]
+    # Подсказка — один раз: номер после неё добавляет машину, как обычно.
+    added = await _type(fx, _OTHER_PLATE)
+    assert added.text == texts.CAR_ADDED_TEMPLATE.format(plate=_OTHER_PLATE)
+    assert _plates(fx) == sorted([_PLATE, _OTHER_PLATE]) and _step(fx) is None
 
     fx.action("telegram", car)
     _age_step(fx, 16)
     reply = await _type(fx, "@client_one")
     assert reply.text == texts.CLIENT_DATA_INPUT_EXPIRED_TEXT and reply.outgoing_messages == ()
     assert fx.garage.get_client_telegram_username(car.id) is None
+    # ➕ сразу после истёкшего ввода — обычное добавление машины.
+    assert (await _type(fx, texts.ADD_CAR_LABEL)).text == texts.ASK_PLATE_FOR_NEW_CAR_TEXT
+    added = await _type(fx, "34XYZ77")
+    assert added.text == texts.CAR_ADDED_TEMPLATE.format(plate="34XYZ77")
+    assert _plates(fx) == sorted([_PLATE, _OTHER_PLATE, "34XYZ77"])
 
     fx.action("name", car)
     _age_step(fx, 10)  # 10 минут — ещё действует
     assert (await _type(fx, "Иван Иванов")).client_link_screen is not None
     assert fx.garage.get_client_display_name(car.id) == "Иван Иванов"
+
+
+async def test_a_closed_input_older_than_15_minutes_does_not_block_adding_a_car(fx):
+    car, _ = await fx.manager_car()
+    fx.action("telegram", car)
+    fx.controller.drop_client_data_step(_MANAGER)  # другая кнопка закрыла ввод
+    assert _step(fx) == _CLOSED
+    _age_step(fx, 16)
+    added = await _type(fx, _OTHER_PLATE)
+    assert added.text == texts.CAR_ADDED_TEMPLATE.format(plate=_OTHER_PLATE) and _step(fx) is None
+
+    fx.action("name", car)
+    _age_step(fx, 20)
+    assert (await _type(fx, "Ali Veli")).text == texts.CLIENT_DATA_INPUT_EXPIRED_TEXT
+    assert _step(fx) == _CLOSED
+    _age_step(fx, 16)  # метка истёкшего ввода тоже живёт 15 минут
+    added = await _type(fx, "34XYZ77")
+    assert added.text == texts.CAR_ADDED_TEMPLATE.format(plate="34XYZ77")
+    assert _plates(fx) == sorted([_PLATE, _OTHER_PLATE, "34XYZ77"])
+    assert fx.garage.get_client_display_name(car.id) is None and fx.garage.get_client_telegram_username(car.id) is None
 
 
 # ---- Обработчики Telegram: навигация закрывает ввод (S1, S2) ----
@@ -623,7 +771,7 @@ class _Bot:
         return event
 
 
-async def _leave(bot, how, other_car):
+async def _leave(bot, how, car, other_car):
     if how == "menu":
         return await bot.say(texts.MY_CARS_LABEL)
     if how == "other_car":
@@ -634,42 +782,99 @@ async def _leave(bot, how, other_car):
         return await bot.press(encode_manager_cars_page_callback(0))
     if how == "help":
         return await bot.press(HELP_BACK_TO_MAIN_CALLBACK_DATA)
+    if how == "invite_screen":  # «📨 Пригласить клиента» той же машины (к нему ведёт подсказка Telegram)
+        return await bot.press(encode_client_link_callback("invite_screen", car.id, 0))
+    if how == "invite_back":  # оттуда «⬅️ Назад» к «👤 Данные клиента» той же машины
+        await bot.press(encode_client_link_callback("invite_screen", car.id, 0))
+        return await bot.press(encode_client_link_callback("screen", car.id, 0))
+    if how == "screen_cancel":  # «❌ Отмена» экрана «👤 Данные клиента» — к деталям машины
+        return await bot.press(encode_manager_car_open_callback(car.id, 0))
     return await bot.press(b"stale-button")
 
 
-_LEAVE = ("menu", "other_car", "other_client_data", "cars_page", "help", "stale")
+_LEAVE = (
+    "menu", "other_car", "other_client_data", "cars_page", "help", "stale", "invite_screen", "invite_back",
+    "screen_cancel",
+)
 
 
+@pytest.mark.parametrize("typed", ["Иван Иванов", "Ahmet 007", "Ali Veli"])
 @pytest.mark.parametrize("how", _LEAVE)
-async def test_name_step_does_not_survive_navigation(fx, how):
-    """S1: ✏️ у машины A, потом другое место бота, потом текст — к A не попадает."""
+async def test_name_step_does_not_survive_navigation(fx, how, typed):
+    """S1: ✏️ у машины A, потом другое место бота, потом текст — к A не
+    попадает и новой машиной не становится («Ahmet 007» — пример из подсказки,
+    «Ali Veli» — тоже похож на номер)."""
     car, _ = await fx.manager_car()
     other = fx.garage.add_car(telegram_user_id=_MANAGER, car_number=_OTHER_PLATE)
     bot = _Bot(fx)
     await bot.press(encode_client_link_callback("name", car.id, 0))
     assert _step(fx) == "awaiting_client_name"
-    await _leave(bot, how, other)
-    assert _step(fx) is None
-    typed = await bot.say("Иван Иванов")
+    await _leave(bot, how, car, other)
+    assert _step(fx) not in _INPUT_STEPS  # ввод закрыт
+    typed_event = await bot.say(typed)
+    assert typed_event.texts() == [texts.CLIENT_DATA_INPUT_CLOSED_TEXT]
     assert fx.garage.get_client_display_name(car.id) is None and fx.garage.get_client_display_name(other.id) is None
-    assert not any(text.startswith(texts.CLIENT_NAME_SAVED_TEXT) for text in typed.texts())
+    assert _plates(fx) == sorted([_PLATE, _OTHER_PLATE])
+    assert bot.client.sent == [] and _rows(fx, "SELECT COUNT(*) FROM turkey_client_links") == [(0,)]
 
 
+@pytest.mark.parametrize("typed", ["@client_one", "ivanov", "Client007"])
 @pytest.mark.parametrize("how", _LEAVE)
-async def test_telegram_step_does_not_survive_navigation(fx, how):
+async def test_telegram_step_does_not_survive_navigation(fx, how, typed):
     """S2: 🔗 у машины A, потом другое место бота, потом логин — ничего не
-    сохранено и никому ничего не отправлено."""
+    сохранено, никому ничего не отправлено, и логин без «@» не стал машиной."""
     car, _ = await fx.manager_car()
     other = fx.garage.add_car(telegram_user_id=_MANAGER, car_number=_OTHER_PLATE)
     bot = _Bot(fx)
     await bot.press(encode_client_link_callback("telegram", car.id, 0))
     assert _step(fx) == "awaiting_client_telegram"
-    await _leave(bot, how, other)
-    assert _step(fx) is None
-    await bot.say("@client_one")
+    await _leave(bot, how, car, other)
+    assert _step(fx) not in _INPUT_STEPS  # ввод закрыт
+    typed_event = await bot.say(typed)
+    assert typed_event.texts() == [texts.CLIENT_DATA_INPUT_CLOSED_TEXT]
     assert fx.garage.get_client_telegram_username(car.id) is None
     assert fx.garage.get_client_telegram_username(other.id) is None
+    assert _plates(fx) == sorted([_PLATE, _OTHER_PLATE])
     assert bot.client.sent == [] and _rows(fx, "SELECT COUNT(*) FROM turkey_client_links") == [(0,)]
+
+
+async def test_after_the_closed_input_hint_a_plate_or_add_car_works_as_usual(fx):
+    car, _ = await fx.manager_car()
+    bot = _Bot(fx)
+    await bot.press(encode_client_link_callback("telegram", car.id, 0))
+    await bot.press(encode_client_link_callback("invite_screen", car.id, 0))
+    assert (await bot.say(_OTHER_PLATE)).texts() == [texts.CLIENT_DATA_INPUT_CLOSED_TEXT]
+    added = await bot.say(_OTHER_PLATE)  # номер ещё раз — машина добавлена
+    assert added.texts()[0] == texts.CAR_ADDED_TEMPLATE.format(plate=_OTHER_PLATE) and _step(fx) is None
+
+    await bot.press(encode_client_link_callback("name", car.id, 0))
+    await bot.say(texts.MY_CARS_LABEL)  # ввод закрыт
+    await bot.say(texts.ADD_CAR_LABEL)  # ➕ — сразу обычное добавление
+    assert _step(fx) == "awaiting_new_car_plate"
+    added = await bot.say("34XYZ77")
+    assert added.texts()[0] == texts.CAR_ADDED_TEMPLATE.format(plate="34XYZ77")
+    assert _plates(fx) == sorted([_PLATE, _OTHER_PLATE, "34XYZ77"])
+
+    await bot.press(encode_client_link_callback("name", car.id, 0))  # ✏️ снова — ввод работает
+    await bot.say(texts.MY_CARS_LABEL)
+    assert (await bot.say("Ahmet 007")).texts() == [texts.CLIENT_DATA_INPUT_CLOSED_TEXT]
+    await bot.press(encode_client_link_callback("name", car.id, 0))
+    saved = await bot.say("Ahmet 007")
+    assert saved.texts()[0].startswith(texts.CLIENT_NAME_SAVED_TEXT)
+    assert fx.garage.get_client_display_name(car.id) == "Ahmet 007" and _step(fx) is None
+    assert fx.garage.get_client_telegram_username(car.id) is None and bot.client.sent == []
+
+
+async def test_cancel_under_an_old_prompt_after_navigation_returns_to_the_screen(fx):
+    car, _ = await fx.manager_car()
+    bot = _Bot(fx)
+    await bot.press(encode_client_link_callback("name", car.id, 0))
+    await bot.press(encode_client_link_callback("invite_screen", car.id, 0))  # ввод закрыт
+    cancel = await bot.press(CANCEL_CALLBACK_DATA)  # «❌ Отмена» под старой подсказкой
+    assert cancel.kinds() == ["answer", "respond", "respond"]
+    assert cancel.calls[1][1].startswith(f"Ввод отменён.\n\n👤 Данные клиента — 🚗 {_PLATE_MD}\n")
+    assert cancel.calls[2][1] == texts.MAIN_MENU_TEXT
+    assert _step(fx) is None
 
 
 async def test_the_last_opened_input_wins(fx):
