@@ -292,7 +292,7 @@ class TurkeyClientLinkRepository:
           нового менеджера осталась выключенная строка этого номера) и история
           проверок номера прежнего владельца переходят новому — его точка
           отсчёта та же, старый долг не придёт ему как новый, проверка одна;
-        - иначе — только имя клиента на его машину, если там пусто;
+        - иначе — только имя и Telegram-контакт клиента на его машину, если там пусто;
         - владелец привязки меняется, точка отсчёта клиента — нет.
         False — что-то не сошлось (ничего не изменено)."""
         try:
@@ -346,6 +346,13 @@ class TurkeyClientLinkRepository:
                         "UPDATE turkey_bot_user_cars SET client_display_name = ("
                         "  SELECT client_display_name FROM turkey_bot_user_cars WHERE telegram_user_id = ? AND car_number = ?"
                         ") WHERE telegram_user_id = ? AND car_number = ? AND client_display_name IS NULL",
+                        (old_owner, plate, new_owner, plate),
+                    )
+                    cur.execute(
+                        "UPDATE turkey_bot_user_cars SET client_telegram_username = ("
+                        "  SELECT client_telegram_username FROM turkey_bot_user_cars"
+                        "  WHERE telegram_user_id = ? AND car_number = ?"
+                        ") WHERE telegram_user_id = ? AND car_number = ? AND client_telegram_username IS NULL",
                         (old_owner, plate, new_owner, plate),
                     )
                 relinked = cur.execute(

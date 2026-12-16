@@ -61,13 +61,15 @@ async def _set_name(fx, car, raw):
 async def test_card_with_a_name_and_without_telegram(fx):
     car, _ = await fx.manager_car()
     saved = await _set_name(fx, car, "Иван Иванов")
-    assert saved.text.splitlines()[:5] == [
+    assert saved.text.splitlines() == [
         texts.CLIENT_NAME_SAVED_TEXT, "",
-        f"🚗 Автомобиль: {texts.format_plate_for_telegram(_PLATE)}",
-        "👤 Клиент: Иван Иванов",
-        "🔗 Telegram: не привязан",
+        f"👤 Данные клиента — 🚗 {texts.format_plate_for_telegram(_PLATE)}", "",
+        "👤 Имя: Иван Иванов",
+        "🔗 Telegram: не указан",
+        texts.CLIENT_DATA_NO_LINK_LINE,
     ]
-    assert saved.client_link_screen[4] is True  # есть имя -> кнопка «🗑 Удалить имя»
+    assert saved.client_link_screen.has_name is True  # есть имя -> кнопка «🗑 Удалить имя»
+    assert saved.client_link_screen.has_contact is False
     detail = fx.controller.handle_manager_car_open(car.id, 0, telegram_user_id=_MANAGER)
     assert detail.text.splitlines()[-2:] == ["👤 Клиент: Иван Иванов", "🔗 Telegram: не привязан"]
 
@@ -105,9 +107,9 @@ async def test_manager_can_change_and_remove_the_name(fx):
     await _set_name(fx, car, "Александр-2")
     assert fx.garage.get_client_display_name(car.id) == "Александр-2"
     cleared = fx.action("name_clear", car)
-    assert cleared.text.startswith(texts.CLIENT_NAME_CLEARED_TEXT) and "👤 Клиент: не указан" in cleared.text
+    assert cleared.text.startswith(texts.CLIENT_NAME_CLEARED_TEXT) and "👤 Имя: не указано" in cleared.text
     assert fx.garage.get_client_display_name(car.id) is None
-    assert cleared.client_link_screen[4] is False
+    assert cleared.client_link_screen.has_name is False
 
 
 async def test_invalid_name_keeps_asking_and_saves_nothing(fx):
@@ -116,14 +118,14 @@ async def test_invalid_name_keeps_asking_and_saves_nothing(fx):
     assert reply.text == texts.CLIENT_NAME_ERROR_TEXTS["bad_chars"] and reply.show_cancel_button
     assert fx.garage.get_client_display_name(car.id) is None
     retry = await fx.controller.handle_text("Giorgi123", chat_id=_MANAGER, telegram_user_id=_MANAGER)
-    assert "👤 Клиент: Giorgi123" in retry.text
+    assert "👤 Имя: Giorgi123" in retry.text
 
 
 async def test_name_is_escaped_for_telegram_markdown(fx):
     car, _ = await fx.manager_car()
     fx.garage.set_client_display_name(car.id, "Ivan__Petrov")
     screen = fx.action("screen", car)
-    assert "👤 Клиент: Ivan__Petrov" not in screen.text  # разделитель курсива разбит
+    assert "👤 Имя: Ivan__Petrov" not in screen.text  # разделитель курсива разбит
     assert "Ivan" in screen.text and "Petrov" in screen.text
 
 
@@ -139,13 +141,13 @@ async def test_name_actions_are_manager_only(fx):
 
 
 def test_name_buttons_and_callbacks():
-    rows = client_link_screen_keyboard(5, 0, state="none", choosing=True, has_name=True)
+    rows = client_link_screen_keyboard(5, 0, has_name=True)
     labels = [button.text for row in rows for button in row]
     assert texts.CLIENT_NAME_EDIT_LABEL in labels and texts.CLIENT_NAME_CLEAR_LABEL in labels
     data = {button.text: button.data for row in rows for button in row}
     assert decode_client_link_callback(data[texts.CLIENT_NAME_EDIT_LABEL]) == ("name", 5, 0, None)
     assert decode_client_link_callback(data[texts.CLIENT_NAME_CLEAR_LABEL]) == ("name_clear", 5, 0, None)
-    rows = client_link_screen_keyboard(5, 0, state="none", choosing=True, has_name=False)
+    rows = client_link_screen_keyboard(5, 0, has_name=False)
     assert texts.CLIENT_NAME_CLEAR_LABEL not in [button.text for row in rows for button in row]
 
 
