@@ -122,6 +122,15 @@ class TurkeyMonitoringSubscriptionRepository:
         ).fetchone()
         return _row_to_subscription(row) if row else None
 
+    def has_active_for_plate(self, plate: str) -> bool:
+        """Есть ли у номера активная подписка любого пользователя (номер
+        входит в плановый проход GİB) — только чтение."""
+        row = self._conn.execute(
+            "SELECT 1 FROM turkey_monitoring_subscriptions WHERE plate = ? AND active = 1 LIMIT 1",
+            (plate,),
+        ).fetchone()
+        return row is not None
+
     def list_due(self, *, now: datetime) -> list[TurkeyMonitoringSubscription]:
         """Активные подписки, которым пора проверяться (next_check_at <=
         now ИЛИ ещё не назначено) — используется TurkeyMonitoringJob (см.

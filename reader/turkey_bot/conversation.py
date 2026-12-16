@@ -54,7 +54,7 @@ from reader.turkey_bot.monitoring.subscription_repository import (
 )
 from reader.turkey_bot.statistics_service import TurkeyStatisticsService
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService
-from reader.turkey_bot.unified.models import OverallStatus, ProviderStatus
+from reader.turkey_bot.unified.models import OverallStatus, ProviderStatus, UnifiedCheckResult, unchecked_sections
 from reader.turkey_bot.unified.run_repository import ProviderResultAt, TurkeyCheckRunRepository
 from reader.turkey_bot.user_cars_repository import TurkeyUserCarsRepository
 from reader.turkey_bot.validation import normalize_client_name, normalize_plate
@@ -96,6 +96,9 @@ _MANUAL_MAX_ATTEMPTS = 35
 # ручная проверка запрашивает только Avrasya и KGM, а GİB показывает по
 # последнему сохранённому результату.
 _PROVIDERS_WITHOUT_GIB = ("avrasya", "kgm")
+# Провайдеры, у которых при ошибке ручной проверки показывается их последний
+# успешный результат с датой (см. _last_known_for_failed).
+_LAST_KNOWN_PROVIDERS = ("avrasya", "kgm")
 
 # manager/trusted-operator "🚗 Мои автомобили" (см. задачу "Реализуем
 # manager/trusted 'Мои автомобили' для Turkey bot", референс — Georgian
@@ -155,7 +158,13 @@ class BotReply:
 
     check_now_confirmation_car_id — не None ТОЛЬКО сразу после успешного
     добавления нового автомобиля (см. keyboards.py::
-    add_car_confirmation_keyboard)."""
+    add_car_confirmation_keyboard).
+
+    offer_monitoring_car_id — кнопка «▶️ Включить мониторинг» (действие
+    offer_monitor_on, ответ — новым сообщением) под результатом «🔎
+    Проверить сейчас» и под «🚗 … добавлен»: только когда нажатие
+    действительно включит мониторинг этому пользователю (см.
+    ConversationController._gib_state_and_offer/_can_enable_monitoring)."""
 
     text: str
     show_cancel_button: bool = False
@@ -169,6 +178,7 @@ class BotReply:
     car_delete_confirm_car_id: int | None = None
     back_to_car_id: int | None = None
     check_now_confirmation_car_id: int | None = None
+    offer_monitoring_car_id: int | None = None
     cta_buttons: tuple[tuple[str, str], ...] | None = None
     help_keyboard: str | None = None
     show_georgian_bot_link: bool = False
@@ -462,9 +472,13 @@ class ConversationController:
         car = self._garage.add_car(telegram_user_id=telegram_user_id, car_number=plate)
 
         template = texts.CAR_ALREADY_EXISTS_TEMPLATE if already_existed else texts.CAR_ADDED_TEMPLATE
+        # WELCOME_TEXT обещает: бот предложит проверить автомобиль и включить
+        # мониторинг — «▶️», пока мониторинг этого пользователя выключен.
+        offer_monitoring = self._can_enable_monitoring(car, telegram_user_id=telegram_user_id)
         return BotReply(
             text=template.format(plate=plate),
             check_now_confirmation_car_id=car.id,
+            offer_monitoring_car_id=car.id if offer_monitoring else None,
             offer_client_link=self._client_links is not None and self._is_trusted(telegram_user_id),
         )
 
@@ -489,6 +503,18 @@ class ConversationController:
             return own_active, False
         link, linked_on = self._client_links.client_view(telegram_user_id=telegram_user_id, plate=car.car_number)
         return own_active or linked_on, link is not None
+
+    def _can_enable_monitoring(self, car: TurkeyUserCar, *, telegram_user_id: int) -> bool:
+        """«▶️ Включить мониторинг» действительно включит мониторинг этому
+        пользователю: сейчас он выключен, а привязанному клиенту кнопка
+        только снимает заглушку привязки — это включает уведомления, лишь
+        когда мониторинг менеджера включён (см. _enable_monitoring)."""
+        monitoring_active, linked = self._car_monitoring_state(car, telegram_user_id=telegram_user_id)
+        if monitoring_active:
+            return False
+        return not linked or self._client_links.any_anchor_monitoring_active(
+            telegram_user_id=telegram_user_id, plate=car.car_number,
+        )
 
     def handle_my_cars(self, *, chat_id: int, telegram_user_id: int) -> BotReply:
         self._states.clear(chat_id)
@@ -696,6 +722,8 @@ class ConversationController:
             return await self._run_manual_check(car, chat_id=chat_id, telegram_user_id=telegram_user_id)
         if action == "monitor_on":
             return self._enable_monitoring(car, chat_id=chat_id, telegram_user_id=telegram_user_id)
+        if action == "offer_monitor_on":
+            return self._enable_monitoring_from_offer(car, chat_id=chat_id, telegram_user_id=telegram_user_id)
         if action == "monitor_off":
             return self._disable_monitoring(car, telegram_user_id=telegram_user_id)
         if action == "history":
@@ -745,29 +773,95 @@ class ConversationController:
 
         saved_gib = None
         if self._gib_scheduled_only:
-            saved = self._saved_gib(car.car_number, telegram_user_id=telegram_user_id)
+            saved = self._saved_provider_result(car.car_number, "gib", telegram_user_id=telegram_user_id)
             if saved is not None:
                 result_id, saved_gib = saved
-                # Пользователь видит этот долг GİB — он входит в базу сравнения
-                # его мониторинга (как прежде результат его ручной проверки).
-                # Сбой записи отметки не должен оставить его без ответа.
-                try:
-                    self._runs.mark_seen(
-                        telegram_user_id=telegram_user_id, plate=car.car_number, provider="gib",
-                        provider_result_id=result_id,
-                    )
-                except Exception:
-                    logger.exception("Turkey manual check: не удалось отметить показанный результат GİB")
-        has_debt = result.overall_status == OverallStatus.HAS_DEBT or (
-            saved_gib is not None and saved_gib.result.status == ProviderStatus.HAS_DEBT
+                self._mark_shown(car.car_number, "gib", result_id, telegram_user_id=telegram_user_id)
+        last_known = self._last_known_for_failed(car, result, telegram_user_id=telegram_user_id)
+        gib_state, offer_monitoring = self._gib_state_and_offer(car, telegram_user_id=telegram_user_id)
+        has_debt = (
+            result.overall_status == OverallStatus.HAS_DEBT
+            or (saved_gib is not None and saved_gib.result.status == ProviderStatus.HAS_DEBT)
+            or any(known.result.status == ProviderStatus.HAS_DEBT for known in last_known.values())
         )
         cta = self._debt_cta_buttons() if has_debt else None
         return BotReply(
             text=texts.format_unified_check_result(
                 result, gib_not_requested=self._gib_scheduled_only, saved_gib=saved_gib,
+                gib_state=gib_state, next_pass=next_monitoring_slot(datetime.now(timezone.utc)),
+                last_known=last_known,
             ),
             cta_buttons=cta, show_main_menu=True, back_to_car_id=car.id,
+            offer_monitoring_car_id=car.id if offer_monitoring else None,
         )
+
+    def _mark_shown(self, plate: str, provider: str, result_id: int, *, telegram_user_id: int) -> None:
+        """Пользователь видит сохранённый результат провайдера (GİB или
+        последний успешный Avrasya/KGM) — он входит в базу сравнения его
+        мониторинга (как прежде результат его ручной проверки): первая
+        плановая проверка не пришлёт виденный долг как новый. Сбой записи
+        отметки не должен оставить его без ответа."""
+        try:
+            self._runs.mark_seen(
+                telegram_user_id=telegram_user_id, plate=plate, provider=provider, provider_result_id=result_id,
+            )
+        except Exception:
+            logger.exception("Turkey manual check: не удалось отметить показанный результат %s", provider)
+
+    def _last_known_for_failed(
+        self, car: TurkeyUserCar, result: UnifiedCheckResult, *, telegram_user_id: int,
+    ) -> dict[str, ProviderResultAt]:
+        """Avrasya/KGM, которые в ЭТОЙ проверке не ответили (ERROR; частичный
+        ответ KGM не в счёт — он показывает свои проверенные секции): их
+        последний успешный результат среди проверок, которые пользователь
+        вправе видеть (см. _visible_owner_ids), — с датой, как сохранённый
+        GİB. Текущая проверка уже сохранена, но её ERROR сюда не попадает
+        (только status != 'error'). Показанный результат — виденный."""
+        last_known: dict[str, ProviderResultAt] = {}
+        for provider in _LAST_KNOWN_PROVIDERS:
+            current = result.provider_result(provider)
+            if current is None or current.status != ProviderStatus.ERROR or unchecked_sections(current):
+                continue
+            saved = self._saved_provider_result(car.car_number, provider, telegram_user_id=telegram_user_id)
+            if saved is None:
+                continue
+            result_id, last_known[provider] = saved
+            self._mark_shown(car.car_number, provider, result_id, telegram_user_id=telegram_user_id)
+        return last_known
+
+    def _gib_state_and_offer(self, car: TurkeyUserCar, *, telegram_user_id: int) -> tuple[str, bool]:
+        """(состояние GİB для того, кто смотрит, — "on" | "off" | "anchor_off",
+        см. texts.format_unified_check_result; показать ли «▶️ Включить
+        мониторинг» под результатом). Только чтение подписок и привязок:
+        очередь GİB (turkey_gib_queue) не читается и не планируется — её
+        строки не означают, что номер под мониторингом.
+          - manager/trusted видит GİB номера целиком: "on" — включена своя
+            подписка или любая подписка номера;
+          - привязанный клиент: "on" — включён мониторинг менеджера (или своя
+            подписка), иначе "anchor_off" (в том числе trusted-клиент: его
+            ▶️ только снимает заглушку привязки, см. _enable_monitoring);
+          - остальные: "on" — своя подписка включена, иначе "off".
+        Кнопка — только если нажатие действительно включит мониторинг: своя
+        машина с "off" или клиент, чья привязка заглушена при включённом
+        мониторинге менеджера ("anchor_off" может включить только менеджер)."""
+        plate = car.car_number
+        subscription = self._subscriptions.get(telegram_user_id=telegram_user_id, plate=plate)
+        own_active = subscription is not None and subscription.active
+        link, receiving, anchor_on = None, False, False
+        if self._client_links is not None:
+            link, receiving = self._client_links.client_view(telegram_user_id=telegram_user_id, plate=plate)
+            if link is not None:
+                anchor_on = self._client_links.any_anchor_monitoring_active(
+                    telegram_user_id=telegram_user_id, plate=plate,
+                )
+        plate_wide_on = self._is_trusted(telegram_user_id) and self._subscriptions.has_active_for_plate(plate)
+        if own_active or anchor_on or plate_wide_on:
+            state = "on"
+        else:
+            state = "anchor_off" if link is not None else "off"
+        if link is None:
+            return state, state == "off"
+        return state, anchor_on and not own_active and not receiving
 
     def _visible_owner_ids(self, plate: str, *, telegram_user_id: int) -> tuple[int, ...] | None:
         """Чьи сохранённые проверки номера видит пользователь: свои и якорей
@@ -784,12 +878,14 @@ class ConversationController:
             )
         return tuple(owners)
 
-    def _saved_gib(self, plate: str, *, telegram_user_id: int) -> tuple[int, ProviderResultAt] | None:
-        """(id, результат) последнего сохранённого УСПЕШНОГО ответа GİB по
-        номеру среди проверок, которые пользователь вправе видеть (см.
-        _visible_owner_ids) — только чтение, без запроса к GİB."""
+    def _saved_provider_result(
+        self, plate: str, provider: str, *, telegram_user_id: int,
+    ) -> tuple[int, ProviderResultAt] | None:
+        """(id, результат) последнего сохранённого УСПЕШНОГО ответа провайдера
+        по номеру среди проверок, которые пользователь вправе видеть (см.
+        _visible_owner_ids) — только чтение, без запроса к провайдеру."""
         return self._runs.latest_successful_provider_result(
-            plate, "gib", telegram_user_ids=self._visible_owner_ids(plate, telegram_user_id=telegram_user_id),
+            plate, provider, telegram_user_ids=self._visible_owner_ids(plate, telegram_user_id=telegram_user_id),
         )
 
     def _enable_monitoring(
@@ -817,6 +913,23 @@ class ConversationController:
             plate=car.car_number, next_check_at=next_check_at,
         )
         return self._render_car_card(car, telegram_user_id=telegram_user_id)
+
+    def _enable_monitoring_from_offer(
+        self, car: TurkeyUserCar, *, chat_id: int, telegram_user_id: int,
+    ) -> BotReply:
+        """«▶️ Включить мониторинг» под результатом «🔎 Проверить сейчас» или
+        под «🚗 … добавлен»: тот же _enable_monitoring (одна подписка на
+        пользователя и номер — UNIQUE(user, plate); привязанному клиенту —
+        только снятие заглушки; повторное нажатие ничего не дублирует), но
+        ответ — НОВЫМ сообщением (см. handlers.py), чтобы результат проверки
+        остался на экране: квитанция + карточка автомобиля. Квитанция — только
+        если мониторинг теперь действительно включён (устаревшая кнопка у
+        клиента, чей менеджер тем временем выключил мониторинг, — просто
+        карточка, без ложного «✅»)."""
+        card = self._enable_monitoring(car, chat_id=chat_id, telegram_user_id=telegram_user_id)
+        if not card.car_card_monitoring_active:
+            return card
+        return replace(card, text=f"{texts.MONITORING_OFFER_ENABLED_TEXT}\n\n{card.text}")
 
     def _disable_monitoring(self, car: TurkeyUserCar, *, telegram_user_id: int) -> BotReply:
         """⏹ Отключить мониторинг (см. задачу п.6) — только подписка
@@ -1631,10 +1744,24 @@ class ConversationController:
             self._runs.latest_successful_provider_result(hit.car_number, "gib", telegram_user_ids=None)
             if gib_not_requested else None
         )
+        # Провайдеры, не ответившие в показанной проверке (ERROR, не частичный
+        # ответ): последние известные данные по всему номеру — Поиск только
+        # у manager/trusted, как сохранённый GİB выше. Отметок «виденный» Поиск
+        # не ставит: это не уведомления владельца.
+        last_known = {}
+        for provider_result in unified_result.providers if unified_result is not None else ():
+            if provider_result.status != ProviderStatus.ERROR or unchecked_sections(provider_result):
+                continue
+            known = self._runs.latest_successful_provider_result(
+                hit.car_number, provider_result.provider, telegram_user_ids=None,
+            )
+            if known is not None:
+                last_known[provider_result.provider] = known[1]
         return texts.format_search_block(
             owner_display=owner_display, car_number=hit.car_number,
             monitoring_active=monitoring_active, unified_result=unified_result,
             gib_not_requested=gib_not_requested, saved_gib=saved[1] if saved is not None else None,
+            last_known=last_known,
         )
 
     def _format_search_results_reply(self, query_type: str, query: str, page: int) -> BotReply:

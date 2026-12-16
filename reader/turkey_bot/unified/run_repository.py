@@ -268,7 +268,8 @@ class TurkeyCheckRunRepository:
         """(id, результат) последнего УСПЕШНОГО ответа провайдера по номеру
         среди runs этих пользователей (None — по всему номеру, только
         trusted-пути); порядок — как у get_latest_provider_results_for_plate.
-        Для сохранённого результата GİB в «🔎 Проверить сейчас»."""
+        Для сохранённого результата GİB в «🔎 Проверить сейчас» и последних
+        известных данных провайдера, который в проверке не ответил."""
         user_filter, ids = _user_filter(telegram_user_ids)
         row = self._conn.execute(
             f"SELECT pr.id, {_PROVIDER_RESULT_COLUMNS}, r.finished_at "
@@ -285,7 +286,8 @@ class TurkeyCheckRunRepository:
     def mark_seen(self, *, telegram_user_id: int, plate: str, provider: str, provider_result_id: int) -> None:
         """Пользователь увидел этот результат провайдера на экране, хотя его
         собственная проверка результата провайдера не сохранила (сохранённый
-        GİB в «🔎 Проверить сейчас»): так же, как прежде его ручная проверка,
+        GİB в «🔎 Проверить сейчас», последние известные данные Avrasya/KGM,
+        которые в ней не ответили): так же, как прежде его ручная проверка,
         это входит в его базу сравнения мониторинга (см.
         get_last_successful_provider_result_for_subscriber) — первая плановая
         проверка не пришлёт виденный долг как новый.

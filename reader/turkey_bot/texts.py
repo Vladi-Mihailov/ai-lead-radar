@@ -17,6 +17,7 @@ description) — тихий fallback на турецкий текст, если 
 _translate_fines)."""
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -68,7 +69,7 @@ WELCOME_TEXT = (
     "Бот проверяет ОДНИМ действием сразу все источники — штрафы GİB, "
     "платные дороги Avrasya Tüneli и KGM.\n\n"
     "➕ Добавьте автомобиль, и бот предложит проверить его сразу и "
-    "включить регулярный мониторинг (дважды в день)."
+    "включить регулярный мониторинг (раз в день, 21:00 по времени Турции)."
 )
 
 ASK_PLATE_FOR_NEW_CAR_TEXT = (
@@ -231,6 +232,12 @@ SEARCH_LABEL = "🔎 Поиск"
 # текст, явно и многократно заданный в задаче для карточки Turkey-авто.
 ENABLE_MONITORING_LABEL = "▶️ Включить мониторинг"
 DISABLE_MONITORING_LABEL = "⏹ Отключить мониторинг"
+# Ответ на «▶️ Включить мониторинг» под результатом «🔎 Проверить сейчас» и
+# под «🚗 … добавлен» (новое сообщение над карточкой автомобиля).
+MONITORING_OFFER_ENABLED_TEXT = (
+    "✅ Мониторинг включён. GİB проверится в ближайшие плановые проходы (раз в день, "
+    "21:00 по времени Турции), уведомления о новых штрафах придут сюда."
+)
 HISTORY_LABEL = "📜 История"
 DELETE_CAR_LABEL = "🗑 Удалить автомобиль"
 BACK_LABEL = "⬅️ Назад"
@@ -396,8 +403,10 @@ HELP_TERMS_TEXT = (
     "🚇 Avrasya Tüneli — платный автомобильный тоннель.\n\n"
     "🚧 KGM — остальные платные дороги и мосты Турции (кроме Avrasya "
     "Tüneli, который выделен отдельно).\n\n"
-    "Бот проверяет GİB, Avrasya Tüneli и KGM ОДНИМ действием — выбирать "
-    "их по отдельности не нужно.\n\n"
+    "Выбирать источники по отдельности не нужно: «🔎 Проверить сейчас» сразу "
+    "проверяет Avrasya Tüneli и KGM, а GİB проверяется автоматически раз в "
+    "день (21:00 по времени Турции) — для автомобилей с включённым "
+    "мониторингом.\n\n"
     "🚗 Стоимость проездов — стоимость проезда по платной дороге или "
     "тоннелю, которую необходимо было оплатить.\n\n"
     "⚠️ Начисленные штрафы — дополнительная сумма, начисленная за "
@@ -418,8 +427,9 @@ HELP_GIB_TEXT = (
     "A123AA123) — либо просто отправьте номер без предварительного "
     "нажатия кнопки.\n"
     "2. Бот добавит автомобиль и предложит проверить его сразу.\n"
-    "3. Бот одним действием проверит штрафы GİB, Avrasya Tüneli и KGM и "
-    "покажет общий результат."
+    "3. «🔎 Проверить сейчас» сразу проверит Avrasya Tüneli и KGM и покажет "
+    "общий результат. Штрафы GİB проверяются автоматически раз в день "
+    "(21:00 по времени Турции) — для автомобилей с включённым мониторингом."
 )
 
 HELP_AVRASYA_TEXT = (
@@ -427,7 +437,8 @@ HELP_AVRASYA_TEXT = (
     "В разделе «📋 Мои авто» каждый автомобиль — отдельная кнопка: "
     "🟢 — мониторинг включён, ⚪ — выключен.\n\n"
     "Откройте автомобиль, чтобы:\n"
-    "🔎 Проверить сейчас — мгновенная проверка;\n"
+    "🔎 Проверить сейчас — сразу проверяет Avrasya Tüneli и KGM (GİB "
+    "проверяется автоматически раз в день — при включённом мониторинге);\n"
     "▶️/⏹ Включить/Отключить мониторинг — автоматическая проверка "
     "раз в день (21:00 по времени Турции) с уведомлением при "
     "появлении, исчезновении или изменении суммы задолженности;\n"
@@ -1177,6 +1188,41 @@ def _unchecked_sections_display(keys: tuple[str, ...]) -> str:
     return ", ".join(_UNCHECKED_SECTION_NAMES.get(key, key) for key in keys)
 
 
+# Понятная причина ошибки провайдера по error_type (см. reader/turkey_bot/
+# unified/check_service.py). Сам error_type — технический код с «_»: в текст
+# он не попадает никогда (Telethon markdown прочитал бы «_» как разметку).
+# Неизвестный error_type (и None) — строка без причины, как раньше.
+_PROVIDER_ERROR_REASONS = {
+    "transport_error": "сайт не отвечает",
+    "captcha_unavailable": "сайт не принял автоматическую проверку (CAPTCHA)",
+    "captcha_rejected": "сайт не принял автоматическую проверку (CAPTCHA)",
+    "unexpected": "сайт вернул ответ, который не удалось разобрать",
+    "internal_error": "сбой при обработке ответа",
+}
+# Только GİB (суточная очередь, см. reader/turkey_bot/gib/daily_queue.py);
+# GİB rate_limited — своя строка GIB_RATE_LIMITED_LINE.
+_GIB_ERROR_REASONS = {
+    "daily_quota": "исчерпан суточный лимит проверок GİB",
+    "not_requested": "не запрашивался",
+}
+_NON_GIB_ERROR_REASONS = {
+    "rate_limited": "сайт ограничил число проверок, повторите позже",
+}
+
+UNCHECKED_IS_NOT_NO_DEBT_LINE = "⚠️ «Не удалось проверить» не означает, что задолженности нет."
+
+
+def _provider_error_reason(result: ProviderCheckResult) -> str | None:
+    specific = _GIB_ERROR_REASONS if result.provider == "gib" else _NON_GIB_ERROR_REASONS
+    return specific.get(result.error_type) or _PROVIDER_ERROR_REASONS.get(result.error_type)
+
+
+def _is_unchecked_error(result: ProviderCheckResult) -> bool:
+    """Провайдер не ответил вовсе (ERROR, но не частичный ответ — у того
+    есть проверенные секции, см. unchecked_sections)."""
+    return result.status == ProviderStatus.ERROR and not unchecked_sections(result)
+
+
 def _format_unified_provider_line(result: ProviderCheckResult) -> str:
     name = _UNIFIED_PROVIDER_DISPLAY.get(result.provider, result.provider)
     unchecked = unchecked_sections(result)
@@ -1192,7 +1238,9 @@ def _format_unified_provider_line(result: ProviderCheckResult) -> str:
         if result.provider == "gib" and result.error_type == "rate_limited":
             # HTTP 429 / пауза GİB (см. reader/turkey_bot/gib/rate_limit.py).
             return f"{name} — {GIB_RATE_LIMITED_LINE}"
-        return f"{name} — ⚠️ временно не удалось проверить"
+        line = f"{name} — ⚠️ временно не удалось проверить"
+        reason = _provider_error_reason(result)
+        return f"{line}: {reason}" if reason else line
     if result.status == ProviderStatus.NO_DEBT:
         return f"{name} — задолженностей нет"
     return f"{name} — {_format_try_amount(result.total_amount)}"
@@ -1243,12 +1291,15 @@ def _format_saved_moment(moment: datetime) -> str:
     return moment.astimezone(_DISPLAY_TZ).strftime("%d.%m.%Y %H:%M")
 
 
-def _format_saved_gib_line(saved_gib: ProviderResultAt | None) -> str:
+def _format_saved_gib_line(saved_gib: ProviderResultAt | None, *, gib_state: str | None = None) -> str:
     """Строка GİB, когда GİB в этой проверке не запрашивался (см.
     reader/turkey_bot/gib/daily_queue.py): последний сохранённый успешный
-    результат с его датой или честное "данных нет" — никогда не 0 ₺."""
+    результат с его датой или честное "данных нет" — никогда не 0 ₺.
+    gib_state "on" без сохранённых данных — номер ждёт планового прохода."""
     name = _UNIFIED_PROVIDER_DISPLAY["gib"]
     if saved_gib is None:
+        if gib_state == "on":
+            return f"{name} — ⏳ ждёт плановой проверки, успешных проверок пока нет"
         return f"{name} — ❔ сохранённых данных нет"
     stamp = _format_saved_moment(saved_gib.result.checked_at)
     if saved_gib.result.status == ProviderStatus.HAS_DEBT:
@@ -1256,17 +1307,103 @@ def _format_saved_gib_line(saved_gib: ProviderResultAt | None) -> str:
     return f"{name} — задолженностей нет (данные на {stamp})"
 
 
-def _format_saved_gib_note(saved_gib: ProviderResultAt | None) -> str:
-    if saved_gib is None:
+def _format_next_pass(next_pass: datetime) -> str:
+    """Ближайший плановый проход (21:00 Europe/Istanbul, см.
+    reader/turkey_bot/monitoring/scheduler_job.py::next_monitoring_slot)."""
+    return f"{_format_saved_moment(next_pass)} (по времени Турции)"
+
+
+def _format_saved_gib_note(
+    saved_gib: ProviderResultAt | None, *, gib_state: str | None = None, next_pass: datetime | None = None,
+) -> str:
+    """gib_state — мониторинг этого автомобиля для того, кто смотрит (см.
+    conversation.py::_gib_state_and_offer): "on" | "off" | "anchor_off";
+    None — прежний текст (🔎 Поиск менеджера)."""
+    if gib_state is None:
+        if saved_gib is None:
+            return (
+                "ℹ️ GİB в этой проверке не запрашивался, сохранённых данных GİB нет. "
+                "GİB проверяется только плановым проходом по очереди — для автомобилей с включённым мониторингом."
+            )
         return (
-            "ℹ️ GİB в этой проверке не запрашивался, сохранённых данных GİB нет. "
-            "GİB проверяется только плановым проходом по очереди — для автомобилей с включённым мониторингом."
+            "ℹ️ GİB в этой проверке не запрашивался: показан последний сохранённый результат, "
+            f"последняя успешная проверка GİB — {_format_saved_moment(saved_gib.result.checked_at)}. "
+            "Данные GİB не обновлялись в реальном времени."
         )
-    return (
+    if saved_gib is None:
+        if gib_state == "on":
+            note = (
+                "ℹ️ GİB в ручной проверке не запрашивается. Мониторинг включён: GİB проверяется "
+                "автоматически раз в день (21:00 по времени Турции) по очереди, не больше 100 проверок в сутки."
+            )
+            return f"{note} Ближайший плановый проход — {_format_next_pass(next_pass)}." if next_pass else note
+        if gib_state == "anchor_off":
+            return (
+                "ℹ️ GİB в ручной проверке не запрашивается: он проверяется автоматически раз в день "
+                "(21:00 по времени Турции) — только при включённом мониторинге. Мониторинг этого "
+                "автомобиля выключен у менеджера, поэтому сохранённых данных GİB нет. Обратитесь к менеджеру."
+            )
+        return (
+            "ℹ️ GİB в ручной проверке не запрашивается: он проверяется автоматически раз в день "
+            "(21:00 по времени Турции) по очереди — только для автомобилей с включённым мониторингом. "
+            "Мониторинг этого автомобиля выключен, поэтому сохранённых данных GİB нет. "
+            "Включите мониторинг кнопкой ниже."
+        )
+    note = (
         "ℹ️ GİB в этой проверке не запрашивался: показан последний сохранённый результат, "
         f"последняя успешная проверка GİB — {_format_saved_moment(saved_gib.result.checked_at)}. "
         "Данные GİB не обновлялись в реальном времени."
     )
+    if gib_state == "on":
+        if next_pass is None:
+            return note
+        return (
+            f"{note} Следующая проверка — по очереди планового мониторинга, ближайший проход — "
+            f"{_format_next_pass(next_pass)}."
+        )
+    if gib_state == "anchor_off":
+        return f"{note} Мониторинг этого автомобиля выключен у менеджера — обратитесь к менеджеру."
+    return (
+        f"{note} Мониторинг этого автомобиля выключен, поэтому GİB больше не проверяется. "
+        "Включите мониторинг кнопкой ниже."
+    )
+
+
+# Последние известные данные провайдера, который в этой проверке не ответил
+# (см. format_unified_check_result, last_known): короткое имя источника и
+# только дата проверки (Europe/Istanbul).
+_LAST_KNOWN_SHORT_NAMES = {"gib": "GİB", "avrasya": "Avrasya", "kgm": "KGM"}
+
+LAST_KNOWN_NOTE_LINE = (
+    "ℹ️ Последние известные данные показаны с датой проверки: сейчас они не подтверждены "
+    "и в итоговую сумму не входят."
+)
+
+
+def _format_saved_date(moment: datetime) -> str:
+    return moment.astimezone(_DISPLAY_TZ).strftime("%d.%m.%Y")
+
+
+def _format_last_known_line(saved: ProviderResultAt) -> str:
+    """Под строкой провайдера, который в этой проверке не ответил: его
+    последний успешный результат — всегда с датой проверки; сейчас он не
+    подтверждён и в итог не входит (см. format_unified_check_result)."""
+    short = _LAST_KNOWN_SHORT_NAMES.get(saved.result.provider, saved.result.provider)
+    date = _format_saved_date(saved.result.checked_at)
+    if saved.result.status == ProviderStatus.HAS_DEBT:
+        amount = _format_try_amount(saved.result.total_amount)
+        return f"⚠️ {short}: последняя известная задолженность {amount}, проверка {date}"
+    return f"⚠️ {short}: при последней известной проверке {date} задолженности не было"
+
+
+def _format_dated_detail_block(saved: ProviderResultAt, header_note: str) -> str | None:
+    """Детализация сохранённого результата: к названию провайдера в
+    заголовке добавляется " — {header_note}" (дата данных)."""
+    block = _format_unified_provider_detail_block(saved.result)
+    if block is None:
+        return None
+    name = _UNIFIED_PROVIDER_DISPLAY.get(saved.result.provider, saved.result.provider)
+    return block.replace(name, f"{name} — {header_note}", 1)
 
 
 def _format_total_line_with_saved_gib(result: UnifiedCheckResult, saved_gib: ProviderResultAt | None) -> str:
@@ -1284,6 +1421,8 @@ def _format_total_line_with_saved_gib(result: UnifiedCheckResult, saved_gib: Pro
 
 def format_unified_check_result(
     result: UnifiedCheckResult, *, gib_not_requested: bool = False, saved_gib: ProviderResultAt | None = None,
+    gib_state: str | None = None, next_pass: datetime | None = None,
+    last_known: Mapping[str, ProviderResultAt] | None = None,
 ) -> str:
     """Новый layout (см. задачу "Улучшить формат unified Turkey check и
     расчёт итоговой суммы"): "Итого" сразу после заголовка — см.
@@ -1306,30 +1445,61 @@ def format_unified_check_result(
     очередь GİB, см. reader/turkey_bot/gib/daily_queue.py): если строки GİB
     в result нет, GİB показывается по saved_gib — последнему сохранённому
     успешному результату с датой и временем, с пометкой, что данные не
-    обновлялись в реальном времени; saved_gib=None — "данных нет"."""
+    обновлялись в реальном времени; saved_gib=None — "данных нет".
+    gib_state/next_pass — состояние мониторинга этого автомобиля для того,
+    кто смотрит, и ближайший плановый проход (см. _format_saved_gib_note);
+    по умолчанию — прежний текст GİB (🔎 Поиск, подтверждение привязки).
+
+    last_known — {провайдер: последний успешный результат} для провайдеров,
+    которые в ЭТОЙ проверке не ответили (ERROR, не частичный ответ):
+    строка "⚠️ KGM: последняя известная задолженность …, проверка {дата}"
+    под строкой провайдера, один раз LAST_KNOWN_NOTE_LINE и детализация с
+    датой. В итог такие суммы не входят никогда: итог считается только по
+    result (и сохранённому GİB) — при ошибке провайдера он "не
+    определена"/"может быть неполной"."""
     show_saved_gib = gib_not_requested and result.provider_result("gib") is None
+    shown_last_known = {}
+    for provider_result in result.providers:
+        saved = (last_known or {}).get(provider_result.provider)
+        if saved is not None and _is_unchecked_error(provider_result):
+            shown_last_known[provider_result.provider] = saved
     total_line = (
         _format_total_line_with_saved_gib(result, saved_gib) if show_saved_gib else _format_unified_total_line(result)
     )
     lines = [f"🚗 {format_plate_for_telegram(result.plate)}", "", total_line]
     if show_saved_gib:
-        lines.append(_format_saved_gib_line(saved_gib))
-    lines.extend(_format_unified_provider_line(p) for p in result.providers)
+        lines.append(_format_saved_gib_line(saved_gib, gib_state=gib_state))
+    for provider_result in result.providers:
+        lines.append(_format_unified_provider_line(provider_result))
+        if provider_result.provider in shown_last_known:
+            lines.append(_format_last_known_line(shown_last_known[provider_result.provider]))
+    if any(_is_unchecked_error(p) for p in result.providers):
+        lines.append(UNCHECKED_IS_NOT_NO_DEBT_LINE)
+    if shown_last_known:
+        lines.append(LAST_KNOWN_NOTE_LINE)
     if show_saved_gib:
-        lines.append(_format_saved_gib_note(saved_gib))
+        lines.append(_format_saved_gib_note(saved_gib, gib_state=gib_state, next_pass=next_pass))
 
     detail_blocks = []
     if show_saved_gib and saved_gib is not None:
-        saved_block = _format_unified_provider_detail_block(saved_gib.result)
+        saved_block = _format_dated_detail_block(
+            saved_gib, f"данные на {_format_saved_moment(saved_gib.result.checked_at)}",
+        )
         if saved_block is not None:
-            name = _UNIFIED_PROVIDER_DISPLAY["gib"]
-            detail_blocks.append(saved_block.replace(
-                name, f"{name} — данные на {_format_saved_moment(saved_gib.result.checked_at)}", 1,
-            ))
+            detail_blocks.append(saved_block)
     for provider_result in result.providers:
         block = _format_unified_provider_detail_block(provider_result)
         if block is not None:
             detail_blocks.append(block)
+        if provider_result.provider in shown_last_known:
+            saved = shown_last_known[provider_result.provider]
+            last_block = _format_dated_detail_block(
+                saved,
+                f"последняя известная проверка {_format_saved_date(saved.result.checked_at)}, "
+                "сейчас не подтверждено",
+            )
+            if last_block is not None:
+                detail_blocks.append(last_block)
     if detail_blocks:
         lines.append("")
         lines.append("Детализация:")
@@ -1337,8 +1507,10 @@ def format_unified_check_result(
         lines.append("\n\n".join(detail_blocks))
 
     lines.append("")
-    checked_local = result.finished_at.astimezone(_DISPLAY_TZ)
-    lines.append(f"Проверено: {checked_local.strftime('%d.%m.%Y %H:%M')}")
+    checked_local = result.finished_at.astimezone(_DISPLAY_TZ).strftime("%d.%m.%Y %H:%M")
+    # Ни один провайдер не ответил — это попытка, а не проверка.
+    footer = "Попытка проверки" if result.overall_status == OverallStatus.ERROR else "Проверено"
+    lines.append(f"{footer}: {checked_local}")
     return "\n".join(lines)
 
 
@@ -1520,6 +1692,7 @@ def format_search_monitoring_line(*, monitoring_active: bool) -> str:
 def format_search_block(
     *, owner_display: str, car_number: str, monitoring_active: bool, unified_result: UnifiedCheckResult | None,
     gib_not_requested: bool = False, saved_gib: ProviderResultAt | None = None,
+    last_known: Mapping[str, ProviderResultAt] | None = None,
 ) -> str:
     """Один блок Search-результата (одна машина/владелец) — ВСЕГДА
     начинается с "👤 {owner_display}" (см. задачу "add name search to
@@ -1537,14 +1710,16 @@ def format_search_block(
     блоке), иначе получилось бы "🚗 X" два раза подряд. unified_result=None
     — для этой машины/владельца ещё не было ни одной проверки (см.
     TurkeyCheckRunRepository.get_latest_for_owner) — честно показываем
-    "Ещё не проверялось", а НЕ 0 ₺/подделанный статус."""
+    "Ещё не проверялось", а НЕ 0 ₺/подделанный статус. last_known — см.
+    format_unified_check_result (последние известные данные провайдеров,
+    которые в показанной проверке не ответили)."""
     lines = [f"👤 {owner_display}"]
     if unified_result is None:
         lines.append(f"🚗 {format_plate_for_telegram(car_number)}")
         lines.append("Ещё не проверялось")
     else:
         lines.append(format_unified_check_result(
-            unified_result, gib_not_requested=gib_not_requested, saved_gib=saved_gib,
+            unified_result, gib_not_requested=gib_not_requested, saved_gib=saved_gib, last_known=last_known,
         ))
     lines.append(format_search_monitoring_line(monitoring_active=monitoring_active))
     return "\n".join(lines)
