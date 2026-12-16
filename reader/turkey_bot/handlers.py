@@ -60,6 +60,7 @@ from reader.turkey_bot.keyboards import (
     main_menu_keyboard,
     manager_car_detail_keyboard,
     manager_cars_page_keyboard,
+    monitoring_offer_row,
     my_cars_list_keyboard,
     search_entry_keyboard,
     search_result_keyboard,
@@ -201,8 +202,9 @@ def register(
         if car_action is not None:
             action, car_id = car_action
             if action == "check":
-                # "check" запускает UnifiedTurkeyCheckService целиком
-                # (GİB+Avrasya+KGM, до 35 CAPTCHA-попыток на провайдера) —
+                # "check" запускает UnifiedTurkeyCheckService (Avrasya+KGM,
+                # до 35 CAPTCHA-попыток на провайдера; GİB в ручной проверке
+                # не запрашивается — только плановым проходом по очереди) —
                 # это 9-34+ секунд реального времени (см. диагностику
                 # "QueryIdInvalidError после долгой manual check"). К
                 # моменту завершения Telegram callback-query токен уже
@@ -243,8 +245,13 @@ def register(
             # даёт полноценный отчёт (та же логика, что раньше объединяла
             # его с "check": новое сообщение уместнее, чем правка карточки)
             # — back_to_car_id всё равно даёт путь назад к карточке (см.
-            # _first_message_buttons).
-            await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=action != "history")
+            # _first_message_buttons). offer_monitor_on («▶️ Включить
+            # мониторинг» под результатом проверки) — тоже новое сообщение:
+            # результат проверки над ним остаётся на экране.
+            await _send_reply(
+                event, reply, is_trusted=is_trusted, is_admin=is_admin,
+                prefer_edit=action not in ("history", "offer_monitor_on"),
+            )
             await _deliver_outgoing(event, reply)  # удаление машины-якоря — уведомление клиенту
             return
 
@@ -452,6 +459,18 @@ def _is_admin(controller, telegram_user_id: int) -> bool:
     return bool(check(telegram_user_id)) if check is not None else False
 
 
+def _car_result_rows(reply: BotReply) -> list[list[Button]]:
+    """Под результатом проверки: [▶️ Включить мониторинг] (только если
+    нажатие действительно его включит, см. ConversationController.
+    _gib_state_and_offer), затем [⬅️ Назад] к карточке автомобиля."""
+    rows = []
+    if reply.offer_monitoring_car_id is not None:
+        rows.append(monitoring_offer_row(reply.offer_monitoring_car_id))
+    if reply.back_to_car_id is not None:
+        rows.append([Button.inline(BACK_LABEL, encode_car_open_callback(reply.back_to_car_id))])
+    return rows
+
+
 def _drop_client_data_step(controller, chat_id: int) -> None:
     """См. ConversationController.drop_client_data_step; контроллер без этого
     метода — шагов «👤 Данных клиента» нет."""
@@ -465,7 +484,8 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
     может совместить несколько видов сразу) — show_cancel_button >
     my_cars/check-picker > manager_cars_page_options > manager_car_detail_page >
     car_delete_confirm > car_card > check_now_confirmation > cta_buttons
-    (+ back_to_car_id, если задан) > back_to_car_id (один) >
+    (+ offer_monitoring_car_id и back_to_car_id, если заданы) >
+    offer_monitoring_car_id/back_to_car_id >
     show_georgian_bot_link > help_keyboard > отчёт статистики (листание +
     🔄, см. debt_report_keyboard) > подтверждение проверки > 🔄 >
     show_main_menu (если нет extra_texts). manager_cars_page_options/manager_car_detail_page — см.
@@ -524,14 +544,12 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
     if reply.check_now_confirmation_car_id is not None:
         return add_car_confirmation_keyboard(
             reply.check_now_confirmation_car_id, offer_client_link=reply.offer_client_link,
+            offer_monitoring=reply.offer_monitoring_car_id is not None,
         )
     if reply.cta_buttons and not has_extra:
-        rows = [[Button.url(label, url) for label, url in reply.cta_buttons]]
-        if reply.back_to_car_id is not None:
-            rows.append([Button.inline(BACK_LABEL, encode_car_open_callback(reply.back_to_car_id))])
-        return rows
-    if reply.back_to_car_id is not None:
-        return [[Button.inline(BACK_LABEL, encode_car_open_callback(reply.back_to_car_id))]]
+        return [[Button.url(label, url) for label, url in reply.cta_buttons], *_car_result_rows(reply)]
+    if reply.back_to_car_id is not None or reply.offer_monitoring_car_id is not None:
+        return _car_result_rows(reply)
     if reply.show_georgian_bot_link:
         return georgian_bot_link_keyboard()
     if reply.search_prompt:

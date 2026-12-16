@@ -143,7 +143,10 @@ def test_car_open_by_plate_callback_roundtrip():
 
 
 def test_car_action_callback_roundtrip_for_every_known_action():
-    for action in ("check", "monitor_on", "monitor_off", "history", "delete_prompt", "delete_confirm", "delete_cancel"):
+    for action in (
+        "check", "monitor_on", "monitor_off", "history", "delete_prompt", "delete_confirm", "delete_cancel",
+        "offer_monitor_on",
+    ):
         data = encode_car_action_callback(action, 7)
         assert decode_car_action_callback(data) == (action, 7)
 

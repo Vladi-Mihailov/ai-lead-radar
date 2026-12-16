@@ -73,9 +73,11 @@ _HELP_SECTIONS = frozenset({"menu", "terms", "gib", "avrasya", "payment"})
 # pattern", reader/public_bot/conversation.py::handle_my_car_delete_prompt/
 # _confirm/_cancel) — delete_prompt показывает подтверждение, ничего не
 # удаляя; delete_confirm удаляет; delete_cancel возвращает к карточке.
+# offer_monitor_on — «▶️ Включить мониторинг» под результатом проверки и
+# под «🚗 … добавлен» (тот же monitor_on, ответ — новым сообщением).
 _CAR_ACTIONS = frozenset({
     "check", "monitor_on", "monitor_off", "history",
-    "delete_prompt", "delete_confirm", "delete_cancel",
+    "delete_prompt", "delete_confirm", "delete_cancel", "offer_monitor_on",
 })
 
 # manager/trusted-operator "🚗 Мои автомобили" (см. задачу "Реализуем
@@ -374,13 +376,24 @@ def car_delete_confirm_keyboard(car_id: int) -> list[list[Button]]:
     ]]
 
 
-def add_car_confirmation_keyboard(car_id: int, *, offer_client_link: bool = False) -> list[list[Button]]:
+def monitoring_offer_row(car_id: int) -> list[Button]:
+    """«▶️ Включить мониторинг» вне карточки автомобиля (под результатом
+    «🔎 Проверить сейчас», под «🚗 … добавлен») — действие offer_monitor_on."""
+    return [Button.inline(ENABLE_MONITORING_LABEL, encode_car_action_callback("offer_monitor_on", car_id))]
+
+
+def add_car_confirmation_keyboard(
+    car_id: int, *, offer_client_link: bool = False, offer_monitoring: bool = False,
+) -> list[list[Button]]:
     """После добавления автомобиля (см. design report п.2, пример
     "[🔎 Проверить сейчас] [🏠 Главное меню]") — "Главное меню" отдельной
     inline-кнопкой не нужен: персистентная reply-клавиатура (см.
     main_menu_keyboard) остаётся видна пользователю и без повторной
-    отправки. offer_client_link — менеджеру ещё «👤 Привязать клиента»."""
+    отправки. offer_monitoring — «▶️ Включить мониторинг», пока он выключен;
+    offer_client_link — менеджеру ещё «👤 Привязать клиента»."""
     rows = [[Button.inline(CHECK_NOW_LABEL, encode_car_action_callback("check", car_id))]]
+    if offer_monitoring:
+        rows.append(monitoring_offer_row(car_id))
     if offer_client_link:
         rows.append([Button.inline(texts.CLIENT_LINK_BUTTON_LABEL, encode_client_link_callback("screen", car_id, 0))])
     return rows
