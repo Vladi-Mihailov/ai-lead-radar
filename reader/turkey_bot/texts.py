@@ -1569,22 +1569,15 @@ def format_search_pagination_footer(*, page: int, total_pages: int) -> str:
 # client_links.py) — до подтверждения клиент видит только номер ----
 
 CLIENT_LINK_BUTTON_LABEL = "👤 Привязать клиента"
-CLIENT_LINK_MANAGE_LABEL = "👤 Клиент"
-CLIENT_LINK_USERNAME_LABEL = "✍️ Ввести @username"
 CLIENT_LINK_PICK_LABEL = "📋 Выбрать из пользователей бота"
 CLIENT_LINK_INVITE_LABEL = "🔗 Ссылка-приглашение"
 CLIENT_LINK_NEW_INVITE_LABEL = "🔗 Новая ссылка-приглашение"
 CLIENT_LINK_CANCEL_INVITE_LABEL = "❌ Отменить приглашение"
-CLIENT_LINK_REPLACE_LABEL = "🔄 Заменить привязку"
 CLIENT_LINK_UNLINK_LABEL = "❌ Отвязать клиента"
 CLIENT_LINK_UNLINK_YES_LABEL = "Да, отвязать"
 CLIENT_LINK_CONFIRM_LABEL = "✅ Подтвердить"
 CLIENT_LINK_DECLINE_LABEL = "❌ Отклонить"
 
-CLIENT_LINK_ASK_USERNAME_TEXT = (
-    "✍️ Введите @username клиента.\n"
-    "Клиент должен хотя бы раз написать этому боту — иначе отправьте ему ссылку-приглашение."
-)
 CLIENT_LINK_UNLINK_PROMPT_TEMPLATE = (
     "❌ Отвязать клиента от {plate}?\n"
     "Машина исчезнет из его «Мои автомобили», уведомления ему больше не придут. "
@@ -1647,15 +1640,6 @@ def format_client_link_status_line(
     return "👤 Клиент не привязан"
 
 
-def format_client_link_screen(plate: str, *, status_line: str, choosing: bool, replacing: bool = False) -> str:
-    lines = [f"🚗 Автомобиль: {format_plate_for_telegram(plate)}", status_line]
-    if replacing:
-        lines += ["", "Текущий клиент остаётся привязанным, пока новый не подтвердит привязку."]
-    if choosing:
-        lines += ["", "Как привязать клиента?"]
-    return "\n".join(lines)
-
-
 def format_client_link_invite(plate: str, *, url: str, expires_at: datetime) -> str:
     return "\n".join([
         f"🔗 Ссылка-приглашение для {format_plate_for_telegram(plate)}",
@@ -1679,12 +1663,6 @@ def format_client_link_request_failed(plate: str, *, person: str) -> str:
         f"⚠️ Не удалось отправить запрос {person} (возможно, бот заблокирован). "
         f"Отправьте ссылку-приглашение для {format_plate_for_telegram(plate)}."
     )
-
-
-def format_client_link_unknown_username(username: str) -> str:
-    safe = safe_telegram_username(username)
-    who = f"@{safe}" if safe else "Этот пользователь"
-    return f"⚠️ {who} ещё не писал этому боту. Отправьте клиенту ссылку-приглашение."
 
 
 def format_client_link_request(plate: str) -> str:
@@ -1735,22 +1713,149 @@ CLIENT_LINK_IS_OWNER_TEXT = "ℹ️ Этот пользователь — вла
 CLIENT_LINK_ALREADY_LINKED_TEXT = "ℹ️ Этот клиент уже привязан к автомобилю."
 
 
-# ---- 👤 Данные клиента: имя без Telegram-логина (только для менеджера) ----
+# ---- 👤 Данные клиента (только для менеджера): имя и Telegram-контакт —
+# только для показа, не доступ и не уведомления; привязка к боту — отдельно,
+# через «📨 Пригласить клиента» и подтверждение клиента ----
 
 CLIENT_DATA_LABEL = "👤 Данные клиента"
-CLIENT_NAME_EDIT_LABEL = "✏️ Имя клиента"
+CLIENT_NAME_EDIT_LABEL = "✏️ Изменить имя"
 CLIENT_NAME_CLEAR_LABEL = "🗑 Удалить имя"
-CLIENT_NAME_ASK_TEXT = (
-    "✏️ Введите имя клиента (до 64 символов): буквы любого алфавита, цифры, пробелы, «-».\n"
-    "Например: Иван Иванов, Ahmet 007, Клиент 12345."
-)
+CLIENT_TELEGRAM_EDIT_LABEL = "🔗 Указать Telegram"
+CLIENT_TELEGRAM_CLEAR_LABEL = "🗑 Удалить Telegram"
+CLIENT_INVITE_LABEL = "📨 Пригласить клиента"
 CLIENT_NAME_SAVED_TEXT = "✅ Имя клиента сохранено."
 CLIENT_NAME_CLEARED_TEXT = "🗑 Имя клиента удалено."
 CLIENT_NAME_ERROR_TEXTS = {
     "empty": "⚠️ Имя пустое — введите хотя бы одну букву или цифру.",
     "too_long": "⚠️ Имя длиннее 64 символов — сократите его.",
-    "bad_chars": "⚠️ В имени можно использовать буквы, цифры, пробелы и «-».",
+    "bad_chars": (
+        "⚠️ В имени можно использовать только буквы, цифры, пробелы и знаки - ' . , ( ) # № / & _ "
+        "Попробуйте ещё раз или нажмите «❌ Отмена»."
+    ),
 }
+CLIENT_NAME_LOOKS_LIKE_TELEGRAM_TEXT = (
+    "⚠️ Похоже на логин Telegram. Имя и Telegram указываются отдельно: введите здесь имя клиента, "
+    "а логин — кнопкой «🔗 Указать Telegram» на экране «👤 Данные клиента». Или нажмите «❌ Отмена»."
+)
+CLIENT_TELEGRAM_CLEARED_TEXT = "🗑 Telegram клиента удалён."
+CLIENT_TELEGRAM_ERROR_TEXTS = {
+    "empty": "⚠️ Логин пустой. Введите @username клиента или нажмите «❌ Отмена».",
+    "phone": (
+        "⚠️ Похоже на номер телефона. Нужен логин Telegram — например, @ivan_petrov. "
+        "Попробуйте ещё раз или нажмите «❌ Отмена»."
+    ),
+    "chat_link": (
+        "⚠️ Это ссылка на чат или приглашение, а не логин. Введите логин клиента — например, "
+        "@ivan_petrov — или нажмите «❌ Отмена»."
+    ),
+    # «__» без пары Telethon md оставляет как есть (курсива нет).
+    "format": (
+        "⚠️ Логин Telegram — 4–32 символа: латинские буквы, цифры и «_», начинается с буквы, "
+        "без «__» и без «_» в конце. Например: @ivan_petrov. Попробуйте ещё раз или нажмите «❌ Отмена»."
+    ),
+}
+CLIENT_DATA_INPUT_EXPIRED_TEXT = "⌛ Ввод истёк — откройте «👤 Данные клиента» ещё раз."
+# Текст пришёл, когда ввод уже закрыт другой кнопкой или истёк (см.
+# ConversationController.handle_text): ни имя, ни логин, ни новая машина.
+CLIENT_DATA_INPUT_CLOSED_TEXT = "\n".join([
+    "⚠️ Ввод данных клиента закрыт — текст не сохранён и автомобиль не добавлен.",
+    "Имя или Telegram: откройте «👤 Данные клиента» и нажмите «✏️ Изменить имя» или «🔗 Указать Telegram».",
+    "Добавить автомобиль: «➕ Добавить авто» или отправьте номер ещё раз.",
+])
+CLIENT_DATA_INPUT_CANCELLED_TEXT = "Ввод отменён."
+CLIENT_DATA_NO_LINK_LINE = "🔒 Привязки к боту нет — клиент не видит автомобиль и не получает уведомления."
+CLIENT_INVITE_REPLACING_TEXT = "Текущий клиент остаётся привязанным, пока новый не подтвердит привязку."
+
+
+def format_client_name_prompt(plate: str) -> str:
+    return "\n".join([
+        f"✏️ Имя клиента — 🚗 {format_plate_for_telegram(plate)}",
+        "Введите имя (до 64 символов): буквы любого алфавита, цифры, пробелы и знаки - ' . , ( ) # № / & _",
+        "Например: Иван Иванов, Ahmet 007, Клиент 12345.",
+        "Логин Telegram указывается отдельно — кнопкой «🔗 Указать Telegram».",
+    ])
+
+
+def format_client_telegram_prompt(plate: str) -> str:
+    return "\n".join([
+        f"🔗 Telegram клиента — 🚗 {format_plate_for_telegram(plate)}",
+        "Введите логин: @username или username (можно ссылку t.me/username).",
+        "Это контакт для менеджера: он не даёт клиенту доступа к автомобилю и не включает уведомления — "
+        "для этого нажмите «📨 Пригласить клиента».",
+    ])
+
+
+def format_client_telegram_saved(username: str) -> str:
+    """username — уже проверенный логин (validation.normalize_client_telegram_username)."""
+    return (
+        f"✅ Telegram клиента сохранён: @{username}. Это только контакт — доступа к автомобилю и "
+        "уведомлений он не даёт. Чтобы клиент получал уведомления, нажмите «📨 Пригласить клиента»."
+    )
+
+
+def format_client_data_screen(
+    plate: str, *, display_name: str | None, contact: str | None, link_lines: list[str],
+    contact_linked: bool = False,
+) -> str:
+    """Экран «👤 Данные клиента»: имя и Telegram-контакт, которые ввёл
+    менеджер (только показ), и строки привязки к боту (подтверждённая
+    привязка, приглашение — см. ConversationController._client_link_screen).
+    contact_linked — контакт и есть аккаунт с подтверждённой привязкой (иначе
+    «привязка не подтверждена»). Имя экранируется для Telegram markdown;
+    контакт — только настоящий логин."""
+    name = escape_telethon_markdown(display_name) if display_name else "не указано"
+    safe_contact = safe_telegram_username(contact)
+    if not safe_contact:
+        telegram = "не указан"
+    elif contact_linked:
+        telegram = f"@{safe_contact} — контакт, совпадает с подтверждённой привязкой"
+    else:
+        telegram = f"@{safe_contact} — контакт, привязка не подтверждена"
+    return "\n".join([
+        f"👤 Данные клиента — 🚗 {format_plate_for_telegram(plate)}",
+        "",
+        f"👤 Имя: {name}",
+        f"🔗 Telegram: {telegram}",
+        *link_lines,
+    ])
+
+
+def format_client_data_active_link_line(linked_telegram: str) -> str:
+    """linked_telegram — готовая строка format_linked_telegram()."""
+    return f"✅ Привязка к боту: {linked_telegram}"
+
+
+def format_client_invite_screen(plate: str, *, contact_line: str | None, replacing: bool) -> str:
+    """Экран «📨 Пригласить клиента»: привязка появляется только после
+    подтверждения клиентом (запрос в боте или ссылка-приглашение)."""
+    lines = [
+        f"📨 Пригласить клиента — 🚗 {format_plate_for_telegram(plate)}",
+        "Клиент увидит автомобиль и начнёт получать уведомления только после того, как сам подтвердит "
+        "привязку в боте.",
+    ]
+    if contact_line:
+        lines.append(contact_line)
+    if replacing:
+        lines.append(CLIENT_INVITE_REPLACING_TEXT)
+    return "\n".join(lines)
+
+
+def format_client_invite_contact_known(username: str) -> str:
+    return f"Можно отправить запрос @{username} — клиент получит сообщение с кнопками ✅ / ❌."
+
+
+def format_client_invite_contact_unknown(username: str) -> str:
+    return f"@{username} ещё не писал этому боту — отправьте ему ссылку-приглашение."
+
+
+def format_client_invite_contact_pending(username: str, *, expires_at: datetime) -> str:
+    """Запрос этому аккаунту уже ждёт подтверждения — второй не отправляется."""
+    return f"⏳ Запрос @{username} уже отправлен — ждёт подтверждения до {_link_moment(expires_at)}."
+
+
+def format_client_invite_request_label(username: str) -> str:
+    """Кнопка (без markdown)."""
+    return f"📨 Отправить запрос @{username}"
 
 
 def format_client_card_lines(*, display_name: str | None, telegram: str | None) -> list[str]:

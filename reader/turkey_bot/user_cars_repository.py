@@ -43,6 +43,10 @@ _COLUMN_MIGRATIONS = (
     # Имя клиента, которое вводит менеджер (см. validation.normalize_client_name)
     # — только для показа, не идентификатор и не доступ.
     ("client_display_name", "ALTER TABLE turkey_bot_user_cars ADD COLUMN client_display_name TEXT"),
+    # Telegram клиента, который вводит менеджер (см. validation.
+    # normalize_client_telegram_username) — без «@», регистр как введён. Только
+    # контакт: не доступ, не привязка, не уведомления и не видимость GİB.
+    ("client_telegram_username", "ALTER TABLE turkey_bot_user_cars ADD COLUMN client_telegram_username TEXT"),
 )
 
 _INSERT_NEW_CAR = """
@@ -251,6 +255,21 @@ class TurkeyUserCarsRepository:
         колонка; остальные данные машины и история не меняются."""
         cursor = self._conn.execute(
             "UPDATE turkey_bot_user_cars SET client_display_name = ? WHERE id = ?", (name, car_id),
+        )
+        self._conn.commit()
+        return cursor.rowcount == 1
+
+    def get_client_telegram_username(self, car_id: int) -> str | None:
+        row = self._conn.execute(
+            "SELECT client_telegram_username FROM turkey_bot_user_cars WHERE id = ?", (car_id,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def set_client_telegram_username(self, car_id: int, username: str | None) -> bool:
+        """username — уже проверенный логин без «@» или None (удалить). Только
+        эта колонка: имя клиента, привязки и история не меняются."""
+        cursor = self._conn.execute(
+            "UPDATE turkey_bot_user_cars SET client_telegram_username = ? WHERE id = ?", (username, car_id),
         )
         self._conn.commit()
         return cursor.rowcount == 1

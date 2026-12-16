@@ -180,8 +180,9 @@ async def test_link_actions_are_manager_only_and_check_the_car(fx):
     assert fx.controller.handle_client_link_action("screen", 999999, 0, None, chat_id=_MANAGER,
                                                    telegram_user_id=_MANAGER) is None
     screen = fx.action("screen", car)
-    assert "🔗 Telegram: не привязан" in screen.text
-    assert screen.client_link_screen == (car.id, 0, "none", True, False)
+    assert "🔗 Telegram: не указан" in screen.text and texts.CLIENT_DATA_NO_LINK_LINE in screen.text
+    # (car_id, page, has_name, has_contact, invite_pending, link_active)
+    assert screen.client_link_screen == (car.id, 0, False, False, False, False)
 
 
 # ---- Ссылка-приглашение ----
@@ -223,7 +224,9 @@ async def test_expired_invite_is_refused_and_manager_can_issue_a_new_one(fx):
     opened = await fx.controller.handle_text(f"/start trlink_{token}", chat_id=_CLIENT, telegram_user_id=_CLIENT)
     assert opened.text == texts.CLIENT_LINK_EXPIRED_TEXT
     screen = fx.action("screen", car)
-    assert "Приглашение истекло" in screen.text and screen.client_link_screen[2] == "expired"
+    assert "Приглашение истекло" in screen.text
+    assert screen.client_link_screen.invite_pending is False  # истёкшее нечего отменять
+    assert fx.action("invite_screen", car).client_invite_screen[3] is True  # «🔗 Новая ссылка-приглашение»
 
     new_token, _ = await fx.invite_token(car)
     assert new_token != token
@@ -251,9 +254,13 @@ async def test_unrelated_start_payload_is_a_plain_start(fx):
 
 async def test_username_request_goes_to_the_client_by_user_id(fx):
     car, _ = await fx.manager_car()
-    prompt = fx.action("username", car)
+    prompt = fx.action("telegram", car)
     assert prompt.show_cancel_button
-    sent = await fx.controller.handle_text("@client_one", chat_id=_MANAGER, telegram_user_id=_MANAGER)
+    saved = await fx.controller.handle_text("@client_one", chat_id=_MANAGER, telegram_user_id=_MANAGER)
+    assert saved.outgoing_messages == ()  # введённый логин — только контакт; запрос — кнопкой «📨»
+    invite = fx.action("invite_screen", car)
+    assert invite.client_invite_screen == (car.id, 0, "client_one", False)
+    sent = fx.action("request", car)
     request = sent.outgoing_messages[0]
     assert request.chat_id == _CLIENT and request.confirm_link_id is not None
     assert "500" not in request.text
@@ -265,10 +272,12 @@ async def test_username_request_goes_to_the_client_by_user_id(fx):
 
 async def test_unknown_username_suggests_an_invite(fx):
     car, _ = await fx.manager_car()
-    fx.action("username", car)
+    fx.action("username", car)  # старая «✍️ Ввести @username» — теперь ввод контакта
     reply = await fx.controller.handle_text("@nobody_here", chat_id=_MANAGER, telegram_user_id=_MANAGER)
-    assert "ещё не писал этому боту" in reply.text and reply.outgoing_messages == ()
-    assert reply.client_link_screen[3] is True  # способы привязки снова на экране
+    assert reply.outgoing_messages == () and fx.links.pending_for_anchor(_MANAGER, _PLATE) is None
+    invite = fx.action("invite_screen", car)
+    assert "ещё не писал этому боту" in invite.text
+    assert invite.client_invite_screen == (car.id, 0, None, False)  # без «📨 Отправить запрос»
 
 
 async def test_pick_list_excludes_the_owner_and_requests_the_chosen_user(fx):
@@ -311,7 +320,8 @@ async def test_manager_detail_shows_the_linked_client(fx):
     assert "🔗 Telegram: @client_one · привязан 20.11.2026" in detail.text
     assert detail.manager_car_detail_car_id == car.id
     screen = fx.action("screen", car)
-    assert screen.client_link_screen == (car.id, 0, "active", False, False)
+    assert screen.client_link_screen == (car.id, 0, False, False, False, True)
+    assert "✅ Привязка к боту: @client_one · привязан 20.11.2026" in screen.text
 
 
 async def test_replace_moves_the_link_and_keeps_monitoring(fx):

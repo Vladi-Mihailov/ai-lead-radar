@@ -21,6 +21,8 @@ from reader.turkey_bot.keyboards import (
     cancel_keyboard,
     car_card_keyboard,
     car_delete_confirm_keyboard,
+    client_invite_screen_keyboard,
+    client_link_back_keyboard,
     client_link_confirm_keyboard,
     client_link_pick_keyboard,
     client_link_screen_keyboard,
@@ -139,10 +141,18 @@ def register(
         is_admin = _is_admin(controller, event.sender_id)
 
         if event.data == CANCEL_CALLBACK_DATA:
-            reply = await controller.handle_cancel(chat_id=event.chat_id)
+            # «❌ Отмена» под вводом имени/Telegram сама возвращает к «👤 Данные
+            # клиента» этой машины — ей шаг нужен (см. handle_cancel).
+            reply = await controller.handle_cancel(chat_id=event.chat_id, telegram_user_id=event.sender_id)
             await event.answer()
             await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin)
             return
+
+        # Любая другая кнопка (в т.ч. устаревшая или чужая) закрывает
+        # незавершённый ввод «👤 Данных клиента» до своей работы: текст, набранный
+        # потом, не попадёт к машине, которую менеджер уже покинул, и не станет
+        # новой машиной (подсказка «ввод закрыт»). ✏️/🔗 открывают ввод заново.
+        _drop_client_data_step(controller, event.chat_id)
 
         if event.data == HELP_BACK_TO_MAIN_CALLBACK_DATA:
             reply = controller.handle_help_back_to_main()
@@ -289,9 +299,13 @@ def register(
                 await event.answer(UNKNOWN_BUTTON_TEXT, alert=True)
                 return
             await event.answer()
-            # Ссылку-приглашение и запрос — новым сообщением (менеджер её
-            # пересылает), остальное — правкой экрана.
-            await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=action not in ("invite", "username"))
+            # Ссылку-приглашение (менеджер её пересылает) и подсказки ввода
+            # имени/Telegram — новым сообщением (экран остаётся выше), остальное —
+            # правкой экрана.
+            await _send_reply(
+                event, reply, is_trusted=is_trusted, is_admin=is_admin,
+                prefer_edit=action not in ("invite", "name", "telegram", "username"),
+            )
             await _deliver_outgoing(event, reply)
             return
 
@@ -438,6 +452,14 @@ def _is_admin(controller, telegram_user_id: int) -> bool:
     return bool(check(telegram_user_id)) if check is not None else False
 
 
+def _drop_client_data_step(controller, chat_id: int) -> None:
+    """См. ConversationController.drop_client_data_step; контроллер без этого
+    метода — шагов «👤 Данных клиента» нет."""
+    drop = getattr(controller, "drop_client_data_step", None)
+    if drop is not None:
+        drop(chat_id)
+
+
 def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool, is_admin: bool = False):
     """Приоритет клавiатур на ПЕРВОМ отправленном сообщении (Telethon не
     может совместить несколько видов сразу) — show_cancel_button >
@@ -484,12 +506,17 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
         car_id, page, options, pick_page, total_pages = reply.client_link_pick
         return client_link_pick_keyboard(car_id, page, list(options), pick_page=pick_page, total_pages=total_pages)
     if reply.client_link_screen is not None:
-        car_id, page, state, choosing, has_name = reply.client_link_screen
-        # Под ссылкой-приглашением и «запрос отправлен» — только «⬅️ Назад».
-        show_name = choosing or state == "active"
+        screen = reply.client_link_screen
         return client_link_screen_keyboard(
-            car_id, page, state=state, choosing=choosing, has_name=has_name, show_name=show_name,
+            screen.car_id, screen.page, has_name=screen.has_name, has_contact=screen.has_contact,
+            invite_pending=screen.invite_pending, link_active=screen.link_active,
         )
+    if reply.client_invite_screen is not None:
+        car_id, page, request_username, new_invite = reply.client_invite_screen
+        return client_invite_screen_keyboard(car_id, page, request_username=request_username, new_invite=new_invite)
+    if reply.client_link_back is not None:
+        # Под ссылкой-приглашением и «запрос отправлен» — только «⬅️ Назад».
+        return client_link_back_keyboard(*reply.client_link_back)
     if reply.car_delete_confirm_car_id is not None:
         return car_delete_confirm_keyboard(reply.car_delete_confirm_car_id)
     if reply.car_card is not None:
@@ -614,9 +641,15 @@ async def _send_reply(
     # проверки) печатает имена пользователей из Telegram-профиля как есть, а в
     # имени бывает ссылка — Telegram построил бы из неё карточку-превью внутри
     # отчёта. Предпросмотр ссылок в отчёте отключён и при отправке, и при
-    # редактировании; @логины остаются кликабельными. Остальные ответы
-    # отправляются как раньше, без нового аргумента.
-    no_preview = {"link_preview": False} if getattr(reply, "debt_report_id", None) is not None else {}
+    # редактировании; @логины остаются кликабельными. Так же без превью —
+    # ответы с link_preview=False (подсказка ввода Telegram клиента с примером
+    # «t.me/username»). Остальные ответы отправляются как раньше, без нового
+    # аргумента.
+    no_preview = (
+        {"link_preview": False}
+        if getattr(reply, "debt_report_id", None) is not None or not getattr(reply, "link_preview", True)
+        else {}
+    )
     main_chunks = _split_telegram_text(reply.text)
     main_last_index = len(main_chunks) - 1
 

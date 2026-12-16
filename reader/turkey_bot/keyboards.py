@@ -303,7 +303,7 @@ def manager_cars_page_keyboard(
 def manager_car_detail_keyboard(page: int, *, car_id: int | None = None) -> list[list[Button]]:
     """"⬅️ Назад" из read-only деталей строки -> та же страница
     manager-списка (см. handle_manager_car_open/_format_manager_cars_page_reply).
-    car_id — кнопка «👤 Клиент» (привязка клиента, см. client_link_screen_keyboard)."""
+    car_id — кнопка «👤 Данные клиента» (см. client_link_screen_keyboard)."""
     rows = []
     if car_id is not None:
         rows.append([Button.inline(texts.CLIENT_DATA_LABEL, encode_client_link_callback("screen", car_id, page))])
@@ -390,10 +390,15 @@ def add_car_confirmation_keyboard(car_id: int, *, offer_client_link: bool = Fals
 # link_id/user_id в callback_data публичны: is_trusted() и владение
 # приглашением перепроверяются в ConversationController на КАЖДОМ нажатии ----
 
+# «username» (старая «✍️ Ввести @username») и «replace» (старая «🔄 Заменить
+# привязку») новых кнопок не имеют — остаются для сообщений, отправленных
+# раньше: username открывает ввод Telegram-контакта, replace — «📨 Пригласить
+# клиента».
 _CLIENT_LINK_PREFIXES = {
     "screen": b"trlscr:", "username": b"trlusr:", "pick": b"trlpick:", "pick_user": b"trlpk:",
     "invite": b"trlinv:", "cancel": b"trlcan:", "replace": b"trlrep:", "unlink": b"trlun:",
     "unlink_yes": b"trluny:", "name": b"trlnm:", "name_clear": b"trlnc:",
+    "telegram": b"trltg:", "telegram_clear": b"trltgc:", "invite_screen": b"trlis:", "request": b"trlrq:",
 }
 _CLIENT_LINK_CONFIRM_PREFIX = b"trlok:"
 _CLIENT_LINK_DECLINE_PREFIX = b"trlno:"
@@ -409,7 +414,8 @@ def _decode_ints(data: bytes | None, prefix: bytes, count: int) -> tuple[int, ..
 
 
 def encode_client_link_callback(action: str, car_id: int, page: int, extra: int | None = None) -> bytes:
-    """action: screen/username/invite/cancel/replace/unlink/unlink_yes —
+    """action: screen/name/name_clear/telegram/telegram_clear/invite_screen/
+    request/invite/cancel/unlink/unlink_yes (и старые username/replace) —
     car_id:page; pick — car_id:page:pick_page; pick_user — car_id:page:user_id."""
     values = [car_id, page] + ([extra] if extra is not None else [])
     return _CLIENT_LINK_PREFIXES[action] + ":".join(str(value) for value in values).encode("ascii")
@@ -445,40 +451,71 @@ def client_link_confirm_keyboard(link_id: int) -> list[list[Button]]:
 
 
 def client_link_screen_keyboard(
-    car_id: int, page: int, *, state: str, choosing: bool, has_name: bool = False, show_name: bool = True,
+    car_id: int, page: int, *, has_name: bool = False, has_contact: bool = False,
+    invite_pending: bool = False, link_active: bool = False,
 ) -> list[list[Button]]:
-    """state: none/expired/pending_user/pending_invite/active. choosing —
-    показаны способы привязки (нет клиента, приглашение ждёт/истекло, замена).
-    show_name — кнопки имени клиента (✏️, а при имени ещё 🗑)."""
-    rows = []
-    if show_name:
-        name_row = [Button.inline(texts.CLIENT_NAME_EDIT_LABEL, encode_client_link_callback("name", car_id, page))]
-        if has_name:
-            name_row.append(Button.inline(
-                texts.CLIENT_NAME_CLEAR_LABEL, encode_client_link_callback("name_clear", car_id, page),
-            ))
-        rows.append(name_row)
-    if choosing:
-        invite_label = (
-            texts.CLIENT_LINK_NEW_INVITE_LABEL if state in ("pending_user", "pending_invite", "expired")
-            else texts.CLIENT_LINK_INVITE_LABEL
-        )
-        rows += [
-            [Button.inline(texts.CLIENT_LINK_USERNAME_LABEL, encode_client_link_callback("username", car_id, page))],
-            [Button.inline(texts.CLIENT_LINK_PICK_LABEL, encode_client_link_callback("pick", car_id, page, 0))],
-            [Button.inline(invite_label, encode_client_link_callback("invite", car_id, page))],
-        ]
-        if state in ("pending_user", "pending_invite"):
-            rows.append([Button.inline(
-                texts.CLIENT_LINK_CANCEL_INVITE_LABEL, encode_client_link_callback("cancel", car_id, page),
-            )])
-    if state == "active" and not choosing:
-        rows += [
-            [Button.inline(texts.CLIENT_LINK_REPLACE_LABEL, encode_client_link_callback("replace", car_id, page))],
-            [Button.inline(texts.CLIENT_LINK_UNLINK_LABEL, encode_client_link_callback("unlink", car_id, page))],
-        ]
-    rows.append([Button.inline(BACK_LABEL, encode_manager_car_open_callback(car_id, page))])
+    """Экран «👤 Данные клиента»:
+      [✏️ Изменить имя] (+ [🗑 Удалить имя], если имя есть)
+      [🔗 Указать Telegram] (+ [🗑 Удалить Telegram], если контакт есть)
+      [📨 Пригласить клиента]
+      [❌ Отменить приглашение]  — приглашение ждёт подтверждения
+      [❌ Отвязать клиента]      — есть подтверждённая привязка
+      [❌ Отмена]                — назад к деталям машины (та же страница списка);
+                                   любая кнопка закрывает незавершённый ввод."""
+    name_row = [Button.inline(texts.CLIENT_NAME_EDIT_LABEL, encode_client_link_callback("name", car_id, page))]
+    if has_name:
+        name_row.append(Button.inline(
+            texts.CLIENT_NAME_CLEAR_LABEL, encode_client_link_callback("name_clear", car_id, page),
+        ))
+    telegram_row = [Button.inline(
+        texts.CLIENT_TELEGRAM_EDIT_LABEL, encode_client_link_callback("telegram", car_id, page),
+    )]
+    if has_contact:
+        telegram_row.append(Button.inline(
+            texts.CLIENT_TELEGRAM_CLEAR_LABEL, encode_client_link_callback("telegram_clear", car_id, page),
+        ))
+    rows = [
+        name_row,
+        telegram_row,
+        [Button.inline(texts.CLIENT_INVITE_LABEL, encode_client_link_callback("invite_screen", car_id, page))],
+    ]
+    if invite_pending:
+        rows.append([Button.inline(
+            texts.CLIENT_LINK_CANCEL_INVITE_LABEL, encode_client_link_callback("cancel", car_id, page),
+        )])
+    if link_active:
+        rows.append([Button.inline(
+            texts.CLIENT_LINK_UNLINK_LABEL, encode_client_link_callback("unlink", car_id, page),
+        )])
+    rows.append([Button.inline(CANCEL_BUTTON_LABEL, encode_manager_car_open_callback(car_id, page))])
     return rows
+
+
+def client_invite_screen_keyboard(
+    car_id: int, page: int, *, request_username: str | None, new_invite: bool,
+) -> list[list[Button]]:
+    """«📨 Пригласить клиента»: запрос сохранённому контакту (только если он
+    пользователь бота; при нажатии контакт заново читается из БД),
+    ссылка-приглашение, выбор из пользователей бота, «⬅️ Назад» — к
+    «👤 Данные клиента»."""
+    rows = []
+    if request_username:
+        rows.append([Button.inline(
+            texts.format_client_invite_request_label(request_username),
+            encode_client_link_callback("request", car_id, page),
+        )])
+    invite_label = texts.CLIENT_LINK_NEW_INVITE_LABEL if new_invite else texts.CLIENT_LINK_INVITE_LABEL
+    rows += [
+        [Button.inline(invite_label, encode_client_link_callback("invite", car_id, page))],
+        [Button.inline(texts.CLIENT_LINK_PICK_LABEL, encode_client_link_callback("pick", car_id, page, 0))],
+        [Button.inline(BACK_LABEL, encode_client_link_callback("screen", car_id, page))],
+    ]
+    return rows
+
+
+def client_link_back_keyboard(car_id: int, page: int) -> list[list[Button]]:
+    """Под ссылкой-приглашением и «запрос отправлен» — «⬅️ Назад» к «👤 Данные клиента»."""
+    return [[Button.inline(BACK_LABEL, encode_client_link_callback("screen", car_id, page))]]
 
 
 def client_link_pick_keyboard(
