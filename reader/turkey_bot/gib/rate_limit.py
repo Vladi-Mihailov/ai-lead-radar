@@ -11,8 +11,15 @@
 Поведение (одно на все источники — плановый проход, его повтор, ручная
 проверка, "🔄 Проверить авто с задолженностью": все идут через ОДИН
 UnifiedTurkeyCheckService процесса):
-  - между попытками GİB не меньше MIN_ATTEMPT_INTERVAL_SECONDS (5 с —
-    не больше 12 запросов в минуту, без всплесков);
+  - между попытками GİB не меньше MIN_ATTEMPT_INTERVAL_SECONDS (10 с;
+    до 17.12.2026 — 5 с). Интервал считается от КОНЦА предыдущей попытки
+    (note_attempt_finished), поэтому между последним запросом одной
+    попытки (submit) и первым запросом следующей — в том числе повтора
+    после ошибки CAPTCHA — не меньше 10 с. 16.12.2026 плановый проход
+    после ускорения Avrasya (PR #97) шёл со скоростью около 12 попыток в
+    минуту и получил 429 после 51 запроса (без Retry-After), 21 машина
+    ушла на следующий день; решение владельца 17.12 — 10 с, суточный
+    бюджет 100 и очередь без изменений;
   - HTTP 429 без Retry-After: если за сегодняшние стамбульские сутки уже
     отправлено DAILY_SUBMIT_QUOTA запросов — пауза до ближайшей полуночи
     по Стамбулу; иначе ступенями по 429 подряд: первый (похоже на
@@ -20,9 +27,9 @@ UnifiedTurkeyCheckService процесса):
     до полуночи по Стамбулу. Ответ на запрос проверки (submit) с любым
     статусом, кроме 429, и смена суток обнуляют цепочку;
   - HTTP 429 с Retry-After — пауза не короче указанного (не больше
-    суток); если лимит уже явно исчерпан или 429 повторяется, ждём не
-    меньше, чем по правилу выше, иначе каждая машина слала бы запрос в
-    жёсткую блокировку;
+    суток) и не короче, чем по правилу выше (с 17.12.2026 — и для первого
+    429: маленький Retry-After не даёт немедленного повтора), иначе
+    каждая машина слала бы запрос в жёсткую блокировку;
   - во время паузы GİB не запрашивается вовсе: проверка GİB сразу
     возвращает ERROR "rate_limited" (не "долга нет"), Avrasya и KGM
     проверяются как обычно; пропущенные машины НЕ перепроверяются массово
@@ -48,7 +55,7 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 
 DAILY_SUBMIT_QUOTA = 200
-MIN_ATTEMPT_INTERVAL_SECONDS = 5.0
+MIN_ATTEMPT_INTERVAL_SECONDS = 10.0
 SHORT_PAUSE_SECONDS = 120
 MEDIUM_PAUSE_SECONDS = 15 * 60
 MAX_PAUSE_SECONDS = 24 * 3600
@@ -147,6 +154,12 @@ class GibRateLimiter:
             self._last_attempt_at = self._monotonic()
             return True
 
+    def note_attempt_finished(self) -> None:
+        """Попытка, разрешённая before_attempt, закончилась (ответ submit,
+        ошибка или неудачная CAPTCHA): следующий интервал отсчитывается от
+        этого момента, а не от начала попытки."""
+        self._last_attempt_at = self._monotonic()
+
     def note_submit(self) -> None:
         """Отправляется запрос проверки (submit) — именно их считает GİB."""
         self._roll_day(self._clock())
@@ -168,12 +181,13 @@ class GibRateLimiter:
         else:
             rule = now + timedelta(seconds=self._short_pause), REASON_BURST
         seconds = parse_retry_after(retry_after, now)
-        if seconds is None:
-            until, reason = rule
-        else:
-            until, reason = now + timedelta(seconds=min(seconds, MAX_PAUSE_SECONDS)), REASON_RETRY_AFTER
-            if (quota_reached or self._consecutive_429 >= 2) and rule[0] > until:
-                until, reason = rule
+        until, reason = rule
+        if seconds is not None:
+            # Retry-After соблюдается, но пауза никогда не короче правила:
+            # маленький Retry-After (например, 0) не даёт немедленного повтора.
+            retry_until = now + timedelta(seconds=min(seconds, MAX_PAUSE_SECONDS))
+            if retry_until >= until:
+                until, reason = retry_until, REASON_RETRY_AFTER
         if self._paused_until is None or until > self._paused_until:
             self._paused_until = until
         logger.warning(

@@ -68,16 +68,38 @@ def _limiter(clock):
 
 # ---- Ограничитель ----
 
-async def test_attempts_are_spaced_by_five_seconds():
+def test_default_interval_is_ten_seconds():
+    """Решение владельца 17.12.2026: 10 с между попытками GİB (было 5 с)."""
+    from reader.turkey_bot.gib.rate_limit import MIN_ATTEMPT_INTERVAL_SECONDS
+
+    assert MIN_ATTEMPT_INTERVAL_SECONDS == 10.0
+    assert GibRateLimiter()._min_interval == 10.0
+
+
+async def test_attempts_are_spaced_by_ten_seconds():
     clock = _Clock()
     limiter = _limiter(clock)
     assert await limiter.before_attempt() and clock.sleeps == []
     clock.advance(1.5)
     assert await limiter.before_attempt()
-    assert clock.sleeps == [pytest.approx(3.5)]
-    clock.advance(7)
+    assert clock.sleeps == [pytest.approx(8.5)]
+    clock.advance(12)
     assert await limiter.before_attempt()
-    assert clock.sleeps == [pytest.approx(3.5)]
+    assert clock.sleeps == [pytest.approx(8.5)]
+
+
+async def test_interval_counts_from_the_end_of_the_previous_attempt():
+    """Попытка шла 4 с (страница, CAPTCHA, submit): следующая — через 10 с
+    после её конца, а не через 10 с после начала."""
+    clock = _Clock()
+    limiter = _limiter(clock)
+    assert await limiter.before_attempt()
+    clock.advance(4)
+    limiter.note_attempt_finished()
+    clock.advance(3)
+    assert await limiter.before_attempt()
+    assert clock.sleeps == [pytest.approx(7.0)]
+    assert clock.now == _T0 + timedelta(seconds=14)
 
 
 async def test_retry_after_seconds_is_respected_exactly():
@@ -133,14 +155,22 @@ def test_the_429_chain_and_counter_restart_with_the_new_istanbul_day():
     assert limiter.on_rate_limited(None) == (clock.now + timedelta(seconds=120), REASON_BURST)
 
 
-def test_small_retry_after_is_honoured_but_not_shorter_than_the_rule_when_429_repeats():
+def test_small_retry_after_never_shortens_the_rule_pause():
+    """Решение владельца 17.12.2026: маленький Retry-After (0, 30 с) не даёт
+    немедленного повтора — и для первого 429 пауза не короче 120 с."""
     clock = _Clock()
     limiter = _limiter(clock)
-    assert limiter.on_rate_limited("0") == (clock.now, REASON_RETRY_AFTER)
-    clock.advance(5)
+    assert limiter.on_rate_limited("0") == (clock.now + timedelta(seconds=120), REASON_BURST)
+    clock.advance(121)
     assert limiter.on_rate_limited("0") == (clock.now + timedelta(minutes=15), REASON_REPEATED)
-    clock.advance(15 * 60)
+    clock.advance(15 * 60 + 1)
     assert limiter.on_rate_limited("30") == (_RESET, REASON_DAILY_QUOTA)
+
+
+def test_first_429_small_retry_after_waits_the_short_pause_and_longer_retry_after_wins():
+    clock = _Clock()
+    assert _limiter(clock).on_rate_limited("30") == (_T0 + timedelta(seconds=120), REASON_BURST)
+    assert _limiter(clock).on_rate_limited("300") == (_T0 + timedelta(seconds=300), REASON_RETRY_AFTER)
 
 
 def test_retry_after_after_the_quota_is_reached_waits_for_the_reset():
@@ -170,7 +200,7 @@ async def test_pacing_uses_a_monotonic_clock_not_the_wall_clock():
 
     limiter = GibRateLimiter(clock=wall, sleep=sleep, monotonic=lambda: mono[0])
     assert await limiter.before_attempt()
-    mono[0] += 7
+    mono[0] += 11
     wall.advance(-600)  # системные часы перевели назад на 10 минут
     assert await limiter.before_attempt()
     assert sleeps == []
@@ -376,6 +406,27 @@ async def test_retry_after_from_gib_is_respected_by_the_next_checks():
         == ProviderStatus.HAS_DEBT
 
 
+async def test_retry_after_zero_does_not_allow_an_immediate_retry():
+    clock = _Clock()
+    no_debt = _ok({"messages": [{"type": "ERROR", "text": _NO_DEBT_TEXT}]})
+    gib = _Gib({_PLATE: [_too_many("0"), no_debt]})
+    service, _, _ = _service(gib, clock)
+    first = await service.check(_PLATE, max_attempts=35, mode="scheduled")
+    assert first.provider_result("gib").error_type == "rate_limited"
+    requests_after_429 = gib.requests
+
+    clock.advance(30)
+    paused = await service.check(_PLATE, max_attempts=35, mode="scheduled")
+    assert paused.provider_result("gib").error_type == "rate_limited"
+    assert paused.provider_result("gib").status == ProviderStatus.ERROR  # не "долга нет"
+    assert gib.requests == requests_after_429
+
+    clock.advance(91)  # 121 с после 429 — короткая пауза закончилась
+    resumed = await service.check(_PLATE, max_attempts=35, mode="scheduled")
+    assert resumed.provider_result("gib").status == ProviderStatus.NO_DEBT
+    assert gib.submits == [_PLATE, _PLATE]
+
+
 async def test_gib_attempts_are_paced_across_checks_and_captcha_retries():
     clock = _Clock()
     rejected = {"messages": [{"type": "ERROR",
@@ -387,7 +438,114 @@ async def test_gib_attempts_are_paced_across_checks_and_captcha_retries():
     await service.check(_PLATE, max_attempts=25, mode="scheduled")
 
     assert gib.submits == [_PLATE] * 3
-    assert clock.sleeps == [pytest.approx(5.0), pytest.approx(5.0)]
+    assert clock.sleeps == [pytest.approx(10.0), pytest.approx(10.0)]
+
+
+async def test_every_gib_request_comes_at_least_ten_seconds_after_the_previous_attempt_ended():
+    """Запросы GİB идут не мгновенно (здесь каждый — 1 с): между последним
+    запросом одной попытки и первым запросом следующей — не меньше 10 с,
+    и при повторе после отказа CAPTCHA, и между машинами."""
+    clock = _Clock()
+    rejected = {"messages": [{"type": "ERROR",
+                              "text": "Güvenlik kodunu yanlış girdiniz. Lütfen kontrol ederek tekrar deneyiniz."}]}
+    gib = _Gib({_PLATE: [_ok(rejected), _ok(_borclar("3000.00")), _ok(_borclar("3000.00"))]})
+    stamps: list[tuple[str, datetime]] = []
+    inner = gib.handler
+
+    def slow_handler(request):
+        clock.advance(1)
+        kind = "submit" if request.method == "POST" else (
+            "captcha" if str(request.url).endswith("/captcha/getnewcaptcha") else "page")
+        stamps.append((kind, clock.now))
+        return inner(request)
+
+    gib.handler = slow_handler
+    service, _, _ = _service(gib, clock)
+
+    await service.check(_PLATE, max_attempts=25, mode="scheduled")  # отказ CAPTCHA, затем долг
+    await service.check(_PLATE, max_attempts=25, mode="scheduled")
+
+    assert gib.submits == [_PLATE] * 3
+    submit_indexes = [i for i, (kind, _) in enumerate(stamps) if kind == "submit"]
+    assert len(submit_indexes) == 3
+    for index in submit_indexes[:-1]:
+        gap = (stamps[index + 1][1] - stamps[index][1]).total_seconds()
+        assert gap >= 10, stamps
+    assert stamps[-1][0] == "submit"
+
+
+class _ScriptedCaptcha:
+    def __init__(self, codes):
+        self.codes = list(codes)
+
+    async def resolve(self, *, provider, image_png):
+        return self.codes.pop(0) if self.codes else "ABCDE"
+
+
+@pytest.mark.parametrize("scenario", ["transport_error", "captcha_unavailable", "captcha_rejected"])
+async def test_next_gib_attempt_starts_ten_seconds_after_the_previous_attempt_ended(scenario):
+    """Review: запрос занимает время (страница и CAPTCHA — 1 с, submit и
+    оборвавшееся соединение — 4 с). Новая попытка (следующая машина или
+    повтор) начинается не раньше чем через 10 с после КОНЦА последнего
+    запроса предыдущей — при ошибке соединения, нераспознанной и отклонённой
+    CAPTCHA."""
+    clock = _Clock()
+    rejected = {"messages": [{"type": "ERROR",
+                              "text": "Güvenlik kodunu yanlış girdiniz. Lütfen kontrol ederek tekrar deneyiniz."}]}
+    first_car, second_car = "AA1111TST", "BB2222TST"
+    answers = {first_car: [_ok(_borclar("3000.00"))], second_car: [_ok(_borclar("3000.00"))]}
+    if scenario == "captcha_rejected":
+        answers[first_car] = [_ok(rejected), _ok(_borclar("3000.00"))]
+    gib = _Gib(answers)
+    inner = gib.handler
+    requests: list[tuple[str, datetime, datetime]] = []  # (kind, start, end)
+    fail_first_page = [scenario == "transport_error"]
+
+    def timed_handler(request):
+        url = str(request.url)
+        kind = "submit" if request.method == "POST" else (
+            "captcha" if url.endswith("/captcha/getnewcaptcha") else "page")
+        start = clock.now
+        if kind == "page" and fail_first_page[0]:
+            fail_first_page[0] = False
+            clock.advance(4)
+            requests.append((kind, start, clock.now))
+            raise httpx.ConnectError("connection reset", request=request)
+        clock.advance(4 if kind == "submit" else 1)
+        requests.append((kind, start, clock.now))
+        return inner(request)
+
+    gib.handler = timed_handler
+    avrasya = _CountingProvider(
+        AvrasyaCaptchaChallenge(image_png=b"A"),
+        AvrasyaSubmitOutcome(kind="no_debt", status_code=404, messages=(), raw_data=None),
+    )
+    kgm = _CountingProvider(
+        KgmCaptchaChallenge(image_png=b"K"),
+        KgmSubmitOutcome(kind="no_debt", kgm_total=Decimal(0), yid_total=Decimal(0), grand_total=Decimal(0)),
+    )
+    service = UnifiedTurkeyCheckService(
+        gib.factory, lambda: (_Closeable(), avrasya), lambda: (_Closeable(), kgm),
+        captcha_resolver=_ScriptedCaptcha([""] if scenario == "captcha_unavailable" else []),
+        gib_rate_limiter=_limiter(clock),
+    )
+
+    first = await service.check(first_car, max_attempts=5, mode="scheduled")
+    second = await service.check(second_car, max_attempts=5, mode="scheduled")
+
+    expected_first = ProviderStatus.ERROR if scenario == "transport_error" else ProviderStatus.HAS_DEBT
+    assert first.provider_result("gib").status == expected_first
+    assert second.provider_result("gib").status == ProviderStatus.HAS_DEBT
+    # Начало новой попытки: страница (новая машина) или CAPTCHA не сразу после страницы (повтор).
+    attempt_starts = [
+        i for i, (kind, _, _) in enumerate(requests)
+        if i > 0 and (kind == "page" or (kind == "captcha" and requests[i - 1][0] != "page"))
+    ]
+    # Ошибка соединения — без повтора (только следующая машина); CAPTCHA — повтор и следующая машина.
+    assert len(attempt_starts) == (1 if scenario == "transport_error" else 2), requests
+    for i in attempt_starts:
+        gap = (requests[i][1] - requests[i - 1][2]).total_seconds()
+        assert gap >= 10, (scenario, i, gap)
 
 
 # ---- Плановый проход на настоящих репозиториях ----
