@@ -474,6 +474,80 @@ async def test_every_gib_request_comes_at_least_ten_seconds_after_the_previous_a
     assert stamps[-1][0] == "submit"
 
 
+class _ScriptedCaptcha:
+    def __init__(self, codes):
+        self.codes = list(codes)
+
+    async def resolve(self, *, provider, image_png):
+        return self.codes.pop(0) if self.codes else "ABCDE"
+
+
+@pytest.mark.parametrize("scenario", ["transport_error", "captcha_unavailable", "captcha_rejected"])
+async def test_next_gib_attempt_starts_ten_seconds_after_the_previous_attempt_ended(scenario):
+    """Review: запрос занимает время (страница и CAPTCHA — 1 с, submit и
+    оборвавшееся соединение — 4 с). Новая попытка (следующая машина или
+    повтор) начинается не раньше чем через 10 с после КОНЦА последнего
+    запроса предыдущей — при ошибке соединения, нераспознанной и отклонённой
+    CAPTCHA."""
+    clock = _Clock()
+    rejected = {"messages": [{"type": "ERROR",
+                              "text": "Güvenlik kodunu yanlış girdiniz. Lütfen kontrol ederek tekrar deneyiniz."}]}
+    first_car, second_car = "AA1111TST", "BB2222TST"
+    answers = {first_car: [_ok(_borclar("3000.00"))], second_car: [_ok(_borclar("3000.00"))]}
+    if scenario == "captcha_rejected":
+        answers[first_car] = [_ok(rejected), _ok(_borclar("3000.00"))]
+    gib = _Gib(answers)
+    inner = gib.handler
+    requests: list[tuple[str, datetime, datetime]] = []  # (kind, start, end)
+    fail_first_page = [scenario == "transport_error"]
+
+    def timed_handler(request):
+        url = str(request.url)
+        kind = "submit" if request.method == "POST" else (
+            "captcha" if url.endswith("/captcha/getnewcaptcha") else "page")
+        start = clock.now
+        if kind == "page" and fail_first_page[0]:
+            fail_first_page[0] = False
+            clock.advance(4)
+            requests.append((kind, start, clock.now))
+            raise httpx.ConnectError("connection reset", request=request)
+        clock.advance(4 if kind == "submit" else 1)
+        requests.append((kind, start, clock.now))
+        return inner(request)
+
+    gib.handler = timed_handler
+    avrasya = _CountingProvider(
+        AvrasyaCaptchaChallenge(image_png=b"A"),
+        AvrasyaSubmitOutcome(kind="no_debt", status_code=404, messages=(), raw_data=None),
+    )
+    kgm = _CountingProvider(
+        KgmCaptchaChallenge(image_png=b"K"),
+        KgmSubmitOutcome(kind="no_debt", kgm_total=Decimal(0), yid_total=Decimal(0), grand_total=Decimal(0)),
+    )
+    service = UnifiedTurkeyCheckService(
+        gib.factory, lambda: (_Closeable(), avrasya), lambda: (_Closeable(), kgm),
+        captcha_resolver=_ScriptedCaptcha([""] if scenario == "captcha_unavailable" else []),
+        gib_rate_limiter=_limiter(clock),
+    )
+
+    first = await service.check(first_car, max_attempts=5, mode="scheduled")
+    second = await service.check(second_car, max_attempts=5, mode="scheduled")
+
+    expected_first = ProviderStatus.ERROR if scenario == "transport_error" else ProviderStatus.HAS_DEBT
+    assert first.provider_result("gib").status == expected_first
+    assert second.provider_result("gib").status == ProviderStatus.HAS_DEBT
+    # Начало новой попытки: страница (новая машина) или CAPTCHA не сразу после страницы (повтор).
+    attempt_starts = [
+        i for i, (kind, _, _) in enumerate(requests)
+        if i > 0 and (kind == "page" or (kind == "captcha" and requests[i - 1][0] != "page"))
+    ]
+    # Ошибка соединения — без повтора (только следующая машина); CAPTCHA — повтор и следующая машина.
+    assert len(attempt_starts) == (1 if scenario == "transport_error" else 2), requests
+    for i in attempt_starts:
+        gap = (requests[i][1] - requests[i - 1][2]).total_seconds()
+        assert gap >= 10, (scenario, i, gap)
+
+
 # ---- Плановый проход на настоящих репозиториях ----
 
 @pytest.fixture
