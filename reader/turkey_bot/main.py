@@ -61,6 +61,7 @@ from telethon import TelegramClient
 from reader.jobs.scheduler import Scheduler
 from reader.logging_setup import setup_logging
 from reader.settings import ConfigError, load_settings
+from reader.turkey_bot.avrasya.switch import avrasya_checks_enabled_from_env
 from reader.turkey_bot.client_links import (
     TurkeyClientLinkRepository,
     TurkeyClientLinkService,
@@ -236,6 +237,10 @@ async def run() -> None:
         # пауза после HTTP 429 (см. reader/turkey_bot/gib/rate_limit.py).
         gib_rate_limiter=GibRateLimiter(),
         gib_daily_budget=gib_daily_budget,
+        # Автоматические проверки Avrasya — только при TURKEY_AVRASYA_CHECKS=on
+        # (решение владельца до согласия ATAŞ, см. reader/turkey_bot/avrasya/
+        # switch.py); одна строка лога при старте.
+        avrasya_enabled=avrasya_checks_enabled_from_env(os.environ),
     )
     # Trusted-manager "🔄 Проверить авто с задолженностью" (см. задачу
     # "manual Turkey debt refresh") — переиспользует ТЕ ЖЕ garage_repository/

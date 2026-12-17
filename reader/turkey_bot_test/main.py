@@ -23,7 +23,9 @@ Europe/Istanbul (см. reader/turkey_bot_test/monitoring/scheduler_job.py) —
     data/users.db;
   - НИЧЕГО из reader/turkey_bot/*, reader/public_bot/*, reader/fines/* не
     импортируется (кроме reader/jobs/*, см. выше — bot-agnostic
-    инфраструктура, явно разрешённая design report решением п.1/п.8).
+    инфраструктура, явно разрешённая design report решением п.1/п.8, и
+    выключателя Avrasya reader/turkey_bot/avrasya/switch.py — одна
+    переменная TURKEY_AVRASYA_CHECKS на оба бота).
 
 Запускается только вручную/через systemd:
     python -m reader.turkey_bot_test.main"""
@@ -44,6 +46,8 @@ from telethon import TelegramClient
 from reader.jobs.scheduler import Scheduler
 from reader.logging_setup import setup_logging
 from reader.settings import ConfigError, load_settings
+from reader.turkey_bot.avrasya.switch import avrasya_checks_enabled_from_env
+from reader.turkey_bot_test.avrasya.session import AvrasyaTransportError
 from reader.turkey_bot_test.conversation import ConversationController
 from reader.turkey_bot_test.conversation_state_repository import (
     TurkeyConversationStateRepository,
@@ -138,6 +142,44 @@ async def _run_concurrently(coroutines: list) -> None:
             raise exc
 
 
+# Выключатель автоматических проверок Avrasya — общий с production
+# (TURKEY_AVRASYA_CHECKS, см. reader/turkey_bot/avrasya/switch.py): клон
+# тоже собран на настоящей фабрике Avrasya и распознаёт CAPTCHA программой.
+_AVRASYA_DISABLED_MESSAGE = "Avrasya: автоматические проверки выключены (TURKEY_AVRASYA_CHECKS)"
+
+
+class _DisabledAvrasyaProvider:
+    """Каждая попытка сразу AvrasyaTransportError — в check_service клона
+    это ERROR "transport_error" (не "долга нет") без клиента и запросов;
+    тот же приём, что _DisabledGibProvider клона."""
+
+    async def start(self):
+        raise AvrasyaTransportError(_AVRASYA_DISABLED_MESSAGE)
+
+    async def refresh_captcha(self):
+        raise AvrasyaTransportError(_AVRASYA_DISABLED_MESSAGE)
+
+    async def submit(self, **_kwargs):
+        raise AvrasyaTransportError(_AVRASYA_DISABLED_MESSAGE)
+
+
+class _NoNetworkClient:
+    async def aclose(self) -> None:
+        return None
+
+
+def _disabled_avrasya_check_factory() -> tuple[_NoNetworkClient, _DisabledAvrasyaProvider]:
+    return _NoNetworkClient(), _DisabledAvrasyaProvider()
+
+
+def _avrasya_check_factory_from_env(env):
+    """on — настоящая фабрика без изменений, иначе — без сети (см.
+    _DisabledAvrasyaProvider); одна строка лога при старте."""
+    if avrasya_checks_enabled_from_env(env):
+        return default_avrasya_check_factory
+    return _disabled_avrasya_check_factory
+
+
 async def run() -> None:
     settings = load_settings(CONFIG_PATH)
     setup_logging(settings.app.log_level)
@@ -164,7 +206,7 @@ async def run() -> None:
         known_users_repository, run_repository, subscription_repository,
     )
     check_service = UnifiedTurkeyCheckService(
-        default_gib_check_factory, default_avrasya_check_factory, default_kgm_check_factory,
+        default_gib_check_factory, _avrasya_check_factory_from_env(os.environ), default_kgm_check_factory,
     )
 
     try:
