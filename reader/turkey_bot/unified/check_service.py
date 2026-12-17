@@ -588,55 +588,62 @@ class UnifiedTurkeyCheckService:
                     # же проверки идут как обычно.
                     _log_attempt(plate, "gib", mode, attempt, max_attempts, "rate_limited")
                     return _error_result("gib", "rate_limited", checked_at=_now())
-                if budget is not None and not budget.try_consume():
-                    # Суточный лимит GİB исчерпан: попытка не делается вовсе
-                    # (ERROR, не "долга нет"; сохранённые суммы не меняются).
-                    logger.info(
-                        "Turkey unified check attempt: provider=gib mode=%s attempt=%d/%d result=daily_quota",
-                        mode, attempt, max_attempts,
-                    )
-                    return _error_result("gib", "daily_quota", checked_at=_now())
+                # Конец попытки (ответ, ошибка, неудачная CAPTCHA) отмечается в
+                # ограничителе: следующий запрос GİB — не раньше чем через
+                # MIN_ATTEMPT_INTERVAL_SECONDS после него (см. gib/rate_limit.py).
                 try:
-                    challenge = await provider.start() if attempt == 1 else await provider.refresh_captcha()
-                except GibRateLimitedError as exc:
-                    return self._gib_rate_limited(plate, mode, attempt, max_attempts, exc)
-                except GibTransportError:
-                    _log_attempt(plate, "gib", mode, attempt, max_attempts, "transport_error")
-                    return _error_result("gib", "transport_error", checked_at=_now())
+                    if budget is not None and not budget.try_consume():
+                        # Суточный лимит GİB исчерпан: попытка не делается вовсе
+                        # (ERROR, не "долга нет"; сохранённые суммы не меняются).
+                        logger.info(
+                            "Turkey unified check attempt: provider=gib mode=%s attempt=%d/%d result=daily_quota",
+                            mode, attempt, max_attempts,
+                        )
+                        return _error_result("gib", "daily_quota", checked_at=_now())
+                    try:
+                        challenge = await provider.start() if attempt == 1 else await provider.refresh_captcha()
+                    except GibRateLimitedError as exc:
+                        return self._gib_rate_limited(plate, mode, attempt, max_attempts, exc)
+                    except GibTransportError:
+                        _log_attempt(plate, "gib", mode, attempt, max_attempts, "transport_error")
+                        return _error_result("gib", "transport_error", checked_at=_now())
 
-                captcha_code = await self._captcha_resolver.resolve(
-                    provider="gib", image_png=challenge.image_png,
-                )
-                if not captcha_code:
-                    last_error_type = "captcha_unavailable"
-                    _log_attempt(plate, "gib", mode, attempt, max_attempts, last_error_type)
-                    continue
-
-                if limiter is not None:
-                    limiter.note_submit()
-                try:
-                    outcome = await provider.submit(
-                        plate=plate, image_id=challenge.image_id, captcha_code=captcha_code,
+                    captcha_code = await self._captcha_resolver.resolve(
+                        provider="gib", image_png=challenge.image_png,
                     )
-                except GibRateLimitedError as exc:
-                    return self._gib_rate_limited(plate, mode, attempt, max_attempts, exc)
-                except GibTransportError:
-                    _log_attempt(plate, "gib", mode, attempt, max_attempts, "transport_error")
-                    return _error_result("gib", "transport_error", checked_at=_now())
-                if limiter is not None:
-                    limiter.note_not_rate_limited()
+                    if not captcha_code:
+                        last_error_type = "captcha_unavailable"
+                        _log_attempt(plate, "gib", mode, attempt, max_attempts, last_error_type)
+                        continue
 
-                if outcome.kind == "rejected":
-                    last_error_type = "captcha_rejected"
-                    _log_attempt(plate, "gib", mode, attempt, max_attempts, last_error_type)
-                    continue
+                    if limiter is not None:
+                        limiter.note_submit()
+                    try:
+                        outcome = await provider.submit(
+                            plate=plate, image_id=challenge.image_id, captcha_code=captcha_code,
+                        )
+                    except GibRateLimitedError as exc:
+                        return self._gib_rate_limited(plate, mode, attempt, max_attempts, exc)
+                    except GibTransportError:
+                        _log_attempt(plate, "gib", mode, attempt, max_attempts, "transport_error")
+                        return _error_result("gib", "transport_error", checked_at=_now())
+                    if limiter is not None:
+                        limiter.note_not_rate_limited()
 
-                _log_attempt(plate, "gib", mode, attempt, max_attempts, outcome.kind)
-                _log_finished(plate, "gib", mode, attempt, outcome.kind)
-                if outcome.kind == "has_debt":
-                    translated_fines = await self._translate_gib_fines(outcome.fines)
-                    outcome = replace(outcome, fines=translated_fines)
-                return _gib_outcome_to_result(outcome, checked_at=_now())
+                    if outcome.kind == "rejected":
+                        last_error_type = "captcha_rejected"
+                        _log_attempt(plate, "gib", mode, attempt, max_attempts, last_error_type)
+                        continue
+
+                    _log_attempt(plate, "gib", mode, attempt, max_attempts, outcome.kind)
+                    _log_finished(plate, "gib", mode, attempt, outcome.kind)
+                    if outcome.kind == "has_debt":
+                        translated_fines = await self._translate_gib_fines(outcome.fines)
+                        outcome = replace(outcome, fines=translated_fines)
+                    return _gib_outcome_to_result(outcome, checked_at=_now())
+                finally:
+                    if limiter is not None:
+                        limiter.note_attempt_finished()
 
             _log_finished(plate, "gib", mode, max_attempts, f"error({last_error_type})")
             return _error_result("gib", last_error_type, checked_at=_now())
