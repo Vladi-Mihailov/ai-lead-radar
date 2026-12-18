@@ -9,6 +9,7 @@
 
 import asyncio
 import re
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -399,6 +400,39 @@ async def test_unused_max_reserve_goes_to_telegram_plates(tmp_path):
     # MAX взял из резерва 1 попытку — оставшиеся 5 достались Telegram.
     assert world.gib.submits[0] == PLATE and sorted(world.gib.submits[1:]) == sorted(telegram_plates)
     assert world.budget.used_today() == 100
+
+
+async def test_max_reserve_is_per_day_a_repeated_pass_gets_only_the_rest(tmp_path):
+    world = World(tmp_path)
+    for plate in _MAX_PLATES[:3]:
+        world.max_car(plate)
+    await world.pass_and_notify()
+    assert sorted(world.gib.submits) == sorted(_MAX_PLATES[:3]) and world.budget.reserve_used_today() == 3
+
+    # Повторный проход в те же сутки (рестарт процесса в минуту прохода):
+    # резерв — только оставшиеся 2 попытки, третий новый номер MAX — после Telegram.
+    for plate in _MAX_PLATES[3:6]:
+        world.max_car(plate)
+    world.telegram_subscribe(PLATE2)
+    world.gib.submits.clear()
+    await world.pass_and_notify()
+    assert set(world.gib.submits[:2]) <= set(_MAX_PLATES[3:6]) and world.gib.submits[2] == PLATE2
+    assert sorted(world.gib.submits[:2] + world.gib.submits[3:]) == sorted(_MAX_PLATES[3:6])
+    assert world.budget.reserve_used_today() == 5
+
+
+async def test_max_reserve_failure_never_stops_the_telegram_pass(tmp_path):
+    world = World(tmp_path)
+    world.telegram_subscribe(PLATE2)
+    world.max_car(PLATE)
+
+    def broken(_attempts):
+        raise sqlite3.OperationalError("database is locked")
+
+    world.budget.reserve_for = broken
+    await world.pass_and_notify()
+    # Резерв не сработал — Telegram как обычно, номер MAX — в конце прохода.
+    assert world.gib.submits == [PLATE2, PLATE] and world.kgm.submits == [PLATE2, PLATE]
 
 
 async def test_max_reserve_rotates_so_no_max_plate_waits_forever(tmp_path):

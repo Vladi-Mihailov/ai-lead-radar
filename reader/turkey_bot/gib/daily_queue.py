@@ -47,7 +47,10 @@ HTTP-обращения попытки, поэтому расходуется и
 Резерв MAX (решение владельца 18.12.2026): до MAX_GIB_RESERVE попыток из тех
 же DAILY_REQUEST_LIMIT — номерам, на которые подписаны только в MAX, в начале
 прохода (GibDailyBudget.reserve_for). Лимит и интервал не меняются; что
-резерв не израсходовал, достаётся номерам Telegram в том же проходе.
+резерв не израсходовал, достаётся номерам Telegram в том же проходе. Резерв —
+на стамбульские сутки, а не на проход: израсходованное им хранится в
+turkey_gib_max_reserve, и повторный проход в те же сутки (рестарт процесса в
+минуту прохода) получает только остаток.
 """
 
 from __future__ import annotations
@@ -78,6 +81,11 @@ PRIORITY_RETRY_FAILURES = 1
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS turkey_gib_daily_budget (
+    quota_day   TEXT PRIMARY KEY,
+    used        INTEGER NOT NULL DEFAULT 0,
+    updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS turkey_gib_max_reserve (
     quota_day   TEXT PRIMARY KEY,
     used        INTEGER NOT NULL DEFAULT 0,
     updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -145,15 +153,24 @@ class GibDailyBudget:
 
     @contextmanager
     def reserve_for(self, attempts: int) -> Iterator[None]:
-        """Пока действует, списать можно не больше attempts попыток сверх уже
-        израсходованных за сутки — и, как всегда, не больше суточного лимита
-        (резерв номеров MAX в начале прохода, см. модуль docstring)."""
+        """Резерв номеров MAX в начале прохода (см. модуль docstring): пока
+        действует, списать можно не больше того, что осталось от attempts на
+        эти стамбульские сутки (резерв, уже израсходованный в них, не
+        возвращается), — и, как всегда, не больше суточного лимита. Попытки,
+        списанные внутри, учитываются как резерв суток."""
         previous = self._ceiling
-        self._ceiling = self.used_today() + max(0, attempts)
+        left = max(0, attempts - self.reserve_used_today())
+        self._ceiling = self.used_today() + left
         try:
             yield
         finally:
             self._ceiling = previous
+
+    def reserve_used_today(self) -> int:
+        row = self._conn.execute(
+            "SELECT used FROM turkey_gib_max_reserve WHERE quota_day = ?", (quota_day(self._clock()),),
+        ).fetchone()
+        return row[0] if row else 0
 
     def try_consume(self) -> bool:
         """Списать одну попытку за текущие стамбульские сутки. False — лимит
@@ -169,6 +186,13 @@ class GibDailyBudget:
                 "WHERE quota_day = ? AND used < ?",
                 (day, cap),
             )
+            if cursor.rowcount == 1 and self._ceiling is not None:
+                # Та же транзакция: попытка резерва MAX учтена ровно один раз.
+                self._conn.execute(
+                    "INSERT INTO turkey_gib_max_reserve (quota_day, used) VALUES (?, 1) "
+                    "ON CONFLICT (quota_day) DO UPDATE SET used = used + 1, updated_at = CURRENT_TIMESTAMP",
+                    (day,),
+                )
         if cursor.rowcount != 1:
             if cap < self._limit:
                 logger.info("GİB daily budget: резерв MAX на сутки %s израсходован", day)

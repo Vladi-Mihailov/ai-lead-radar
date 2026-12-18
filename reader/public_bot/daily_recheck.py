@@ -569,6 +569,12 @@ class DailyRecheckService:
             since_pause = 0
             first = True
             for car_number in self._repository.pending_plates(run_date):
+                if self._plate_filter is not None and self._plate_filter.unwatched([car_number]):
+                    # Подписчик MAX стал недоступен уже после выбора номеров
+                    # (исключён из допуска, пауза, MAX выключен и рестарт).
+                    self._repository.mark_item(run_date, car_number, state=ITEM_SKIPPED, now=self._clock())
+                    logger.info("Georgia daily recheck: skipped a plate monitored only via unavailable MAX")
+                    continue
                 if not first:
                     if since_pause >= self._batch_size:
                         await self._sleep(self._batch_pause_seconds)

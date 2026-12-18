@@ -872,11 +872,14 @@ class FineSubscriptionRepository:
         return {row[0] for row in rows}
 
     def max_created_only_car_numbers(self, car_numbers: list[str]) -> set[str]:
-        """Из car_numbers — номера, все задачи которых созданы из MAX
-        (владелец и чат 0) и ни у одной нет Telegram-подписки (архивные не в
-        счёт): за таким номером не следит ни Telegram-клиент, ни менеджер —
-        только MAX-подписки (см. reader/public_bot/unwatched_plates.py).
-        Номера без задач не возвращаются."""
+        """Из car_numbers — номера с задачей, созданной из MAX (владелец и
+        чат 0), за которыми не следит ни Telegram-клиент, ни менеджер — только
+        MAX-подписки (см. reader/public_bot/unwatched_plates.py). Следит:
+        любая задача с Telegram-подпиской (архивные не в счёт); задача
+        Telegram или менеджера — активная или с долгом по снимку (номер в
+        статистике долга перепроверяется по правилам Telegram). Неактивная
+        задача Telegram без подписок и долга (давно остановлена, завершена)
+        номер не держит. Номера без задачи из MAX не возвращаются."""
         plates = sorted(set(car_numbers))
         found: set[str] = set()
         for start in range(0, len(plates), 500):
@@ -887,13 +890,18 @@ class FineSubscriptionRepository:
                 SELECT t.car_number FROM fine_monitoring_tasks t
                 WHERE t.car_number IN ({placeholders})
                 GROUP BY t.car_number
-                HAVING SUM(
-                    CASE WHEN t.created_by_user_id = 0 AND t.telegram_chat_id = 0
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM fine_monitoring_subscriptions s
-                                  WHERE s.monitoring_task_id = t.id AND s.status != 'archived'
-                              )
-                         THEN 0 ELSE 1 END
+                HAVING SUM(t.created_by_user_id = 0 AND t.telegram_chat_id = 0) > 0
+                   AND SUM(
+                    CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM fine_monitoring_subscriptions s
+                            WHERE s.monitoring_task_id = t.id AND s.status != 'archived'
+                        ) THEN 1
+                        WHEN t.created_by_user_id = 0 AND t.telegram_chat_id = 0 THEN 0
+                        WHEN t.status = 'active' THEN 1
+                        WHEN COALESCE(t.last_successful_total_amount, 0) > 0 THEN 1
+                        ELSE 0
+                    END
                 ) = 0
                 """,
                 chunk,

@@ -89,23 +89,39 @@ def test_budget_allows_100_requests_and_refuses_the_101st(tmp_path):
     assert budget.used_today() == 100 and budget.remaining_today() == 0
 
 
-def test_reserve_caps_spending_inside_the_daily_limit_only_while_it_lasts(tmp_path):
-    budget = GibDailyBudget(tmp_path / "users.db", clock=_Clock())
+def test_reserve_is_per_istanbul_day_and_stays_inside_the_daily_limit(tmp_path):
+    clock = _Clock()
+    budget = GibDailyBudget(tmp_path / "users.db", clock=clock)
     assert MAX_GIB_RESERVE == 5
     for _ in range(10):
         budget.try_consume()
     with budget.reserve_for(MAX_GIB_RESERVE):
         assert budget.remaining_today() == 5
-        assert [budget.try_consume() for _ in range(6)] == [True] * 5 + [False]
-        assert budget.remaining_today() == 0
-    # После резерва — снова весь остаток суточного лимита.
-    assert budget.used_today() == 15 and budget.remaining_today() == 85
-    for _ in range(83):
-        budget.try_consume()
-    with budget.reserve_for(MAX_GIB_RESERVE):
-        assert budget.remaining_today() == 2
-        assert [budget.try_consume() for _ in range(3)] == [True, True, False]
-    assert budget.used_today() == DAILY_REQUEST_LIMIT and budget.try_consume() is False
+        assert [budget.try_consume() for _ in range(3)] == [True] * 3
+    assert budget.reserve_used_today() == 3
+    # После резерва — снова весь остаток суточного лимита; вне резерва
+    # попытки в резерв не засчитываются.
+    assert budget.used_today() == 13 and budget.remaining_today() == 87
+    budget.try_consume()
+    assert budget.reserve_used_today() == 3
+
+    # Повторный проход в те же сутки (рестарт): только остаток резерва.
+    restarted = GibDailyBudget(tmp_path / "users.db", clock=clock)
+    with restarted.reserve_for(MAX_GIB_RESERVE):
+        assert restarted.remaining_today() == 2
+        assert [restarted.try_consume() for _ in range(3)] == [True, True, False]
+    with restarted.reserve_for(MAX_GIB_RESERVE):
+        assert restarted.remaining_today() == 0 and restarted.try_consume() is False
+    assert restarted.used_today() == 16 and restarted.reserve_used_today() == 5
+
+    # Новые сутки — снова 5, но не сверх суточного лимита.
+    clock.next_day()
+    for _ in range(98):
+        restarted.try_consume()
+    with restarted.reserve_for(MAX_GIB_RESERVE):
+        assert restarted.remaining_today() == 2
+        assert [restarted.try_consume() for _ in range(3)] == [True, True, False]
+    assert restarted.used_today() == DAILY_REQUEST_LIMIT and restarted.try_consume() is False
 
 
 def test_budget_survives_a_restart(tmp_path):

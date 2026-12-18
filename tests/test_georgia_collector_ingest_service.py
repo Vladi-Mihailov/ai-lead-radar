@@ -261,11 +261,24 @@ def test_max_created_only_car_numbers_ignores_archived_subscriptions_only(tmp_pa
     _create_task(task_repo, "MIXED01", chat_id=0, created_by=0)
     _create_task(task_repo, "MIXED01")  # и задача Telegram на тот же номер
     _create_task(task_repo, "MANAGER", chat_id=-100222, created_by=5)  # номер менеджера без подписок
+    # Давно завершённая задача Telegram без подписок и долга номер не держит;
+    # остановленная с долгом по снимку — держит (статистика долга).
+    for car, amount in (("OLDTG01", 0), ("OLDDEBT", 120)):
+        old = _create_task(task_repo, car)
+        task_repo._conn.execute(
+            "UPDATE fine_monitoring_tasks SET status = 'completed', last_successful_total_amount = ? WHERE id = ?",
+            (amount, old.id),
+        )
+        task_repo._conn.commit()
+        _create_task(task_repo, car, chat_id=0, created_by=0)
+    only_old = _create_task(task_repo, "ONLYOLD")  # без задачи из MAX — не наш случай
+    task_repo._conn.execute("UPDATE fine_monitoring_tasks SET status = 'stopped' WHERE id = ?", (only_old.id,))
+    task_repo._conn.commit()
 
-    plates = ["MAX0001", "MAXSTOP", "MIXED01", "MANAGER", "NOTASKS"]
+    plates = ["MAX0001", "MAXSTOP", "MIXED01", "MANAGER", "NOTASKS", "OLDTG01", "OLDDEBT", "ONLYOLD"]
     # Остановленная клиентом Telegram-подписка — решение клиента, номер не
     # «только MAX» (правила Telegram не меняются).
-    assert subscription_repo.max_created_only_car_numbers(plates) == {"MAX0001"}
+    assert subscription_repo.max_created_only_car_numbers(plates) == {"MAX0001", "OLDTG01"}
     assert subscription_repo.max_created_only_car_numbers([]) == set()
     subscription_repo.close()
 

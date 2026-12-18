@@ -830,6 +830,36 @@ def test_max_only_plate_is_not_rechecked_while_no_max_subscriber_is_available(tm
         fixture.close()
 
 
+async def test_max_only_plate_whose_subscriber_became_unavailable_during_the_run_is_skipped(tmp_path):
+    fixture = _Fixture(tmp_path, max_plates=10)
+    subscriptions = FineSubscriptionRepository(fixture.db_path)
+    try:
+        fixture.car_with_fines("MAXONLY", "P1", checked_at="2026-10-01 10:00:00")
+        fixture.car_with_fines("TG1", "P2", checked_at="2026-10-02 10:00:00")
+        _as_max_created(fixture, "MAXONLY")
+        subscribers = _MaxSubscribers(served={"MAXONLY"})
+        service = fixture.make_service()
+        service._plate_filter = UnwatchedMaxPlateFilter(subscriptions, subscribers)
+        assert service.select_plates() == ["MAXONLY", "TG1"]
+        real_select = service.select_plates
+
+        def select_then_revoke():
+            plates = real_select()
+            subscribers.served.clear()  # тестировщика исключили из допуска уже после выбора
+            return plates
+
+        service.select_plates = select_then_revoke
+        fixture.clock.now += timedelta(days=1)
+        await service.tick()
+        assert _plates_checked(fixture.provider) == ["TG1"]
+        states = dict(fixture.repository._conn.execute(
+            "SELECT car_number, state FROM georgia_daily_recheck_items").fetchall())
+        assert states == {"MAXONLY": "skipped", "TG1": "ok"}
+    finally:
+        subscriptions.close()
+        fixture.close()
+
+
 def test_max_only_plate_is_not_taken_from_the_unverified_backlog(tmp_path):
     fixture = _backlog_fixture(tmp_path, max_plates=10, unverified_backlog=True)
     subscriptions = FineSubscriptionRepository(fixture.db_path)

@@ -438,25 +438,30 @@ class TurkeyMonitoringService:
             return set(), 0
         queued = set(queue)
         checked: set[str] = set()
-        with self._gib_budget.reserve_for(self._max_gib_reserve):
-            for plate in queue:
-                try:
-                    if self._gib_budget.remaining_today() <= 0:
+        try:
+            # Сбой резерва (чтение БД при входе) не прерывает проход: номера
+            # MAX, до которых он не дошёл, проверяются в конце прохода.
+            with self._gib_budget.reserve_for(self._max_gib_reserve):
+                for plate in queue:
+                    try:
+                        if self._gib_budget.remaining_today() <= 0:
+                            break
+                    except Exception:
+                        logger.exception("Turkey GİB queue: не удалось прочитать резерв MAX")
                         break
-                except Exception:
-                    logger.exception("Turkey GİB queue: не удалось прочитать резерв MAX")
-                    break
-                if not self._max_still_serves(plate):
-                    continue
-                checked.add(plate)
-                try:
-                    stats.plates += 1
-                    await self._check_max_only_plate(
-                        plate, request_gib=self._may_request_gib(plate, queued, stats, pass_day=pass_day),
-                        slot_label=slot_label, now=now, stats=stats,
-                    )
-                except Exception:
-                    logger.exception("Turkey monitoring: ошибка при проверке номера MAX-подписчиков в резерве GİB")
+                    if not self._max_still_serves(plate):
+                        continue
+                    checked.add(plate)
+                    try:
+                        stats.plates += 1
+                        await self._check_max_only_plate(
+                            plate, request_gib=self._may_request_gib(plate, queued, stats, pass_day=pass_day),
+                            slot_label=slot_label, now=now, stats=stats,
+                        )
+                    except Exception:
+                        logger.exception("Turkey monitoring: ошибка при проверке номера MAX-подписчиков в резерве GİB")
+        except Exception:
+            logger.exception("Turkey GİB queue: резерв MAX прерван — остальные номера MAX проверяются в конце прохода")
         try:
             spent = self._gib_budget.used_today() - used_before
         except Exception:
