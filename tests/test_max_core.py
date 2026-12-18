@@ -139,7 +139,42 @@ async def test_success_false_in_a_200_answer_is_an_error():
     with pytest.raises(MaxApiError) as raised:
         await _api(handler).edit_message("mid-1", text="x")
     assert raised.value.code == "not.found"
-    assert raised.value.recipient_unavailable
+    assert not raised.value.recipient_unavailable  # сообщение не найдено — не «заблокировал бота»
+
+
+async def test_platform_wide_403_or_404_does_not_mark_users_blocked():
+    for status, body in ((403, {"code": "access.denied", "message": "bot disabled"}), (404, {"message": "no route"}),
+                         (403, None)):
+        def handler(request, status=status, body=body):
+            return httpx.Response(status, json=body) if body is not None else httpx.Response(status)
+
+        with pytest.raises(MaxApiError) as raised:
+            await _api(handler).send_message(user_id=_USER, text="hi")
+        assert not raised.value.recipient_unavailable
+
+
+async def test_request_keeps_the_5_second_connect_timeout():
+    seen = []
+
+    def handler(request):
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, json={"message": {"body": {"mid": "m"}}})
+
+    await _api(handler).send_message(user_id=_USER, text="hi")
+    assert seen[0]["connect"] == 5.0 and seen[0]["read"] == 15.0
+
+
+def test_httpx_request_lines_to_max_are_hidden_from_the_log():
+    from reader.max_bot.api import _HTTPX_FILTER
+
+    MaxApi(_TOKEN, client=httpx.AsyncClient(), base_url="https://platform-api2.max.ru")
+
+    def record(url):
+        return logging.LogRecord("httpx", logging.INFO, __file__, 1, 'HTTP Request: %s %s "%s"', ("POST", url, "200"),
+                                 None)
+
+    assert not _HTTPX_FILTER.filter(record(f"https://platform-api2.max.ru/messages?user_id={_USER}"))
+    assert _HTTPX_FILTER.filter(record("http://10.50.0.2:8767/kgm/submit"))
 
 
 async def test_blocked_user_and_transport_errors_are_reported():
@@ -662,6 +697,36 @@ async def test_second_tap_while_busy_gets_busy_notice_and_no_second_run(tmp_path
     release.set()
     await first
     assert dispatcher._user_locks == {}
+
+
+async def test_texts_while_busy_wait_at_most_one_others_get_busy_notice(tmp_path):
+    release = asyncio.Event()
+    handled = []
+
+    class _Slow:
+        async def handle(self, event, responder):
+            handled.append(event.text)
+            if event.text == "first":
+                await release.wait()
+
+    class _Responder:
+        def __init__(self):
+            self.notified = []
+
+        async def notify(self, event, text):
+            self.notified.append(text)
+
+    responder = _Responder()
+    dispatcher = MaxDispatcher(MaxBotStorage(tmp_path / "users.db", bot="tr"), _Slow(), responder, public_access=True)
+    first = asyncio.create_task(dispatcher.process(parse_update(_message_update("first", mid="1"))))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(dispatcher.process(parse_update(_message_update("second", mid="2"))))
+    await asyncio.sleep(0)
+    await dispatcher.process(parse_update(_message_update("third", mid="3")))
+    assert handled == ["first"] and len(responder.notified) == 1 and responder.notified[0].startswith("⏳")
+    release.set()
+    await asyncio.gather(first, second)
+    assert handled == ["first", "second"] and dispatcher._user_locks == {}
 
 
 async def test_failed_slow_work_replaces_the_progress_message():

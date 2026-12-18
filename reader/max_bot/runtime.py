@@ -262,7 +262,10 @@ class MaxDispatcher:
             await self._deny(event)
             return
         entry = self._user_locks.get(user_id)
-        if event.kind == "callback" and entry is not None and entry[0].locked():
+        # Пока у пользователя идёт действие: нажатие — сразу «⏳»; текст ждёт
+        # своей очереди, но не больше одного — остальные получают «⏳», иначе
+        # один пользователь занял бы ожиданием всех воркеров.
+        if entry is not None and entry[0].locked() and (event.kind == "callback" or entry[1] >= 2):
             try:
                 await self._responder.notify(event, BUSY_TEXT)
             except Exception:

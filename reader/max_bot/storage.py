@@ -100,9 +100,11 @@ def parse_ts(value: str | None) -> datetime | None:
 
 
 def connect(db_path: Path | str) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
+    # Ожидание блокировки — как у соединений Telegram-бота (5 с): вызовы MAX
+    # идут в общем event loop процесса и дольше его не задерживают.
+    conn = sqlite3.connect(str(db_path), timeout=5, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 

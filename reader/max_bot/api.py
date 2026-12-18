@@ -43,6 +43,32 @@ _CONNECT_TIMEOUT_SECONDS = 5.0
 _POLL_EXTRA_TIMEOUT_SECONDS = 15.0
 
 
+_RECIPIENT_UNAVAILABLE_CODES = frozenset({"chat.denied", "user.blocked"})
+
+
+class _HideMaxRequestsFilter(logging.Filter):
+    """httpx пишет каждый запрос на INFO с полным URL — у MAX в URL есть MAX ID
+    пользователя (?user_id=) и id нажатия. Скрываются только запросы к хостам
+    MAX API; строки остальных клиентов httpx (KGM relay и др.) не меняются."""
+
+    def __init__(self):
+        super().__init__()
+        self.hosts: set[str] = set()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self.hosts:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        return not any(host in message for host in self.hosts)
+
+
+_HTTPX_FILTER = _HideMaxRequestsFilter()
+logging.getLogger("httpx").addFilter(_HTTPX_FILTER)
+
+
 class MaxApiError(Exception):
     """status — HTTP-статус (None — запрос не дошёл: сеть/таймаут), code —
     машинный код MAX ("not.found", "chat.denied", ...) или "transport"."""
@@ -57,8 +83,11 @@ class MaxApiError(Exception):
 
     @property
     def recipient_unavailable(self) -> bool:
-        """Пользователь заблокировал бота/удалил диалог — повторять бессмысленно."""
-        return self.status in (403, 404) or self.code in ("chat.denied", "not.found", "user.blocked")
+        """Пользователь заблокировал бота — повторять бессмысленно. Только по
+        машинному коду MAX: общий для всей платформы 403/404 (бот отключён,
+        изменился API) не должен пометить заблокировавшими всех подписчиков.
+        Основной признак блокировки — событие bot_stopped."""
+        return self.code in _RECIPIENT_UNAVAILABLE_CODES
 
 
 class MaxRateLimitedError(MaxApiError):
@@ -122,6 +151,9 @@ class MaxApi:
         )
         self._headers = {"Authorization": token}
         self._timeout = timeout
+        host = httpx.URL(base_url).host
+        if host:
+            _HTTPX_FILTER.hosts.add(host)
         self._sleep = sleep
         self._pacer = _Pacer(clock=clock, sleep=sleep)
 
@@ -140,9 +172,10 @@ class MaxApi:
         while True:
             await self._pacer.wait(pace_key)
             try:
+                # Timeout-объект целиком: число заменило бы и таймаут соединения клиента.
                 response = await self._client.request(
                     method, path, params=params, json=json, headers=self._headers,
-                    timeout=timeout or self._timeout,
+                    timeout=httpx.Timeout(timeout or self._timeout, connect=_CONNECT_TIMEOUT_SECONDS),
                 )
             except httpx.HTTPError as exc:
                 raise MaxApiError(
