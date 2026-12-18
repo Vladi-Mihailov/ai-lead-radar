@@ -1,0 +1,23 @@
+# TEMPLATE — not installed. Caddy site for the two MAX webhooks
+# (docs/max-bots.md). Append to /etc/caddy/Caddyfile only as a separately
+# approved launch step, then: caddy validate --config /etc/caddy/Caddyfile &&
+# systemctl reload caddy (reload, not restart: osagogo24.ru keeps serving).
+#
+# MAX delivers webhooks only to https:// on port 443 with a certificate from a
+# trusted CA; Caddy obtains it automatically for this name (Let's Encrypt).
+# The bots listen on 127.0.0.1 only and check X-Max-Bot-Api-Secret
+# themselves; everything except the two webhook paths gets 404.
+static.121.90.31.2.clients.your-server.de {
+	request_body {
+		max_size 256KB
+	}
+	handle /max/tr/webhook {
+		reverse_proxy 127.0.0.1:8782
+	}
+	handle /max/ge/webhook {
+		reverse_proxy 127.0.0.1:8781
+	}
+	handle {
+		respond 404
+	}
+}
