@@ -2,13 +2,13 @@
 KGM: label оператора без статуса — только его название, без "N kayıt" и
 без "Kayıt yok." (см. reader/turkey_bot/kgm/parser.py::_OPERATOR_LABEL_NAMES).
 
-Живые случаи: 17.12.2026 в проходе 21:00 (Стамбул) у 95 машин из 98 label
-otoyol был ровно названием оператора (62 символа, лог
-"section_label_unrecognized detail=otoyol chars=62 digits=0 keywords=-"),
-то же 18.12 в 03:44 UTC; 15–16.12 так же выглядел label kgm (27 символов).
-Контрольный ответ KGM 18.12.2026 09:35 UTC снова пришёл в прежнем формате —
-"...(GEBZE-ORHANGAZİ-İZMİR OTOYOLU): Kayıt yok.": сайт формат не менял, а
-не вернул результат одного оператора.
+Повод: 17.12.2026 в проходе 21:00 (Стамбул) у 95 машин из 98 label otoyol
+не распознан (лог "section_label_unrecognized detail=otoyol chars=62
+digits=0 keywords=-"), то же 18.12 в 03:44 UTC; 15–16.12 — label kgm
+(chars=27). Длины совпадают с названием оператора без статуса (сам текст не
+логировался, поэтому это вывод, а не факт; у названия Avrasya тоже 62
+символа). Контрольный ответ KGM 18.12.2026 09:35 UTC пришёл в прежнем
+формате — "...(GEBZE-ORHANGAZİ-İZMİR OTOYOLU): Kayıt yok.".
 
 Требования: такой оператор НЕ ПРОВЕРЕН (kind="partial", никогда не
 "no_debt"), остальные секции, суммы и сверки — как раньше; отличается только
@@ -208,7 +208,26 @@ def test_name_only_detection_ignores_colon_whitespace_and_case(label):
     outcome = _parse(_replace_once(_LIVE_NO_DEBT_HTML, _OTOYOL_NO_DEBT, label))
 
     assert outcome.kind == "partial"
+    assert outcome.unchecked_operators == ("otoyol",)
     assert outcome.diagnostics.code == "section_status_missing"
+    assert outcome.diagnostics.detail == "otoyol status_missing remainder=no"
+
+
+def test_kgm_name_only_on_debt_page_never_reads_its_rows_and_marks_remainder():
+    """Под label без статуса у KGM на странице с долгом остаются его 2 строки:
+    они не читаются, итог KGM сверяется только как верхняя граница, а
+    remainder=yes показывает, что сайт знает долг непроверенного оператора."""
+    outcome = _parse(_replace_once(_DEBT_HTML, _KGM_DEBT, _KGM_NAME))
+
+    assert outcome.kind == "partial"
+    assert outcome.unchecked_operators == ("kgm",)
+    assert [op.operator_key for op in outcome.operators] == ["avrasya"]
+    assert (outcome.kgm_total, outcome.grand_total) == (Decimal("80.00"), Decimal("2660.00"))
+    assert outcome.diagnostics.code == "section_status_missing"
+    assert outcome.diagnostics.detail == "kgm status_missing remainder=yes"
+    result = _kgm_outcome_to_result(outcome, checked_at=_NOW)
+    assert (result.status, result.error_type) == (ProviderStatus.ERROR, "partial_unchecked:kgm")
+    assert (result.debt_count, result.total_amount) == (3, Decimal("2580.00"))
 
 
 def test_every_operator_name_matches_its_label_on_the_live_pages():
@@ -259,6 +278,8 @@ def test_name_only_and_unknown_label_together_report_unrecognized_with_both_deta
 
 
 def test_all_sections_without_status_is_unexpected_not_partial():
+    """Без статуса сразу у всех — скорее смена формата страницы: code прежний,
+    detail помечает каждую секцию status_missing."""
     html = _LIVE_NO_DEBT_HTML
     for name in kgm_parser._OPERATOR_LABEL_NAMES.values():
         html = re.sub(re.escape(name) + r":?\s*Kayıt yok\.", name, html)
@@ -267,7 +288,7 @@ def test_all_sections_without_status_is_unexpected_not_partial():
     outcome = _parse(html)
 
     assert outcome.kind == "unexpected"
-    assert outcome.diagnostics.code == "section_status_missing"
+    assert outcome.diagnostics.code == "section_label_unrecognized"
     assert outcome.diagnostics.detail == ", ".join(
         f"{key} status_missing" for key in kgm_parser._OPERATOR_SECTIONS
     )
