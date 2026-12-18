@@ -88,6 +88,11 @@ CREATE TABLE IF NOT EXISTS turkey_seen_provider_results (
 _SUBSCRIBER_SEEN_MANUAL_INITIATOR = "manual"
 _SUBSCRIBER_SEEN_MONITORING_LIKE = "monitoring\\_%"
 
+# Проверки MAX-бота (reader/max_bot/turkey/service.py::MAX_RUN_OWNER) —
+# под telegram_user_id 0. Клиентские пути Telegram их не берут: ни как
+# историю, ни как точку отсчёта привязанного клиента.
+_MAX_RUN_OWNER = 0
+
 # См. get_latest_provider_results_for_plate — по ВСЕМ runs номера, без
 # фильтра по владельцу/initiator; порядок — finished_at run'а (тот же, что
 # у get_latest_reliable_for_owner/list_by_plate), затем id. CROSS JOIN —
@@ -461,6 +466,7 @@ class TurkeyCheckRunRepository:
         row = self._conn.execute(
             "SELECT pr.id FROM turkey_check_runs r CROSS JOIN turkey_provider_results pr ON pr.run_id = r.id "
             "WHERE r.plate = ? AND pr.provider = ? AND pr.status != 'error' "
+            f"AND r.telegram_user_id != {_MAX_RUN_OWNER} "
             "ORDER BY r.finished_at DESC, r.id DESC, pr.id DESC LIMIT 1",
             (plate, provider),
         ).fetchone()
@@ -472,6 +478,7 @@ class TurkeyCheckRunRepository:
         «последнее надёжное состояние»; ERROR/PARTIAL не выдаются за состояние."""
         row = self._conn.execute(
             "SELECT r.id FROM turkey_check_runs r WHERE r.plate = ? "
+            f"AND r.telegram_user_id != {_MAX_RUN_OWNER} "
             "AND r.overall_status IN ('has_debt', 'no_debt') "
             "AND r.initiator NOT LIKE '%\\_retry' ESCAPE '\\' "
             "AND (SELECT COUNT(DISTINCT pr.provider) FROM turkey_provider_results pr "

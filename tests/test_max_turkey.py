@@ -27,7 +27,7 @@ from reader.max_bot.turkey.conversation import MaxTurkeyBot  # noqa: E402
 from reader.max_bot.turkey.embedded import create_monitoring_hook, run_max_turkey  # noqa: E402
 from reader.max_bot.turkey.monitoring import MaxTurkeyMonitoringHook  # noqa: E402
 from reader.max_bot.turkey.repository import MaxTurkeyRepository  # noqa: E402
-from reader.max_bot.turkey.service import MAX_CARS_PER_USER, MaxTurkeyService  # noqa: E402
+from reader.max_bot.turkey.service import CHECK_IN_PROGRESS, MAX_CARS_PER_USER, MaxTurkeyService  # noqa: E402
 from reader.max_bot.updates import parse_update  # noqa: E402
 from reader.turkey_bot.avrasya.models import AvrasyaCaptchaChallenge, AvrasyaSubmitOutcome  # noqa: E402
 from reader.turkey_bot.gib.daily_queue import GibCheckQueue, GibDailyBudget  # noqa: E402
@@ -191,6 +191,8 @@ class World:
         self.storage = MaxBotStorage(db, bot="tr")
         self.repo = MaxTurkeyRepository(db)
         self.hook = MaxTurkeyMonitoringHook(self.repo, self.runs, self.storage) if max_hook else None
+        if self.hook is not None:
+            self.hook.mark_alive()  # как run_notifier работающей MAX-части
         self.telegram = FakeTelegramNotifier()
         self.monitoring = TurkeyMonitoringService(
             self.check_service, self.runs, self.subscriptions, self.telegram,
@@ -239,11 +241,12 @@ class World:
     async def pass_and_notify(self, sender=None):
         await self.monitoring.run_scheduled_batch("21:00")
         sender = sender or FakeSender()
-        while self.hook.pending():
-            item = self.hook._queue.get_nowait()
-            self.hook._queue.task_done()
-            await self.hook.notify_plate(item.plate, item.result, sender)
+        await self.hook.notify_pending(sender)
         return sender
+
+    def runs_by_owner(self):
+        return dict(self.runs._conn.execute(
+            "SELECT telegram_user_id, COUNT(*) FROM turkey_check_runs GROUP BY telegram_user_id").fetchall())
 
 
 def _provider(name, status, total="0", *, error_type=None):
@@ -329,6 +332,56 @@ async def test_plate_with_telegram_and_max_subscribers_is_checked_once(tmp_path)
     assert any("1 500" in text for _, text in world.telegram.sent)
     assert len(sender.sent) == 1 and sender.sent[0][0] == USER
     assert "на момент подключения" in sender.sent[0][1] and "Новая задолженность" not in sender.sent[0][1]
+    # MAX выдана та же проверка Telegram-подписки — второй записи в истории нет.
+    assert world.runs_by_owner() == {TELEGRAM_USER: 1}
+    assert len(world.service.history(USER, PLATE)) == 1
+
+
+async def test_max_only_plates_get_gib_only_after_telegram_plates(tmp_path):
+    world = World(tmp_path)
+    world.telegram_subscribe(PLATE2)
+    world.queue.plan([PLATE2], now=DAY1 - timedelta(days=3), seed_last_success=lambda _plate: DAY1 - timedelta(days=3))
+    world.max_car(PLATE)  # новый номер: в общей очереди он встал бы первым
+    for _ in range(99):
+        world.budget.try_consume()
+    await world.pass_and_notify()
+    assert world.gib.submits == [PLATE2] and sorted(world.kgm.submits) == [PLATE, PLATE2]
+
+
+async def test_max_down_no_max_only_checks_and_no_burst_after_recovery(tmp_path):
+    world = World(tmp_path)
+    world.max_car(PLATE)
+    world.max_car(PLATE2)
+    world.telegram_subscribe(PLATE2)
+    world.hook._alive_at = None  # MAX-часть не запустилась / перезапускается
+    await world.monitoring.run_scheduled_batch("21:00")
+    assert world.kgm.submits == [PLATE2] and world.gib.submits == [PLATE2]
+    assert world.hook.pending() == 0 and world.service.history(USER, PLATE2) == []
+    assert world.runs_by_owner() == {TELEGRAM_USER: 1}
+
+    # Работает: несколько результатов одного номера до рассылки — один, последний.
+    world.hook.mark_alive()
+    for total in ("100", "250"):
+        await world.hook.on_plate_result(PLATE, _unified(PLATE, _provider("gib", "has_debt", total)), initiator="t")
+    await world.hook.on_plate_result(PLATE, _unified(PLATE, _provider("kgm", "no_debt")), initiator="t_retry")
+    assert world.hook.pending() == 1
+    sender = FakeSender()
+    await world.hook.notify_pending(sender)
+    assert len(sender.sent) == 1 and "250" in sender.sent[0][1] and "100" not in sender.sent[0][1]
+    assert set(world.repo.get_seen(world.repo.get_monitoring(USER, PLATE).id)) == {"gib", "kgm"}
+
+
+async def test_stale_pending_result_is_not_sent(tmp_path):
+    world = World(tmp_path)
+    world.max_car(PLATE)
+    now = [1000.0]
+    world.hook._clock = lambda: now[0]
+    world.hook.mark_alive()
+    await world.hook.on_plate_result(PLATE, _unified(PLATE, _provider("gib", "has_debt", "150")), initiator="t")
+    now[0] += 7 * 3600
+    sender = FakeSender()
+    await world.hook.notify_pending(sender)
+    assert sender.sent == [] and world.repo.get_seen(world.repo.get_monitoring(USER, PLATE).id) == {}
 
 
 async def test_max_only_plate_shares_the_gib_queue_and_the_daily_limit(tmp_path):
@@ -374,6 +427,17 @@ async def test_max_only_plate_captcha_failure_gets_one_retry_without_telegram_si
     assert owners == {0}
     await world.monitoring.run_due_retries(DAY1 + timedelta(minutes=20))
     assert len(world.kgm.submits) == first + 1
+
+
+async def test_max_only_retry_is_skipped_when_max_was_paused_after_the_pass(tmp_path):
+    world = World(tmp_path)
+    world.kgm.outcome = _KGM_REJECTED
+    world.max_car(PLATE)
+    await world.monitoring.run_scheduled_batch("21:00")
+    first = len(world.kgm.submits)
+    world.storage.set_paused(True)
+    await world.monitoring.run_due_retries(DAY1 + timedelta(minutes=6))
+    assert len(world.kgm.submits) == first
 
 
 # ---- уведомления ----
@@ -423,6 +487,20 @@ async def test_debt_already_seen_in_manual_check_is_not_notified_again(tmp_path)
     await world.service.check_now(car)
     sender = await world.pass_and_notify()
     assert not any("KGM" in text for _, text in sender.sent)
+
+
+async def test_seen_snapshot_never_moves_backwards(tmp_path):
+    world = World(tmp_path)
+    world.max_car(PLATE)
+    subscription_id = world.repo.get_monitoring(USER, PLATE).id
+    newer = _provider("kgm", "has_debt", "90")
+    older = ProviderCheckResult(
+        provider="kgm", status=ProviderStatus.NO_DEBT, debt_count=0, principal_amount=None, penalty_amount=None,
+        total_amount=Decimal(0), items=(), error_type=None, checked_at=DAY1 - timedelta(hours=1),
+    )
+    world.repo.set_seen(subscription_id, newer)
+    world.repo.set_seen(subscription_id, older)
+    assert world.repo.get_seen(subscription_id)["kgm"].total_amount == Decimal(90)
 
 
 async def test_failed_delivery_keeps_the_change_and_blocked_user_is_marked(tmp_path):
@@ -503,6 +581,27 @@ async def test_switch_off_by_default_no_hook_and_nothing_started(tmp_path):
     assert create_monitoring_hook({**valid, "MAX_TR_ACCESS": "public"}, db, runs)._public_access
 
 
+async def test_hook_factory_failure_never_stops_the_telegram_bot(tmp_path, monkeypatch):
+    from reader.max_bot.turkey import embedded
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("MAX schema failed")
+
+    monkeypatch.setattr(embedded, "MaxTurkeyRepository", broken)
+    ca = tmp_path / "ca.pem"
+    ca.write_text("PEM", encoding="utf-8")
+    env = {"MAX_TR_ENABLED": "on", "MAX_TR_BOT_TOKEN": "t", "MAX_TR_WEBHOOK_SECRET": "a" * 32, "MAX_CA_BUNDLE": str(ca)}
+    assert create_monitoring_hook(env, tmp_path / "users.db", TurkeyCheckRunRepository(tmp_path / "users.db")) is None
+
+
+async def test_telegram_client_paths_ignore_max_checks(tmp_path):
+    world = World(tmp_path)
+    car = world.max_car(PLATE, monitoring=False)
+    await world.service.check_now(car)
+    assert world.runs.latest_successful_provider_result_id(PLATE, "kgm") is None
+    assert world.runs.get_latest_reliable_run_for_plate(PLATE) is None
+
+
 async def test_without_max_hook_telegram_pass_is_unchanged(tmp_path):
     world = World(tmp_path, max_hook=False)
     world.repo.add_car(max_user_id=USER, plate=PLATE2)  # MAX-машина при выключенном MAX
@@ -523,6 +622,27 @@ async def test_buttons_of_someone_elses_car_do_nothing(tmp_path):
     assert world.kgm.submits == []
     assert world.repo.get_owned_car(other_car.id, max_user_id=OTHER) is not None
     assert all(call["op"] == "answer" and call["message"] is None for call in world.api.calls)
+
+
+async def test_check_in_progress_guard_is_per_user(tmp_path):
+    world = World(tmp_path)
+    gate = asyncio.Event()
+    real_submit = world.kgm.submit
+
+    async def slow_submit(*, plate, captcha_code):
+        await gate.wait()
+        return await real_submit(plate=plate, captcha_code=captcha_code)
+
+    world.kgm.submit = slow_submit
+    mine = world.max_car(PLATE, USER, monitoring=False)
+    theirs = world.max_car(PLATE, OTHER, monitoring=False)
+    first = asyncio.create_task(world.service.check_now(mine))
+    await asyncio.sleep(0.05)
+    assert await world.service.check_now(mine) is CHECK_IN_PROGRESS
+    second = asyncio.create_task(world.service.check_now(theirs))
+    await asyncio.sleep(0.05)
+    gate.set()
+    assert (await first) is not CHECK_IN_PROGRESS and (await second) is not CHECK_IN_PROGRESS
 
 
 async def test_car_limit_per_user(tmp_path):

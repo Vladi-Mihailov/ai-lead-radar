@@ -8,10 +8,22 @@ MaxTurkeyMonitoringHook передаётся в TurkeyMonitoringService (max_hoo
     Номер, на который подписаны и в Telegram, проходом проверяется как раньше
     — один раз; номер только MAX-подписчиков проходом проверяется один раз по
     тем же правилам (очередь и суточный лимит GİB, выключатель Avrasya, KGM);
-  - on_plate_result() — результат этой проверки номера: сохраняется в общую
-    историю под владельцем 0 (initiator max_monitoring_<slot>), выдаётся
-    каждому MAX-подписчику номера (max_tr_run_access) и ставится в очередь
-    уведомлений. Быстро и без сети: проход Telegram не ждёт MAX API.
+  - on_plate_result() — результат этой проверки номера. Номер с
+    Telegram-подпиской: MAX-подписчикам выдаётся уже сохранённая проверка
+    (run_id) — второй записи в истории нет; номер только MAX-подписчиков:
+    проверка сохраняется под владельцем 0 (initiator max_monitoring_<slot>).
+    Выдача — max_tr_run_access, затем очередь уведомлений. Быстро и без сети:
+    проход Telegram не ждёт MAX API.
+
+MAX-часть не работает (не запустилась, перезапускается после сбоя, MAX API
+недоступен) — run_notifier() не отмечается дольше _NOTIFIER_ALIVE_SECONDS:
+тогда active_plates() пуст и on_plate_result() ничего не делает — номера
+только MAX-подписчиков не проверяются (нет запросов к источникам «впустую»),
+результаты не копятся. Очередь уведомлений хранит по номеру только последний
+результат (повтор провайдеров дополняет его), устаревший результат
+(_STALE_RESULT_SECONDS) не рассылается: после простоя нет серии
+исторических сообщений — изменения найдёт следующая проверка номера (снимки
+не обновлялись).
 
 run_notifier() — фоновая задача MAX-бота (работает, пока работает MAX-часть):
 по подписчику сравнивает результат с тем, что он уже видел (max_tr_seen),
@@ -30,6 +42,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from reader.max_bot.api import MaxApiError
@@ -51,12 +65,30 @@ from reader.turkey_bot.unified.run_repository import TurkeyCheckRunRepository
 logger = logging.getLogger(__name__)
 
 _QUEUE_SIZE = 2000
+# Фоновая рассылка отмечается не реже раза в _NOTIFIER_TICK_SECONDS; нет
+# отметки дольше _NOTIFIER_ALIVE_SECONDS — MAX-часть считается неработающей.
+_NOTIFIER_TICK_SECONDS = 60.0
+_NOTIFIER_ALIVE_SECONDS = 300.0
+_STALE_RESULT_SECONDS = 6 * 3600.0
 
 
 @dataclass(frozen=True)
 class _PlateResult:
     plate: str
     result: UnifiedCheckResult
+    queued_at: float
+
+
+def _merge(older: UnifiedCheckResult, newer: UnifiedCheckResult) -> UnifiedCheckResult:
+    """Повтор проверяет только часть провайдеров: остальные — из прохода."""
+    by_provider = {provider.provider: provider for provider in older.providers}
+    by_provider.update({provider.provider: provider for provider in newer.providers})
+    providers = tuple(by_provider.values())
+    return UnifiedCheckResult(
+        plate=newer.plate, started_at=older.started_at, finished_at=newer.finished_at,
+        overall_status=derive_overall_status(providers), total_amount=total_amount_for(providers),
+        providers=providers,
+    )
 
 
 @dataclass(frozen=True)
@@ -74,55 +106,99 @@ class MaxTurkeyMonitoringHook:
         *,
         public_access: bool = False,
         queue_size: int = _QUEUE_SIZE,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self._repository = repository
         self._runs = run_repository
         self._storage = storage
         self._public_access = public_access
-        self._queue: asyncio.Queue[_PlateResult] = asyncio.Queue(maxsize=queue_size)
+        self._queue_size = queue_size
+        self._clock = clock
+        # Номер -> последний результат (порядок — порядок поступления).
+        self._pending: dict[str, _PlateResult] = {}
+        self._wakeup = asyncio.Event()
+        self._alive_at: float | None = None
+
+    # ---- работает ли MAX-часть ----
+
+    def mark_alive(self) -> None:
+        self._alive_at = self._clock()
+
+    def notifier_alive(self) -> bool:
+        return self._alive_at is not None and self._clock() - self._alive_at <= _NOTIFIER_ALIVE_SECONDS
+
+    def _serving(self) -> bool:
+        return self.notifier_alive() and not self._storage.is_paused()
 
     # ---- вызывается проходом Telegram-бота ----
 
     def active_plates(self) -> set[str]:
-        if self._storage.is_paused():
+        if not self._serving():
             return set()
         return set(self._repository.active_plates(public_access=self._public_access))
 
-    async def on_plate_result(self, plate: str, result: UnifiedCheckResult, *, initiator: str) -> None:
-        if self._storage.is_paused():
+    async def on_plate_result(
+        self, plate: str, result: UnifiedCheckResult, *, initiator: str, run_id: int | None = None,
+    ) -> None:
+        if not self._serving():
             return
         subscriptions = self._repository.active_for_plate(plate, public_access=self._public_access)
         if not subscriptions:
             return
-        run_id = self._runs.save(
-            result, telegram_user_id=MAX_RUN_OWNER, telegram_chat_id=MAX_RUN_OWNER, initiator=initiator,
-        )
+        if run_id is None:
+            run_id = self._runs.save(
+                result, telegram_user_id=MAX_RUN_OWNER, telegram_chat_id=MAX_RUN_OWNER, initiator=initiator,
+            )
         for subscription in subscriptions:
             self._repository.grant_run(subscription.max_user_id, run_id, plate)
-        try:
-            self._queue.put_nowait(_PlateResult(plate=plate, result=result))
-        except asyncio.QueueFull:
+        earlier = self._pending.get(plate)
+        if earlier is None and len(self._pending) >= self._queue_size:
             # Снимки не обновлены — изменения найдутся при следующей проверке.
             logger.warning("MAX TR monitoring: очередь уведомлений переполнена — результат номера отложен")
+            return
+        merged = _merge(earlier.result, result) if earlier is not None else result
+        self._pending[plate] = _PlateResult(plate=plate, result=merged, queued_at=self._clock())
+        self._wakeup.set()
 
     # ---- фоновая задача MAX-бота ----
 
     def pending(self) -> int:
-        return self._queue.qsize()
+        return len(self._pending)
 
     async def run_notifier(self, sender) -> None:
         while True:
-            item = await self._queue.get()
+            self.mark_alive()
+            if not self._pending:
+                self._wakeup.clear()
+                try:
+                    await asyncio.wait_for(self._wakeup.wait(), _NOTIFIER_TICK_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            await self.notify_pending(sender)
+
+    async def notify_pending(self, sender) -> NotifyOutcome:
+        """Рассылка накопленного: по номеру — последний результат; на паузе и
+        устаревшее — не рассылается (снимки не меняются)."""
+        sent = failed = 0
+        while self._pending:
+            item = self._pending.pop(next(iter(self._pending)))
+            self.mark_alive()
+            if self._storage.is_paused():
+                continue
+            if self._clock() - item.queued_at > _STALE_RESULT_SECONDS:
+                logger.info("MAX TR monitoring: результат номера устарел — не рассылается")
+                continue
             try:
-                if self._storage.is_paused():
-                    continue
                 outcome = await self.notify_plate(item.plate, item.result, sender)
-                if outcome.sent or outcome.failed:
-                    logger.info("MAX TR monitoring: уведомлений %d, не доставлено %d", outcome.sent, outcome.failed)
             except Exception:
                 logger.exception("MAX TR monitoring: ошибка рассылки по номеру (остальные продолжаются)")
-            finally:
-                self._queue.task_done()
+                continue
+            sent += outcome.sent
+            failed += outcome.failed
+        if sent or failed:
+            logger.info("MAX TR monitoring: уведомлений %d, не доставлено %d", sent, failed)
+        return NotifyOutcome(sent=sent, failed=failed)
 
     async def notify_plate(self, plate: str, result: UnifiedCheckResult, sender) -> NotifyOutcome:
         sent = failed = 0

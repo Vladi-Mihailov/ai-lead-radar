@@ -48,16 +48,22 @@ def create_monitoring_hook(
     """Хук MAX-подписчиков для планового прохода — только при MAX_TR_ENABLED=on
     и верных настройках (те же проверки, что у run_max_turkey: MAX не
     запустится — номера MAX-подписчиков в проход не попадают). Создаётся при
-    старте процесса; работает и пока MAX-часть перезапускается (результаты
-    копятся в очереди уведомлений)."""
+    старте процесса; пока MAX-часть не работает (не запустилась,
+    перезапускается), хук неактивен: номера только MAX-подписчиков не
+    проверяются, результаты не копятся (см. monitoring.py)."""
     # Без строк лога: их пишет run_embedded_max_bot.
-    config = embedded_max_bot_config(BOT, env, log=False)
-    if config is None:
+    try:
+        config = embedded_max_bot_config(BOT, env, log=False)
+        if config is None:
+            return None
+        return MaxTurkeyMonitoringHook(
+            MaxTurkeyRepository(db_path), run_repository, MaxBotStorage(db_path, bot=BOT),
+            public_access=config.public_access,
+        )
+    except Exception:
+        # Сбой MAX-части не мешает запуску Telegram-бота: проход — без MAX.
+        logger.exception("MAX TR: хук мониторинга не создан — плановый проход без MAX")
         return None
-    return MaxTurkeyMonitoringHook(
-        MaxTurkeyRepository(db_path), run_repository, MaxBotStorage(db_path, bot=BOT),
-        public_access=config.public_access,
-    )
 
 
 def build_runtime_factory(
@@ -70,7 +76,11 @@ def build_runtime_factory(
 ):
     def build(config: MaxBotConfig, api: MaxApi) -> MaxBotRuntime:
         storage = MaxBotStorage(db_path, bot=BOT)
-        repository = MaxTurkeyRepository(db_path)
+        try:
+            repository = MaxTurkeyRepository(db_path)
+        except Exception:
+            storage.close()
+            raise
         service = MaxTurkeyService(repository, run_repository, check_service)
         responder = MaxResponder(api, error_keyboard=tr_keyboards.back_to_menu())
         bot = MaxTurkeyBot(service, storage, payment_help_url=payment_help_url)
@@ -78,6 +88,7 @@ def build_runtime_factory(
         background = ()
         if hook is not None:
             sender = MaxNotificationSender(responder, storage)
+            # Пока идёт рассылка, хук считает MAX работающим (см. monitoring.py).
             background = (lambda: hook.run_notifier(sender),)
 
         def close() -> None:

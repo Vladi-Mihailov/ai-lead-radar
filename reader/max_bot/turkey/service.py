@@ -96,7 +96,9 @@ class MaxTurkeyService:
         self._runs = run_repository
         self._check_service = check_service
         self._clock = clock
-        self._checks_in_progress: set[str] = set()
+        # (max_user_id, номер): у другого пользователя своя проверка — без
+        # подсказки, что номер сейчас проверяет кто-то ещё.
+        self._checks_in_progress: set[tuple[int, str]] = set()
 
     # ---- «Мои авто» ----
 
@@ -161,16 +163,17 @@ class MaxTurkeyService:
     # ---- «🔎 Проверить сейчас» ----
 
     async def check_now(self, car: MaxTrCar):
-        """ManualCheckView | CHECK_IN_PROGRESS (этот номер уже проверяется из MAX)."""
-        if car.plate in self._checks_in_progress:
+        """ManualCheckView | CHECK_IN_PROGRESS (этот пользователь уже проверяет этот номер)."""
+        key = (car.max_user_id, car.plate)
+        if key in self._checks_in_progress:
             return CHECK_IN_PROGRESS
-        self._checks_in_progress.add(car.plate)
+        self._checks_in_progress.add(key)
         try:
             result = await self._check_service.check(
                 car.plate, max_attempts=_MANUAL_MAX_ATTEMPTS, mode="manual", providers=MANUAL_PROVIDERS,
             )
         finally:
-            self._checks_in_progress.discard(car.plate)
+            self._checks_in_progress.discard(key)
         run_id = self._runs.save(
             result, telegram_user_id=MAX_RUN_OWNER, telegram_chat_id=MAX_RUN_OWNER, initiator=INITIATOR_MANUAL,
         )

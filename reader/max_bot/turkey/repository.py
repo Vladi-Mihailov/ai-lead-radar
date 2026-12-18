@@ -312,6 +312,9 @@ class MaxTurkeyRepository:
         }
 
     def set_seen(self, subscription_id: int, result: ProviderCheckResult) -> None:
+        """Снимок только растёт: более старый результат (рассылка прохода
+        закончилась после более новой ручной проверки) его не заменяет —
+        иначе виденное пришло бы снова как изменение."""
         if result.status == ProviderStatus.ERROR:
             raise ValueError("ERROR-результат не может быть базовой точкой сравнения")
         self._conn.execute(
@@ -324,6 +327,7 @@ class MaxTurkeyRepository:
                 status = excluded.status, debt_count = excluded.debt_count, total_amount = excluded.total_amount,
                 principal_amount = excluded.principal_amount, penalty_amount = excluded.penalty_amount,
                 checked_at = excluded.checked_at, seen_at = excluded.seen_at
+            WHERE max_tr_seen.checked_at IS NULL OR excluded.checked_at >= max_tr_seen.checked_at
             """,
             (
                 subscription_id, result.provider, result.status.value, result.debt_count, str(result.total_amount),
