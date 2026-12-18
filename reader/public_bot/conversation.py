@@ -470,6 +470,18 @@ class _SearchHit:
 
 
 @dataclass(frozen=True)
+class CheckNowView:
+    """Результат «🔎 Проверить сейчас» без кнопок (см.
+    ConversationController.check_now_view): payment_offered — положены
+    кнопки оплаты (только владельцу, есть штраф к оплате); refresh_offered —
+    положена «🔄 Уточнить сумму»."""
+
+    text: str
+    payment_offered: bool
+    refresh_offered: bool
+
+
+@dataclass(frozen=True)
 class BotReply:
     """Что показать пользователю — Telethon-адаптер (handlers.py) решает,
     какую клавиатуру приложить к тексту, исходя из этих полей.
@@ -3100,6 +3112,20 @@ class ConversationController:
         return result
 
     def _format_check_now_outcome_reply(self, outcome) -> BotReply:
+        view = self.check_now_view(outcome)
+        cta = self._owner_cta_buttons() if view.payment_offered else None
+        if view.refresh_offered:
+            # «🔄 Уточнить сумму» — владельцу и менеджеру делегированной
+            # подписки; ряд оплаты — как раньше, только владельцу.
+            refresh_row = [(REFRESH_BUTTON_LABEL, _mb_kb().payable_amount_refresh_callback(outcome.subscription_id))]
+            cta = [refresh_row] + (cta or [])
+        return BotReply(text=view.text, cta_buttons=cta)
+
+    def check_now_view(self, outcome) -> CheckNowView:
+        """Текст результата «🔎 Проверить сейчас» и какие кнопки к нему
+        положены — без самих кнопок (их строит мессенджер: Telegram выше,
+        MAX — reader/max_bot/georgia). Одна реализация сумм, сроков,
+        просрочки и ⏳ для обоих мессенджеров."""
         outcome = replace(outcome, fines=self._with_fresh_term_flags(outcome.car_number, outcome.fines))
         # CTA — ТОЛЬКО реальному владельцу и только когда есть хотя бы один
         # штраф, НЕ подтверждённый оплаченным (см. design report: "CTA —
@@ -3120,20 +3146,17 @@ class ConversationController:
             not in (PAYMENT_PAID, DISPLAY_GONE, DISPLAY_UNVERIFIED)
             for fine in outcome.fines
         )
-        cta = self._owner_cta_buttons() if outcome.is_owner and outcome.fines and has_payable else None
+        payment_offered = bool(outcome.is_owner and outcome.fines and has_payable)
         unverified = self._unverified_totals(outcome.car_number) if outcome.check_ok else {}
         payable = None
+        refresh_offered = False
         if self._payable_amount is not None and statuses is not None:
             payable = self._check_now_receipt_amounts(outcome.car_number, outcome.fines, statuses)
-            subscription_id = getattr(outcome, "subscription_id", None)
-            if has_payable and subscription_id is not None:
-                # «🔄 Уточнить сумму» — владельцу и менеджеру делегированной
-                # подписки; ряд оплаты — как раньше, только владельцу.
-                refresh_row = [(REFRESH_BUTTON_LABEL, _mb_kb().payable_amount_refresh_callback(subscription_id))]
-                cta = [refresh_row] + (cta or [])
-        return BotReply(
+            refresh_offered = has_payable and getattr(outcome, "subscription_id", None) is not None
+        return CheckNowView(
             text=texts.format_check_now_result(outcome, statuses=statuses, payable=payable, tz=self._tz, **unverified),
-            cta_buttons=cta,
+            payment_offered=payment_offered,
+            refresh_offered=refresh_offered,
         )
 
     # ---- Сумма к оплате (см. reader/public_bot/payable_amount_service.py) ----
@@ -3250,6 +3273,19 @@ class ConversationController:
         finally:
             self._amount_refresh_in_progress.discard(subscription_id)
 
+        text, has_receipts = self.payable_amount_card_view(subscription.car_number, outcome)
+        cta = None
+        if has_receipts:
+            cta = [[(REFRESH_BUTTON_LABEL, _mb_kb().payable_amount_refresh_callback(subscription.id))]]
+            if subscription.telegram_user_id == telegram_user_id:
+                cta += self._owner_cta_buttons()
+        return BotReply(text=text, cta_buttons=cta)
+
+    def payable_amount_card_view(self, car_number: str, outcome) -> tuple[str, bool]:
+        """Карточка суммы после «🔄 Уточнить сумму» (outcome —
+        ManualRefreshOutcome) и есть ли в ней квитанции к оплате (тогда к ней
+        положены «🔄 Уточнить сумму» и кнопки оплаты). Одна реализация для
+        Telegram и MAX; только чтение БД."""
         notes: list[str] = []
         for result in outcome.results:
             if result.increased_from is not None and result.amount is not None:
@@ -3266,22 +3302,13 @@ class ConversationController:
             notes.append(texts.PAYABLE_AMOUNT_RECENT_TEXT)
 
         debt = [
-            status for status in self._fine_status.statuses_for_car(subscription.car_number, include_gone=False)
+            status for status in self._fine_status.statuses_for_car(car_number, include_gone=False)
             if status.counts_as_listed and status.payment_status != PAYMENT_PAID
-        ] if not is_fine_output_suppressed(subscription.car_number) else []
-        amounts = self._receipt_amounts_for_cars({subscription.car_number: debt}).get(subscription.car_number, {})
+        ] if not is_fine_output_suppressed(car_number) else []
+        amounts = self._receipt_amounts_for_cars({car_number: debt}).get(car_number, {})
         receipts = [amounts[status.protocol_no] for status in debt if status.protocol_no in amounts]
-        cta = None
-        if receipts:
-            cta = [[(REFRESH_BUTTON_LABEL, _mb_kb().payable_amount_refresh_callback(subscription.id))]]
-            if subscription.telegram_user_id == telegram_user_id:
-                cta += self._owner_cta_buttons()
-        return BotReply(
-            text=texts.format_payable_amount_card(
-                car_number=subscription.car_number, receipts=receipts, tz=self._tz, notes=notes,
-            ),
-            cta_buttons=cta,
-        )
+        text = texts.format_payable_amount_card(car_number=car_number, receipts=receipts, tz=self._tz, notes=notes)
+        return text, bool(receipts)
 
     async def handle_my_car_check_now_once(
         self, subscription_id: int, *, telegram_user_id: int,
@@ -3814,8 +3841,11 @@ class ConversationController:
             return BotReply(text=texts.CAR_ACTION_FAILED_TEXT, show_main_menu=True)
 
         confirmation = texts.format_trusted_task_resume_success(outcome.task.car_number)
-        if outcome.restored_subscriptions:
-            confirmation += "\n" + texts.format_trusted_resume_restored_clients(len(outcome.restored_subscriptions))
+        # Восстановленные подписки MAX (если MAX включён) считаются вместе с
+        # Telegram-подписками; без MAX restored_external_count = 0.
+        restored_count = len(outcome.restored_subscriptions) + outcome.restored_external_count
+        if restored_count:
+            confirmation += "\n" + texts.format_trusted_resume_restored_clients(restored_count)
         list_reply = self._format_trusted_tasks_page_reply(page)
         return BotReply(
             text=confirmation + "\n\n" + list_reply.text,

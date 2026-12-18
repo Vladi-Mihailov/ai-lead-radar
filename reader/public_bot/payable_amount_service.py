@@ -194,8 +194,17 @@ class PayableAmountService:
         auto_cutoff_time: time = time(14, 0),
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        external_subscribers=None,
     ):
         self._repository = repository
+        # Подписки клиентов в другом мессенджере (MAX, см.
+        # reader/max_bot/georgia/hooks.py): client_car_numbers(car_numbers) —
+        # номера с действующей подпиской клиента, которому сейчас можно
+        # написать (как клиентская связь); stopped_only_car_numbers() —
+        # номера без Telegram-подписок, ни одна MAX-подписка которых сейчас
+        # не может получить уведомление. None — только Telegram (прежнее
+        # поведение бит в бит).
+        self._external = external_subscribers
         self._client = client
         self._statuses = status_tracker
         self._subscriptions = subscription_repository
@@ -265,6 +274,11 @@ class PayableAmountService:
                 and subscription.telegram_user_id not in self._trusted_user_ids
             ):
                 linked.add(subscription.car_number)
+        if self._external is not None:
+            try:
+                linked |= set(self._external.client_car_numbers(car_numbers))
+            except Exception:
+                logger.exception("Georgia payable amount: external client subscriptions not read")
         return linked
 
     def auto_car_numbers(self, car_numbers: list[str], *, today: date) -> set[str]:
@@ -276,6 +290,14 @@ class PayableAmountService:
         cars = self.client_linked_car_numbers(car_numbers, today=today)
         if self._all_monitored_enabled and car_numbers:
             monitored = self._subscriptions.monitored_car_numbers()
+            if self._external is not None:
+                # Номер без Telegram-подписок, MAX-подписки которого сейчас
+                # недоступны (выключены, получатель недоступен, MAX не
+                # работает), — как номер, все подписки которого выключены.
+                try:
+                    monitored = monitored - set(self._external.stopped_only_car_numbers())
+                except Exception:
+                    logger.exception("Georgia payable amount: external stopped subscriptions not read")
             cars |= {car for car in car_numbers if car in monitored}
         return cars
 

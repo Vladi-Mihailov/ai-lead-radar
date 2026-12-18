@@ -11,6 +11,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from typing import Protocol
 
 from reader.fines.check_service import FineCheckService
 from reader.fines.models import (
@@ -41,6 +42,19 @@ from reader.users.repository import UserRepository
 logger = logging.getLogger(__name__)
 
 _SOURCE = "geshtrafbot"
+
+
+class ExternalSubscribers(Protocol):
+    """Подписки клиентов этого же бота в другом мессенджере (MAX, см.
+    reader/max_bot/georgia/hooks.py) на ТЕ ЖЕ задачи мониторинга: ⛔/▶️
+    менеджера и счётчик подписчиков в подтверждении ⛔ учитывают и их.
+    Сбой внешней части не мешает Telegram (см. вызовы ниже)."""
+
+    def count_active_for_task(self, task_id: int) -> int: ...
+
+    def stop_for_task_by_manager(self, task_id: int, *, stopped_by: int | None) -> int: ...
+
+    def restore_after_manager_resume(self, task_id: int, *, now: datetime) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -161,6 +175,9 @@ class TrustedResumeOutcome:
 
     task: FineMonitoringTask
     restored_subscriptions: list[FineMonitoringSubscription]
+    # Сколько подписок другого мессенджера (MAX) вернулось вместе с задачей;
+    # 0 — нет внешних подписок или MAX не подключён.
+    restored_external_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -289,8 +306,12 @@ class SubscriptionService:
         # восстановленный клиент получил бы старые штрафы как новые.
         restored_history_excluder: Callable[[FineMonitoringSubscription], int] | None = None,
         late_link_history_excluder: Callable[[FineMonitoringSubscription], int] | None = None,
+        # Подписки MAX на те же задачи (см. ExternalSubscribers). None —
+        # только Telegram (прежнее поведение бит в бит).
+        external_subscribers: ExternalSubscribers | None = None,
     ):
         self._restored_history_excluder = restored_history_excluder
+        self._external_subscribers = external_subscribers
         # Поздняя привязка клиента к уже добавленной машине (см.
         # link_client_to_task): уже известные штрафы исключаются из рассылки
         # новой привязке — и клиенту, и менеджеру, — новыми они не считаются.
@@ -322,6 +343,20 @@ class SubscriptionService:
         # номер и менеджер, а _check_in_progress выше не трогается.
         self._one_off_plates_in_progress: set[str] = set()
         self._one_off_users_in_progress: set[int] = set()
+
+    # ---- общий guard проверки задачи для других мессенджеров (MAX) ----
+
+    def try_begin_task_check(self, task_id: int) -> bool:
+        """Тот же guard _check_in_progress, что у «🔎 Проверить сейчас»
+        Telegram: False — эта задача уже проверяется прямо сейчас. True —
+        guard захвачен, вызывающий код обязан вызвать end_task_check()."""
+        if task_id in self._check_in_progress:
+            return False
+        self._check_in_progress.add(task_id)
+        return True
+
+    def end_task_check(self, task_id: int) -> None:
+        self._check_in_progress.discard(task_id)
 
     # ---- self-service (обычный пользователь) ----
 
@@ -1319,8 +1354,8 @@ class SubscriptionService:
             task_id, start_date=today, end_date=UNLIMITED_END_DATE,
         )
         restored: list[FineMonitoringSubscription] = []
+        moment = now or datetime.now(timezone.utc).replace(tzinfo=None)
         if self._restored_history_excluder is not None:
-            moment = now or datetime.now(timezone.utc).replace(tzinfo=None)
             # Исключение известных штрафов — ДО включения каждой подписки (см.
             # restore_after_manager_resume): сбой посередине ничего не включает.
             restored, outcomes = self._subscription_repository.restore_after_manager_resume(
@@ -1331,7 +1366,16 @@ class SubscriptionService:
                     "Georgia manager resume task=%d: client subscriptions %s",
                     task_id, ", ".join(f"{name}={count}" for name, count in sorted(outcomes.items())),
                 )
-        return TrustedResumeOutcome(task=self._task_repository.get(task_id), restored_subscriptions=restored)
+        restored_external = 0
+        if self._external_subscribers is not None:
+            try:
+                restored_external = self._external_subscribers.restore_after_manager_resume(task_id, now=moment)
+            except Exception:
+                logger.exception("Georgia manager resume task=%d: external subscriptions not restored", task_id)
+        return TrustedResumeOutcome(
+            task=self._task_repository.get(task_id), restored_subscriptions=restored,
+            restored_external_count=restored_external,
+        )
 
     def get_active_task_for_trusted_admin(self, task_id: int) -> FineMonitoringTask | None:
         """None — задача не существует ИЛИ уже не 'active' (завершена/
@@ -1351,7 +1395,13 @@ class SubscriptionService:
         этой задачи — используется ПЕРЕД показом подтверждения ⛔, чтобы
         честно предупредить trusted-оператора, что остановка затронет
         клиента(ов), а не только его самого (см. design report)."""
-        return self._subscription_repository.count_active_or_pending_for_task(task_id)
+        count = self._subscription_repository.count_active_or_pending_for_task(task_id)
+        if self._external_subscribers is not None:
+            try:
+                count += self._external_subscribers.count_active_for_task(task_id)
+            except Exception:
+                logger.exception("Georgia task=%d: external subscribers not counted", task_id)
+        return count
 
     async def check_now_task(self, task_id: int) -> CheckNowOutcome | None:
         """Task-level 🔎 Проверить сейчас для trusted-оператора ПО task_id —
@@ -1602,4 +1652,9 @@ class SubscriptionService:
 
         self._task_repository.set_status(task_id, "stopped")
         self._subscription_repository.stop_all_for_task_by_manager(task_id, stopped_by=stopped_by)
+        if self._external_subscribers is not None:
+            try:
+                self._external_subscribers.stop_for_task_by_manager(task_id, stopped_by=stopped_by)
+            except Exception:
+                logger.exception("Georgia manager stop task=%d: external subscriptions not stopped", task_id)
         return True
