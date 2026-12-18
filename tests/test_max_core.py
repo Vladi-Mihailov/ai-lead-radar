@@ -8,6 +8,7 @@ MAX от процесса Telegram-бота (перезапуск, провер�
 import asyncio
 import json
 import logging
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -727,6 +728,58 @@ async def test_texts_while_busy_wait_at_most_one_others_get_busy_notice(tmp_path
     release.set()
     await asyncio.gather(first, second)
     assert handled == ["first", "second"] and dispatcher._user_locks == {}
+
+
+async def test_bot_stopped_of_a_busy_user_is_still_processed(tmp_path):
+    release = asyncio.Event()
+
+    class _Slow:
+        async def handle(self, event, responder):
+            if event.text == "first":
+                await release.wait()
+
+    class _Responder:
+        def __init__(self):
+            self.notified = []
+
+        async def notify(self, event, text):
+            self.notified.append(event.kind)
+
+    storage = MaxBotStorage(tmp_path / "users.db", bot="tr")
+    responder = _Responder()
+    dispatcher = MaxDispatcher(storage, _Slow(), responder, public_access=True)
+    first = asyncio.create_task(dispatcher.process(parse_update(_message_update("first", mid="1"))))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(dispatcher.process(parse_update(_message_update("second", mid="2"))))
+    await asyncio.sleep(0)
+    stopped = asyncio.create_task(dispatcher.process(parse_update(
+        {"update_type": "bot_stopped", "timestamp": 9, "user": {"user_id": _USER}})))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(first, second, stopped)
+    assert responder.notified == [] and storage.get_user(_USER).blocked_at is not None
+
+
+async def test_one_failing_event_does_not_stop_the_worker(tmp_path):
+    handler = _RecordingHandler()
+    storage = MaxBotStorage(tmp_path / "users.db", bot="tr")
+    dispatcher = MaxDispatcher(storage, handler, _NullResponder(), public_access=True)
+    real = storage.is_paused
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real()
+
+    storage.is_paused = flaky
+    worker = asyncio.create_task(dispatcher._worker())
+    assert dispatcher.submit(_message_update("one", mid="w1"))
+    assert dispatcher.submit(_message_update("two", mid="w2"))
+    await asyncio.wait_for(dispatcher._queue.join(), 2)
+    worker.cancel()
+    assert [event.text for event in handler.events] == ["two"]
 
 
 async def test_failed_slow_work_replaces_the_progress_message():

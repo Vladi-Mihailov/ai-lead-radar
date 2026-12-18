@@ -264,8 +264,10 @@ class MaxDispatcher:
         entry = self._user_locks.get(user_id)
         # Пока у пользователя идёт действие: нажатие — сразу «⏳»; текст ждёт
         # своей очереди, но не больше одного — остальные получают «⏳», иначе
-        # один пользователь занял бы ожиданием всех воркеров.
-        if entry is not None and entry[0].locked() and (event.kind == "callback" or entry[1] >= 2):
+        # один пользователь занял бы ожиданием всех воркеров. bot_started /
+        # bot_stopped обрабатываются всегда (bot_stopped — отметка блокировки).
+        busy = event.kind == "callback" or (event.kind == "message" and entry is not None and entry[1] >= 2)
+        if entry is not None and entry[0].locked() and busy:
             try:
                 await self._responder.notify(event, BUSY_TEXT)
             except Exception:
@@ -323,6 +325,10 @@ class MaxDispatcher:
             event = await self._queue.get()
             try:
                 await self.process(event)
+            except Exception:
+                # Сбой одного события (например, «database is locked») не
+                # останавливает воркер и не перезапускает MAX-часть.
+                logger.exception("MAX %s: событие %s не обработано", self._storage.bot, event.update_type)
             finally:
                 self._queue.task_done()
 
