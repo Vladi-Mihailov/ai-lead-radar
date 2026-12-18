@@ -211,9 +211,8 @@ class TurkeyMonitoringService:
             "Turkey monitoring batch (slot=%s): %d активных подписок к проверке",
             slot_label, len(subscriptions),
         )
-        max_only = self._max_only_plates(subscriptions)
         if self._gib_queue is not None:
-            await self._run_queue_batch(subscriptions, slot_label=slot_label, now=now, max_only=max_only)
+            await self._run_queue_batch(subscriptions, slot_label=slot_label, now=now)
             return
         max_notified: set[str] = set()
         for subscription in subscriptions:
@@ -230,7 +229,11 @@ class TurkeyMonitoringService:
                     "Turkey monitoring: ошибка при проверке plate=%s (subscription_id=%s)",
                     subscription.plate, subscription.id,
                 )
-        for plate in max_only:
+        # Номера только MAX-подписчиков — после Telegram-подписок; список и
+        # «обслуживается ли ещё» — на момент их проверки (см. модуль docstring).
+        for plate in self._max_only_plates(subscriptions):
+            if not self._max_still_serves(plate):
+                continue
             try:
                 await self._check_max_only_plate(plate, request_gib=True, slot_label=slot_label, now=now, stats=None)
             except Exception:
@@ -357,48 +360,36 @@ class TurkeyMonitoringService:
         stats.requested += 1
         return True
 
-    async def _run_queue_batch(
-        self, subscriptions, *, slot_label: str, now: datetime, max_only: list[str] | None = None,
-    ) -> None:
+    async def _run_queue_batch(self, subscriptions, *, slot_label: str, now: datetime) -> None:
         by_plate: dict[str, list[TurkeyMonitoringSubscription]] = {}
         for subscription in subscriptions:
             by_plate.setdefault(subscription.plate, []).append(subscription)
-        # Номера только MAX-подписчиков — в тот же лимит GİB, но ПОСЛЕ номеров
-        # Telegram-подписок (см. модуль docstring).
-        max_plates = [plate for plate in dict.fromkeys(max_only or ()) if plate not in by_plate]
-        all_plates = list(by_plate) + max_plates
         try:
             queue = [entry.plate for entry in self._plan_gib(by_plate, now=now)]
+            queue_ok = True
         except Exception:
             # Без очереди GİB в этом проходе не запрашивается; Avrasya и KGM —
             # у всех, как обычно.
             logger.exception("Turkey GİB queue: не удалось построить очередь — GİB в этом проходе пропущен")
-            queue = []
-        else:
-            if max_plates:
-                try:
-                    queue += [entry.plate for entry in self._plan_gib(max_plates, now=now)]
-                except Exception:
-                    logger.exception("Turkey GİB queue: очередь номеров MAX-подписчиков не построена — им без GİB")
+            queue, queue_ok = [], False
         queued = set(queue)
         # Сначала номера в порядке очереди GİB, затем уже пробованные сегодня
         # (им — только Avrasya и KGM).
-        ordered = queue + [plate for plate in all_plates if plate not in queued]
-        stats = _GibBatchStats(plates=len(all_plates))
+        ordered = queue + [plate for plate in by_plate if plate not in queued]
+        stats = _GibBatchStats(plates=len(by_plate))
         pass_day = quota_day(now)
         for plate in ordered:
             try:
-                request_gib = self._may_request_gib(plate, queued, stats, pass_day=pass_day)
-                if plate in by_plate:
-                    await self._check_plate(
-                        plate, by_plate[plate], request_gib=request_gib, slot_label=slot_label, now=now, stats=stats,
-                    )
-                else:
-                    await self._check_max_only_plate(
-                        plate, request_gib=request_gib, slot_label=slot_label, now=now, stats=stats,
-                    )
+                await self._check_plate(
+                    plate, by_plate[plate],
+                    request_gib=self._may_request_gib(plate, queued, stats, pass_day=pass_day),
+                    slot_label=slot_label, now=now, stats=stats,
+                )
             except Exception:
                 logger.exception("Turkey monitoring: ошибка при проверке номера в очереди GİB")
+        max_checked = await self._run_max_only_queue(
+            subscriptions, slot_label=slot_label, now=now, stats=stats, pass_day=pass_day, queue_ok=queue_ok,
+        )
         try:
             used = self._gib_budget.used_today()
         except Exception:
@@ -409,8 +400,44 @@ class TurkeyMonitoringService:
             slot_label, stats.plates, stats.requested, stats.succeeded, stats.failed, stats.deferred,
             stats.no_budget, stats.already_today, used, self._gib_budget.daily_limit,
             # Строка без MAX — прежняя; с MAX — сколько номеров только MAX-подписчиков.
-            f", из них только MAX={len(max_plates)}" if max_plates else "",
+            f", из них только MAX={max_checked}" if max_checked else "",
         )
+
+    async def _run_max_only_queue(
+        self, subscriptions, *, slot_label: str, now: datetime, stats: _GibBatchStats, pass_day: str, queue_ok: bool,
+    ) -> int:
+        """Номера только MAX-подписчиков — ПОСЛЕ всех номеров Telegram-подписок,
+        в остатке того же суточного лимита GİB. Список берётся сейчас (к концу
+        прохода MAX-часть успевает запуститься после рестарта процесса), и
+        перед каждым номером — снова: MAX поставлен на паузу / перестал
+        работать / подписку сняли — номер не проверяется (ни GİB, ни KGM).
+        Возвращает, сколько таких номеров проверено."""
+        max_plates = self._max_only_plates(subscriptions)
+        if not max_plates:
+            return 0
+        queue: list[str] = []
+        planned = False
+        if queue_ok:
+            try:
+                queue = [entry.plate for entry in self._plan_gib(max_plates, now=now)]
+                planned = True
+            except Exception:
+                logger.exception("Turkey GİB queue: очередь номеров MAX-подписчиков не построена — им без GİB")
+        queued = set(queue)
+        checked = 0
+        for plate in queue + [plate for plate in max_plates if plate not in queued]:
+            if not self._max_still_serves(plate):
+                continue
+            try:
+                request_gib = planned and self._may_request_gib(plate, queued, stats, pass_day=pass_day)
+                stats.plates += 1
+                checked += 1
+                await self._check_max_only_plate(
+                    plate, request_gib=request_gib, slot_label=slot_label, now=now, stats=stats,
+                )
+            except Exception:
+                logger.exception("Turkey monitoring: ошибка при проверке номера MAX-подписчиков в очереди GİB")
+        return checked
 
     async def _check_plate(
         self, plate: str, subscriptions: list[TurkeyMonitoringSubscription], *, request_gib: bool,

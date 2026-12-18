@@ -371,6 +371,65 @@ async def test_max_down_no_max_only_checks_and_no_burst_after_recovery(tmp_path)
     assert set(world.repo.get_seen(world.repo.get_monitoring(USER, PLATE).id)) == {"gib", "kgm"}
 
 
+class _OnTelegramSend(FakeTelegramNotifier):
+    """Действие в середине прохода — во время Telegram-части."""
+
+    def __init__(self, action):
+        super().__init__()
+        self._action = action
+
+    async def send(self, *, telegram_chat_id, text):
+        await super().send(telegram_chat_id=telegram_chat_id, text=text)
+        self._action()
+
+
+async def test_max_paused_during_the_pass_its_plates_are_not_checked(tmp_path):
+    world = World(tmp_path)
+    world.gib.answers[PLATE2] = _gib_debt("1500.00")
+    world.telegram_subscribe(PLATE2)
+    world.max_car(PLATE)
+    world.monitoring._notifier = _OnTelegramSend(lambda: world.storage.set_paused(True))
+    await world.monitoring.run_scheduled_batch("21:00")
+    assert world.gib.submits == [PLATE2] and world.kgm.submits == [PLATE2]
+    assert world.budget.used_today() == 1
+
+
+async def test_max_started_during_the_pass_its_plates_are_checked_at_the_end(tmp_path):
+    world = World(tmp_path)
+    world.gib.answers[PLATE2] = _gib_debt("1500.00")
+    world.telegram_subscribe(PLATE2)
+    world.max_car(PLATE)
+    world.hook._alive_at = None  # процесс только что перезапущен
+    world.monitoring._notifier = _OnTelegramSend(world.hook.mark_alive)
+    await world.monitoring.run_scheduled_batch("21:00")
+    assert world.gib.submits == [PLATE2, PLATE] and world.kgm.submits == [PLATE2, PLATE]
+    assert len(world.service.history(USER, PLATE)) == 1
+
+
+async def test_retry_error_never_replaces_a_successful_result_in_the_queue(tmp_path):
+    world = World(tmp_path)
+    world.max_car(PLATE)
+    await world.hook.on_plate_result(PLATE, _unified(PLATE, _provider("gib", "has_debt", "150")), initiator="t")
+    await world.hook.on_plate_result(PLATE, _unified(PLATE, _provider("gib", "error")), initiator="t_retry")
+    sender = FakeSender()
+    await world.hook.notify_pending(sender)
+    assert len(sender.sent) == 1 and "на момент подключения" in sender.sent[0][1]
+
+
+async def test_older_result_than_already_seen_is_not_notified(tmp_path):
+    world = World(tmp_path)
+    world.max_car(PLATE)
+    subscription_id = world.repo.get_monitoring(USER, PLATE).id
+    world.repo.set_seen(subscription_id, _provider("kgm", "has_debt", "90"))  # ручная проверка, DAY1
+    older = ProviderCheckResult(
+        provider="kgm", status=ProviderStatus.NO_DEBT, debt_count=0, principal_amount=None, penalty_amount=None,
+        total_amount=Decimal(0), items=(), error_type=None, checked_at=DAY1 - timedelta(hours=1),
+    )
+    sender = FakeSender()
+    await world.hook.notify_plate(PLATE, _unified(PLATE, older), sender)
+    assert sender.sent == []
+
+
 async def test_stale_pending_result_is_not_sent(tmp_path):
     world = World(tmp_path)
     world.max_car(PLATE)
@@ -592,6 +651,15 @@ async def test_hook_factory_failure_never_stops_the_telegram_bot(tmp_path, monke
     ca.write_text("PEM", encoding="utf-8")
     env = {"MAX_TR_ENABLED": "on", "MAX_TR_BOT_TOKEN": "t", "MAX_TR_WEBHOOK_SECRET": "a" * 32, "MAX_CA_BUNDLE": str(ca)}
     assert create_monitoring_hook(env, tmp_path / "users.db", TurkeyCheckRunRepository(tmp_path / "users.db")) is None
+
+
+async def test_max_part_not_started_without_its_monitoring_hook(tmp_path):
+    ca = tmp_path / "ca.pem"
+    ca.write_text("PEM", encoding="utf-8")
+    env = {"MAX_TR_ENABLED": "on", "MAX_TR_BOT_TOKEN": "t", "MAX_TR_WEBHOOK_SECRET": "a" * 32,
+           "MAX_CA_BUNDLE": str(ca), "MAX_API_BASE_URL": "http://127.0.0.1:9"}
+    runs = TurkeyCheckRunRepository(tmp_path / "users.db")
+    await asyncio.wait_for(run_max_turkey(env, tmp_path / "users.db", None, runs, None, payment_help_url=None), 1)
 
 
 async def test_telegram_client_paths_ignore_max_checks(tmp_path):

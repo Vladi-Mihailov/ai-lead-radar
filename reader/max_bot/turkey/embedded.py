@@ -56,10 +56,13 @@ def create_monitoring_hook(
         config = embedded_max_bot_config(BOT, env, log=False)
         if config is None:
             return None
-        return MaxTurkeyMonitoringHook(
-            MaxTurkeyRepository(db_path), run_repository, MaxBotStorage(db_path, bot=BOT),
-            public_access=config.public_access,
-        )
+        storage = MaxBotStorage(db_path, bot=BOT)
+        try:
+            repository = MaxTurkeyRepository(db_path)
+        except Exception:
+            storage.close()
+            raise
+        return MaxTurkeyMonitoringHook(repository, run_repository, storage, public_access=config.public_access)
     except Exception:
         # Сбой MAX-части не мешает запуску Telegram-бота: проход — без MAX.
         logger.exception("MAX TR: хук мониторинга не создан — плановый проход без MAX")
@@ -109,7 +112,13 @@ async def run_max_turkey(
     *,
     payment_help_url: str | None,
 ) -> None:
-    """Никогда не бросает исключений (кроме отмены при остановке процесса)."""
+    """Никогда не бросает исключений (кроме отмены при остановке процесса).
+    MAX включён и настроен, но хук мониторинга не создан (сбой при старте) —
+    MAX-часть не запускается: иначе пользователь включал бы мониторинг,
+    который не работает."""
+    if hook is None and embedded_max_bot_config(BOT, env, log=False) is not None:
+        logger.error("MAX TR не запущен: хук мониторинга не создан при старте (см. ошибку выше)")
+        return
     await run_embedded_max_bot(
         BOT, env,
         build_runtime_factory(db_path, check_service, run_repository, hook, payment_help_url=payment_help_url),

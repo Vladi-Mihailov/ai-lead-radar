@@ -15,11 +15,15 @@ MaxTurkeyMonitoringHook передаётся в TurkeyMonitoringService (max_hoo
     Выдача — max_tr_run_access, затем очередь уведомлений. Быстро и без сети:
     проход Telegram не ждёт MAX API.
 
-MAX-часть не работает (не запустилась, перезапускается после сбоя, MAX API
-недоступен) — run_notifier() не отмечается дольше _NOTIFIER_ALIVE_SECONDS:
-тогда active_plates() пуст и on_plate_result() ничего не делает — номера
-только MAX-подписчиков не проверяются (нет запросов к источникам «впустую»),
-результаты не копятся. Очередь уведомлений хранит по номеру только последний
+MAX-часть не работает (не запустилась — в том числе потому, что MAX API
+недоступен при старте, — или перезапускается после сбоя) — run_notifier() не
+отмечается дольше _NOTIFIER_ALIVE_SECONDS: тогда active_plates() пуст и
+on_plate_result() ничего не делает — номера только MAX-подписчиков не
+проверяются (нет запросов к источникам «впустую»), результаты не копятся.
+Проход решает это для каждого такого номера непосредственно перед его
+проверкой. Если MAX API перестал отвечать уже ПОСЛЕ старта, MAX-часть
+продолжает работать: отправки не проходят, снимки не обновляются — серии
+сообщений после восстановления нет. Очередь уведомлений хранит по номеру только последний
 результат (повтор провайдеров дополняет его), устаревший результат
 (_STALE_RESULT_SECONDS) не рассылается: после простоя нет серии
 исторических сообщений — изменения найдёт следующая проверка номера (снимки
@@ -45,6 +49,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from reader.max_bot.api import MaxApiError
 from reader.max_bot.storage import MaxBotStorage
@@ -79,10 +84,20 @@ class _PlateResult:
     queued_at: float
 
 
+def _utc_naive(value: datetime) -> datetime:
+    """Снимок хранит время как naive UTC (storage.fmt_ts), результаты — aware."""
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo is not None else value
+
+
 def _merge(older: UnifiedCheckResult, newer: UnifiedCheckResult) -> UnifiedCheckResult:
-    """Повтор проверяет только часть провайдеров: остальные — из прохода."""
+    """Повтор проверяет только часть провайдеров: остальные — из прохода.
+    Ошибка провайдера не заменяет его успешный результат."""
     by_provider = {provider.provider: provider for provider in older.providers}
-    by_provider.update({provider.provider: provider for provider in newer.providers})
+    for provider in newer.providers:
+        earlier = by_provider.get(provider.provider)
+        if provider.status == ProviderStatus.ERROR and earlier is not None and earlier.status != ProviderStatus.ERROR:
+            continue
+        by_provider[provider.provider] = provider
     providers = tuple(by_provider.values())
     return UnifiedCheckResult(
         plate=newer.plate, started_at=older.started_at, finished_at=newer.finished_at,
@@ -175,7 +190,10 @@ class MaxTurkeyMonitoringHook:
                 except asyncio.TimeoutError:
                     pass
                 continue
-            await self.notify_pending(sender)
+            try:
+                await self.notify_pending(sender)
+            except Exception:
+                logger.exception("MAX TR monitoring: рассылка не выполнена — продолжаю")
 
     async def notify_pending(self, sender) -> NotifyOutcome:
         """Рассылка накопленного: по номеру — последний результат; на паузе и
@@ -184,12 +202,12 @@ class MaxTurkeyMonitoringHook:
         while self._pending:
             item = self._pending.pop(next(iter(self._pending)))
             self.mark_alive()
-            if self._storage.is_paused():
-                continue
             if self._clock() - item.queued_at > _STALE_RESULT_SECONDS:
                 logger.info("MAX TR monitoring: результат номера устарел — не рассылается")
                 continue
             try:
+                if self._storage.is_paused():
+                    continue
                 outcome = await self.notify_plate(item.plate, item.result, sender)
             except Exception:
                 logger.exception("MAX TR monitoring: ошибка рассылки по номеру (остальные продолжаются)")
@@ -217,7 +235,13 @@ class MaxTurkeyMonitoringHook:
         for provider_result in current.providers:
             if provider_result.status == ProviderStatus.ERROR:
                 continue
-            (comparable if provider_result.provider in seen else first_time).append(provider_result)
+            known = seen.get(provider_result.provider)
+            if (known is not None and known.checked_at is not None and provider_result.checked_at is not None
+                    and _utc_naive(provider_result.checked_at) < _utc_naive(known.checked_at)):
+                # Пользователь уже видел более новый результат (ручная проверка
+                # после этого прохода) — старый не сравнивается и не рассылается.
+                continue
+            (comparable if known is not None else first_time).append(provider_result)
 
         messages: list[tuple[str, ProviderCheckResult]] = []
         for provider_result in first_time:
