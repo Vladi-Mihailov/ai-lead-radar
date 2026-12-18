@@ -187,7 +187,8 @@ class GibDailyBudget:
                 (day, cap),
             )
             if cursor.rowcount == 1 and self._ceiling is not None:
-                # Та же транзакция: попытка резерва MAX учтена ровно один раз.
+                # Потолок ставит только reserve_for (резерв MAX). Та же
+                # транзакция: попытка резерва учтена ровно один раз.
                 self._conn.execute(
                     "INSERT INTO turkey_gib_max_reserve (quota_day, used) VALUES (?, 1) "
                     "ON CONFLICT (quota_day) DO UPDATE SET used = used + 1, updated_at = CURRENT_TIMESTAMP",
