@@ -1067,7 +1067,9 @@ class ConversationController:
             return BotReply(text=texts.MANUAL_BOOTSTRAP_ALREADY_COMPLETED_TEXT)
 
         tasks = self._manual_bootstrap.tasks_for_plate(car_number)
-        chat_ids = {task.telegram_chat_id for task in tasks}
+        # Задача, созданная из MAX, — без Telegram-чата (telegram_chat_id 0):
+        # её клиенту «штрафов нет» доставляет MAX-бот (reader/max_bot/georgia/delivery.py).
+        chat_ids = {task.telegram_chat_id for task in tasks if task.telegram_chat_id}
         customer_text = texts.format_no_fines_found(car_number)
         return BotReply(
             text=texts.format_manual_bootstrap_nofine_done_manager_text(car_number),

@@ -170,7 +170,9 @@ class CollectorIngestService:
             customer_text = texts.format_no_fines_found(car_number)
             seen_chat_ids: set[int] = set()
             for task in tasks:
-                if task.telegram_chat_id not in seen_chat_ids:
+                # Задача, созданная из MAX, — без Telegram-чата (0): её клиенту
+                # пишет MAX-бот (reader/max_bot/georgia/delivery.py).
+                if task.telegram_chat_id and task.telegram_chat_id not in seen_chat_ids:
                     seen_chat_ids.add(task.telegram_chat_id)
                     customer_notify_messages.append((task.telegram_chat_id, customer_text))
 

@@ -231,6 +231,17 @@ def test_no_fines_confirm_sends_canonical_customer_message(fx):
     assert reply.customer_notify_messages == [(12345, texts.format_no_fines_found(_PLATE))]
 
 
+def test_no_fines_confirm_skips_task_created_from_max(fx):
+    """Задача из MAX (telegram_chat_id 0) — её клиенту пишет MAX-бот, в
+    Telegram-чат 0 ничего не уходит."""
+    fx.make_task(telegram_chat_id=0)
+    fx.bootstrap_repository.ensure_pending(_PLATE)
+
+    reply = fx.controller.handle_manual_bootstrap_nofine_confirm(_PLATE, telegram_user_id=_ADMIN_ID)
+
+    assert reply.customer_notify_messages == []
+
+
 def test_no_fines_confirm_is_idempotent_when_already_completed(fx):
     """16: completed plate -> second completion idempotent."""
     fx.make_task()

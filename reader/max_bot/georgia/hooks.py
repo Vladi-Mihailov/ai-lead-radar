@@ -29,22 +29,8 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from reader.max_bot.georgia.repository import MaxGeorgiaRepository
-from reader.max_bot.settings import MaxBotConfig, MaxConfigError, enabled_env_name, load_max_bot_config
+from reader.max_bot.runtime import embedded_max_bot_config
 from reader.max_bot.storage import MaxBotStorage
-
-try:
-    from reader.max_bot.runtime import embedded_max_bot_config
-except ImportError:  # ядро MAX до 38dd1b6 — то же решение без строк лога
-    from reader.max_bot.runtime import _config_problem
-
-    def embedded_max_bot_config(bot: str, env: Mapping[str, str], *, log: bool = True) -> MaxBotConfig | None:
-        if (env.get(enabled_env_name(bot)) or "").strip().lower() != "on":
-            return None
-        try:
-            config = load_max_bot_config(bot, env)
-        except MaxConfigError:
-            return None
-        return config if _config_problem(config) is None else None
 
 logger = logging.getLogger(__name__)
 

@@ -146,6 +146,20 @@ async def test_bootstrap_result_zero_fines_completes_and_sends_canonical_custome
     assert outcome.customer_notify_messages == [(-100111, texts.format_no_fines_found("AA001AA"))]
 
 
+async def test_bootstrap_result_zero_fines_skips_task_without_telegram_chat(tmp_path):
+    """Задача, созданная из MAX (telegram_chat_id 0): «штрафов нет» её клиенту
+    шлёт MAX-бот, в Telegram-чат 0 ничего не отправляется."""
+    service, task_repo, _fine_repo, bootstrap_repo = _make_service(tmp_path)
+    _create_task(task_repo, "AA001AA", chat_id=0, created_by=0)
+    _create_task(task_repo, "AA001AA", chat_id=-100111)
+    bootstrap_repo.ensure_pending("AA001AA")
+
+    outcome = await service.ingest_bootstrap_result("AA001AA", [])
+
+    assert outcome.bootstrap_completed is True
+    assert outcome.customer_notify_messages == [(-100111, texts.format_no_fines_found("AA001AA"))]
+
+
 async def test_bootstrap_result_with_fines_completes_without_zero_fine_message(tmp_path):
     service, task_repo, fine_repo, bootstrap_repo = _make_service(tmp_path)
     task = _create_task(task_repo, "AA001AA")
