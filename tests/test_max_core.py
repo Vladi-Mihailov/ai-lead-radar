@@ -28,6 +28,7 @@ from reader.max_bot.runtime import (  # noqa: E402
     MaxResponder,
     Reply,
     build_webhook_app,
+    embedded_max_bot_config,
     run_embedded_max_bot,
     run_supervised,
     watch_webhook_subscription,
@@ -576,6 +577,24 @@ async def test_embedded_bot_disabled_or_misconfigured_returns_without_running(ca
     assert built == []
     assert "MAX_CA_BUNDLE не задан" in caplog.text and "файл не найден" in caplog.text
     assert "'t'" not in caplog.text
+
+
+def test_embedded_config_one_decision_for_runtime_and_monitoring_hook(tmp_path, caplog):
+    ca = tmp_path / "ca.pem"
+    ca.write_text("PEM", encoding="utf-8")
+    valid = {"MAX_TR_ENABLED": "on", "MAX_TR_BOT_TOKEN": "t", "MAX_TR_WEBHOOK_SECRET": "a" * 32,
+             "MAX_CA_BUNDLE": str(ca)}
+    caplog.set_level(logging.INFO)
+    # log=False (хук планового прохода): ни строки лога, то же решение.
+    assert embedded_max_bot_config("tr", {}, log=False) is None
+    assert embedded_max_bot_config("tr", {**valid, "MAX_TR_ENABLED": "On "}, log=False) is not None
+    assert embedded_max_bot_config("tr", {**valid, "MAX_TR_ENABLED": "1"}, log=False) is None
+    assert embedded_max_bot_config("tr", {**valid, "MAX_TR_WEBHOOK_SECRET": "short"}, log=False) is None
+    assert embedded_max_bot_config("tr", {**valid, "MAX_CA_BUNDLE": str(tmp_path / "x.pem")}, log=False) is None
+    assert caplog.text == ""
+    config = embedded_max_bot_config("tr", valid)
+    assert config is not None and config.ca_bundle == str(ca) and not config.public_access
+    assert "включён" in caplog.text
 
 
 async def test_missing_webhook_subscription_is_logged_as_error(caplog):

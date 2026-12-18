@@ -44,7 +44,13 @@ from aiohttp import web
 from reader.max_bot import keyboards
 from reader.max_bot.api import DEFAULT_BASE_URL, MaxApi, MaxApiError
 from reader.max_bot.formatting import plain_to_html, split_text, telethon_md_to_html
-from reader.max_bot.settings import MaxBotConfig, MaxConfigError, load_max_bot_config, max_bot_enabled
+from reader.max_bot.settings import (
+    MaxBotConfig,
+    MaxConfigError,
+    enabled_env_name,
+    load_max_bot_config,
+    max_bot_enabled,
+)
 from reader.max_bot.storage import MaxBotStorage
 from reader.max_bot.updates import SUPPORTED_UPDATE_TYPES, MaxEvent, parse_update
 
@@ -511,6 +517,31 @@ def _config_problem(config: MaxBotConfig) -> str | None:
     return None
 
 
+def embedded_max_bot_config(bot: str, env: Mapping[str, str], *, log: bool = True) -> MaxBotConfig | None:
+    """Настройки MAX-бота, если он включён (MAX_<bot>_ENABLED=on) и настроен
+    без ошибок; иначе None. Одно решение для MAX-части и для хука планового
+    прохода: при неверных настройках MAX не запускается и номера MAX-подписчиков
+    в проход не попадают. log=False — без строк лога (их пишет
+    run_embedded_max_bot); значения переменных в лог не попадают."""
+    if log:
+        if not max_bot_enabled(bot, env):
+            return None
+    elif (env.get(enabled_env_name(bot)) or "").strip().lower() != "on":
+        return None
+    try:
+        config = load_max_bot_config(bot, env)
+    except MaxConfigError as exc:
+        if log:
+            logger.error("MAX %s не запущен: %s", bot.upper(), exc)
+        return None
+    problem = _config_problem(config)
+    if problem is not None:
+        if log:
+            logger.error("MAX %s не запущен: %s", bot.upper(), problem)
+        return None
+    return config
+
+
 async def run_embedded_max_bot(
     bot: str, env: Mapping[str, str], build_runtime: Callable[[MaxBotConfig, MaxApi], MaxBotRuntime],
 ) -> None:
@@ -518,16 +549,8 @@ async def run_embedded_max_bot(
     умолчанию) или настроен неверно — одна строка лога и немедленный
     возврат: Telegram-бот работает как без MAX. Включён — run_supervised,
     исключения наружу не выходят."""
-    if not max_bot_enabled(bot, env):
-        return
-    try:
-        config = load_max_bot_config(bot, env)
-    except MaxConfigError as exc:
-        logger.error("MAX %s не запущен: %s", bot.upper(), exc)
-        return
-    problem = _config_problem(config)
-    if problem is not None:
-        logger.error("MAX %s не запущен: %s", bot.upper(), problem)
+    config = embedded_max_bot_config(bot, env)
+    if config is None:
         return
 
     async def run_once() -> None:
