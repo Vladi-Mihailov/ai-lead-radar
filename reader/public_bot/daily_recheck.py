@@ -315,6 +315,10 @@ class _StatusTrackerLike(Protocol):
     def unverified_backlog_car_numbers(self) -> list[str]: ...
 
 
+class _PlateFilterLike(Protocol):
+    def unwatched(self, car_numbers) -> set[str]: ...
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -342,6 +346,7 @@ class DailyRecheckService:
         stale_after: timedelta = timedelta(minutes=5),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = _utc_now,
+        plate_filter: _PlateFilterLike | None = None,
     ):
         if cutoff_time <= start_time:
             raise ValueError("daily_recheck_cutoff_time должен быть позже daily_recheck_time (в пределах одних суток)")
@@ -368,6 +373,9 @@ class DailyRecheckService:
         self._stale_after = stale_after
         self._sleep = sleep
         self._clock = clock
+        # Номера только MAX без доступного подписчика не перепроверяются (см.
+        # reader/public_bot/unwatched_plates.py); None — без фильтра.
+        self._plate_filter = plate_filter
         self._running = False
 
     @property
@@ -423,12 +431,16 @@ class DailyRecheckService:
             last_checked[car_number] = max(stamps) if stamps else None
         attempts = self._repository.last_attempts()
         latest_states = self._repository.latest_run_states()
+        unwatched = self._unwatched(last_checked)
 
         def queue_key(car: str) -> tuple[datetime, str]:
             stamps = [stamp for stamp in (last_checked[car], attempts.get(car)) if stamp is not None]
             return (max(stamps) if stamps else datetime.min, car)
 
-        plates = sorted((car for car in last_checked if not is_fine_output_suppressed(car)), key=queue_key)
+        plates = sorted(
+            (car for car in last_checked if not is_fine_output_suppressed(car) and car not in unwatched),
+            key=queue_key,
+        )
         plates = plates[: self._max_plates]
         plates.sort(key=lambda car: latest_states.get(car) == ITEM_ERROR)
         if self._unverified_backlog and len(plates) < self._max_plates:
@@ -437,6 +449,16 @@ class DailyRecheckService:
                 attempts=attempts, latest_states=latest_states,
             )
         return plates
+
+    def _unwatched(self, car_numbers) -> set[str]:
+        """Номера только MAX без доступного подписчика (см. модуль
+        unwatched_plates) — в журнал только их количество."""
+        if self._plate_filter is None:
+            return set()
+        unwatched = self._plate_filter.unwatched(car_numbers)
+        if unwatched:
+            logger.info("Georgia daily recheck: skipped %d plates monitored only via unavailable MAX", len(unwatched))
+        return unwatched
 
     def _backlog_plates(
         self, *, exclude: set[str], slots: int, attempts: dict[str, datetime], latest_states: dict[str, str],
@@ -461,6 +483,8 @@ class DailyRecheckService:
                 ) if stamp is not None
             ]
             candidates[car_number] = max(stamps) if stamps else datetime.min
+        for car_number in self._unwatched(candidates):
+            del candidates[car_number]
         backlog = sorted(candidates, key=lambda car: (candidates[car], car))[:slots]
         backlog.sort(key=lambda car: latest_states.get(car) == ITEM_ERROR)
         return backlog
@@ -545,6 +569,12 @@ class DailyRecheckService:
             since_pause = 0
             first = True
             for car_number in self._repository.pending_plates(run_date):
+                if self._plate_filter is not None and self._plate_filter.unwatched([car_number]):
+                    # Подписчик MAX стал недоступен уже после выбора номеров
+                    # (исключён из допуска, пауза, MAX выключен и рестарт).
+                    self._repository.mark_item(run_date, car_number, state=ITEM_SKIPPED, now=self._clock())
+                    logger.info("Georgia daily recheck: skipped a plate monitored only via unavailable MAX")
+                    continue
                 if not first:
                     if since_pause >= self._batch_size:
                         await self._sleep(self._batch_pause_seconds)

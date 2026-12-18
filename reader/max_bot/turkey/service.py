@@ -65,6 +65,12 @@ class CarLimitReached(Exception):
     pass
 
 
+class MonitoredPlatesLimitReached(Exception):
+    """Закрытый тест: под мониторингом MAX уже предельное число разных
+    номеров (MAX_TR_MONITORED_PLATES_LIMIT). Каждый новый номер — новые
+    попытки GİB из общего суточного лимита."""
+
+
 @dataclass(frozen=True)
 class ManualCheckView:
     """Всё для экрана результата «🔎 Проверить сейчас»."""
@@ -91,8 +97,13 @@ class MaxTurkeyService:
         check_service: UnifiedTurkeyCheckService,
         *,
         clock=lambda: datetime.now(timezone.utc),
+        monitored_plates_limit: int | None = None,
     ):
         self.repository = repository
+        # None — без ограничения; число — сколько разных номеров может быть
+        # под MAX-мониторингом (номер, который уже мониторится в MAX, места
+        # не занимает повторно).
+        self._monitored_plates_limit = monitored_plates_limit
         self._runs = run_repository
         self._check_service = check_service
         self._clock = clock
@@ -130,7 +141,14 @@ class MaxTurkeyService:
         результаты провайдеров среди ЕГО проверок. Провайдер без такой точки
         получит её при первой проверке мониторинга — сообщением «на момент
         подключения», а не «новая задолженность» (см. monitoring.py).
-        Повторное включение начинает сравнение заново с того, что он видел."""
+        Повторное включение начинает сравнение заново с того, что он видел.
+
+        MonitoredPlatesLimitReached — номер новый для MAX-мониторинга, а
+        лимит закрытого теста исчерпан; подписка не создаётся."""
+        if self._monitored_plates_limit is not None:
+            plates = self.repository.monitored_plates()
+            if car.plate not in plates and len(plates) >= self._monitored_plates_limit:
+                raise MonitoredPlatesLimitReached
         monitoring = self.repository.enable(max_user_id=car.max_user_id, plate=car.plate)
         self.repository.clear_seen(monitoring.id)
         for provider in PROVIDERS:

@@ -42,6 +42,8 @@ from reader.public_bot.daily_recheck import (
     DailyRecheckService,
 )
 from reader.public_bot.debt_refresh_service import DebtRefreshService, RefreshAlreadyInProgressError
+from reader.public_bot.subscription_repository import FineSubscriptionRepository
+from reader.public_bot.unwatched_plates import UnwatchedMaxPlateFilter
 
 _TBILISI = ZoneInfo("Asia/Tbilisi")
 # 23:00:30 по Тбилиси (UTC+4)
@@ -765,6 +767,113 @@ async def test_unknown_scope_is_rejected(fx):
 
 
 # ---- ⏳ без новой полной проверки (правило «нет в полной проверке — оплачен») ----
+
+
+# ---- номер только MAX без доступного подписчика (решение владельца 18.12.2026) ----
+
+
+class _MaxSubscribers:
+    def __init__(self, served=(), error=None):
+        self.served, self.error = set(served), error
+
+    def client_car_numbers(self, car_numbers):
+        if self.error is not None:
+            raise self.error
+        return {car for car in car_numbers if car in self.served}
+
+
+def _as_max_created(fixture, car: str) -> None:
+    fixture.tasks._conn.execute(
+        "UPDATE fine_monitoring_tasks SET telegram_chat_id = 0, created_by_user_id = 0 WHERE car_number = ?", (car,),
+    )
+    fixture.tasks._conn.commit()
+
+
+def test_max_only_plate_is_not_rechecked_while_no_max_subscriber_is_available(tmp_path):
+    fixture = _Fixture(tmp_path, max_plates=2)
+    subscriptions = FineSubscriptionRepository(fixture.db_path)
+    try:
+        for day, car in enumerate(["MAXONLY", "MAXSHARED", "TG1", "TG2"], start=1):
+            fixture.car_with_fines(car, f"P{day}", checked_at=f"2026-10-0{day} 10:00:00")
+        _as_max_created(fixture, "MAXONLY")
+        _as_max_created(fixture, "MAXSHARED")
+        shared = fixture.tasks.list_by_car_number("MAXSHARED")[0]
+        subscriptions.create(
+            monitoring_task_id=shared.id, car_number="MAXSHARED", telegram_user_id=7001, telegram_chat_id=7001,
+            telegram_username=None, start_date=date(2026, 11, 1), end_date=date(2027, 11, 1),
+        )
+        subscribers = _MaxSubscribers()
+
+        def selected(max_subscribers=subscribers, repository=subscriptions):
+            service = fixture.make_service()
+            service._plate_filter = UnwatchedMaxPlateFilter(repository, max_subscribers)
+            return service.select_plates()
+
+        # Без фильтра (как до решения) — самые давние номера.
+        assert fixture.make_service().select_plates() == ["MAXONLY", "MAXSHARED"]
+        # Подписчик MAX недоступен — номер пропущен, место — следующему.
+        assert selected() == ["MAXSHARED", "TG1"]
+        assert selected(None) == ["MAXSHARED", "TG1"]  # MAX выключен
+        assert selected(_MaxSubscribers(error=RuntimeError("MAX DB"))) == ["MAXSHARED", "TG1"]
+        # Доступ вернули — номер снова в проходе.
+        subscribers.served.add("MAXONLY")
+        assert selected() == ["MAXONLY", "MAXSHARED"]
+
+        class _Broken:
+            def max_created_only_car_numbers(self, car_numbers):
+                raise RuntimeError("tasks DB")
+
+        # Сбой чтения задач — проход как без фильтра (Telegram не страдает).
+        assert selected(_MaxSubscribers(), _Broken()) == ["MAXONLY", "MAXSHARED"]
+    finally:
+        subscriptions.close()
+        fixture.close()
+
+
+async def test_max_only_plate_whose_subscriber_became_unavailable_during_the_run_is_skipped(tmp_path):
+    fixture = _Fixture(tmp_path, max_plates=10)
+    subscriptions = FineSubscriptionRepository(fixture.db_path)
+    try:
+        fixture.car_with_fines("MAXONLY", "P1", checked_at="2026-10-01 10:00:00")
+        fixture.car_with_fines("TG1", "P2", checked_at="2026-10-02 10:00:00")
+        _as_max_created(fixture, "MAXONLY")
+        subscribers = _MaxSubscribers(served={"MAXONLY"})
+        service = fixture.make_service()
+        service._plate_filter = UnwatchedMaxPlateFilter(subscriptions, subscribers)
+        assert service.select_plates() == ["MAXONLY", "TG1"]
+        real_select = service.select_plates
+
+        def select_then_revoke():
+            plates = real_select()
+            subscribers.served.clear()  # тестировщика исключили из допуска уже после выбора
+            return plates
+
+        service.select_plates = select_then_revoke
+        fixture.clock.now += timedelta(days=1)
+        await service.tick()
+        assert _plates_checked(fixture.provider) == ["TG1"]
+        states = dict(fixture.repository._conn.execute(
+            "SELECT car_number, state FROM georgia_daily_recheck_items").fetchall())
+        assert states == {"MAXONLY": "skipped", "TG1": "ok"}
+    finally:
+        subscriptions.close()
+        fixture.close()
+
+
+def test_max_only_plate_is_not_taken_from_the_unverified_backlog(tmp_path):
+    fixture = _backlog_fixture(tmp_path, max_plates=10, unverified_backlog=True)
+    subscriptions = FineSubscriptionRepository(fixture.db_path)
+    try:
+        _as_max_created(fixture, "HIST1")
+        service = fixture.make_service()
+        service._plate_filter = UnwatchedMaxPlateFilter(subscriptions, _MaxSubscribers())
+        plates = service.select_plates()
+        assert "HIST1" not in plates and {"HIST2", "HIST3"} <= set(plates)
+        service._plate_filter = UnwatchedMaxPlateFilter(subscriptions, _MaxSubscribers(served={"HIST1"}))
+        assert "HIST1" in service.select_plates()
+    finally:
+        subscriptions.close()
+        fixture.close()
 
 
 def _make_unverified(fixture, car: str, *, missing_since: str | None = None) -> None:

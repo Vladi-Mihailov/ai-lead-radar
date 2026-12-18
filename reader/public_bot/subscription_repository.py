@@ -871,6 +871,46 @@ class FineSubscriptionRepository:
         ).fetchall()
         return {row[0] for row in rows}
 
+    def max_created_only_car_numbers(self, car_numbers: list[str]) -> set[str]:
+        """Из car_numbers — номера с задачей, созданной из MAX (владелец и
+        чат 0), за которыми не следит ни Telegram-клиент, ни менеджер — только
+        MAX-подписки (см. reader/public_bot/unwatched_plates.py). Следит:
+        любая задача с Telegram-подпиской (архивные не в счёт); задача
+        Telegram или менеджера — активная или с долгом по своему снимку
+        (осторожность сверх правила владельца). Неактивная задача Telegram
+        без подписок и с нулевым снимком (давно остановлена, завершена) номер
+        не держит, даже если у номера остались статусы штрафов: активного
+        подписчика у него нет (решение владельца 18.12.2026). Номера без
+        задачи из MAX не возвращаются."""
+        plates = sorted(set(car_numbers))
+        found: set[str] = set()
+        for start in range(0, len(plates), 500):
+            chunk = plates[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"""
+                SELECT t.car_number FROM fine_monitoring_tasks t
+                WHERE t.car_number IN ({placeholders})
+                GROUP BY t.car_number
+                HAVING SUM(t.created_by_user_id = 0 AND t.telegram_chat_id = 0) > 0
+                   AND SUM(
+                    CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM fine_monitoring_subscriptions s
+                            WHERE s.monitoring_task_id = t.id AND s.status != 'archived'
+                        ) THEN 1
+                        WHEN t.created_by_user_id = 0 AND t.telegram_chat_id = 0 THEN 0
+                        WHEN t.status = 'active' THEN 1
+                        WHEN COALESCE(t.last_successful_total_amount, 0) > 0 THEN 1
+                        ELSE 0
+                    END
+                ) = 0
+                """,
+                chunk,
+            ).fetchall()
+            found.update(row[0] for row in rows)
+        return found
+
     def list_by_car_numbers(self, car_numbers: list[str]) -> list[FineMonitoringSubscription]:
         """list_by_car_number() сразу для нескольких номеров — ОДИН SELECT
         (см. задачу "дополнить статистику штрафов информацией о

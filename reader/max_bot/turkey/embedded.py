@@ -41,6 +41,31 @@ logger = logging.getLogger(__name__)
 
 BOT = "tr"
 
+# Закрытый тест: не больше стольких разных номеров под MAX-мониторингом
+# (решение владельца: 2–3 новых номера). «off» — без ограничения, 0 —
+# новые номера не берутся; неверное значение — значение по умолчанию.
+MONITORED_PLATES_LIMIT_ENV = "MAX_TR_MONITORED_PLATES_LIMIT"
+DEFAULT_MONITORED_PLATES_LIMIT = 3
+
+
+def monitored_plates_limit(env: Mapping[str, str]) -> int | None:
+    raw = (env.get(MONITORED_PLATES_LIMIT_ENV) or "").strip().lower()
+    if not raw:
+        return DEFAULT_MONITORED_PLATES_LIMIT
+    if raw == "off":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        logger.warning(
+            "MAX TR: %s=%r не число ≥ 0 и не off — лимит %d номеров",
+            MONITORED_PLATES_LIMIT_ENV, raw, DEFAULT_MONITORED_PLATES_LIMIT,
+        )
+        return DEFAULT_MONITORED_PLATES_LIMIT
+    return value
+
 
 def create_monitoring_hook(
     env: Mapping[str, str], db_path: Path | str, run_repository: TurkeyCheckRunRepository,
@@ -76,6 +101,7 @@ def build_runtime_factory(
     hook: MaxTurkeyMonitoringHook | None,
     *,
     payment_help_url: str | None,
+    monitored_plates_limit: int | None = DEFAULT_MONITORED_PLATES_LIMIT,
 ):
     def build(config: MaxBotConfig, api: MaxApi) -> MaxBotRuntime:
         storage = MaxBotStorage(db_path, bot=BOT)
@@ -84,7 +110,13 @@ def build_runtime_factory(
         except Exception:
             storage.close()
             raise
-        service = MaxTurkeyService(repository, run_repository, check_service)
+        service = MaxTurkeyService(
+            repository, run_repository, check_service, monitored_plates_limit=monitored_plates_limit,
+        )
+        logger.info(
+            "MAX TR: под MAX-мониторингом не больше %s разных номеров (%s)",
+            "∞" if monitored_plates_limit is None else monitored_plates_limit, MONITORED_PLATES_LIMIT_ENV,
+        )
         responder = MaxResponder(api, error_keyboard=tr_keyboards.back_to_menu())
         bot = MaxTurkeyBot(service, storage, payment_help_url=payment_help_url)
         dispatcher = MaxDispatcher(storage, bot, responder, public_access=config.public_access)
@@ -121,5 +153,8 @@ async def run_max_turkey(
         return
     await run_embedded_max_bot(
         BOT, env,
-        build_runtime_factory(db_path, check_service, run_repository, hook, payment_help_url=payment_help_url),
+        build_runtime_factory(
+            db_path, check_service, run_repository, hook,
+            payment_help_url=payment_help_url, monitored_plates_limit=monitored_plates_limit(env),
+        ),
     )

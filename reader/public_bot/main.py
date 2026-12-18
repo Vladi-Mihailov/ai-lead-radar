@@ -103,6 +103,7 @@ from reader.public_bot.subscription_repository import (
     FineSubscriptionRepository,
 )
 from reader.public_bot.subscription_service import SubscriptionService
+from reader.public_bot.unwatched_plates import UnwatchedMaxPlateFilter
 from reader.settings import ConfigError, load_settings
 from reader.users.repository import UserRepository
 
@@ -390,7 +391,7 @@ def build_payment_page_markers(fine_monitor) -> PaymentPageMarkers:
 
 
 def build_daily_recheck_service(
-    fine_monitor, repository, task_repository, check_service, status_tracker, *, gate,
+    fine_monitor, repository, task_repository, check_service, status_tracker, *, gate, plate_filter=None,
 ) -> DailyRecheckService:
     """settings.fine_monitor.daily_recheck_* -> DailyRecheckService (окно —
     по fine_monitor.timezone)."""
@@ -407,6 +408,7 @@ def build_daily_recheck_service(
         max_consecutive_errors=fine_monitor.daily_recheck_max_consecutive_errors,
         scope=fine_monitor.daily_recheck_scope,
         unverified_backlog=fine_monitor.daily_recheck_unverified_backlog,
+        plate_filter=plate_filter,
     )
 
 
@@ -630,6 +632,9 @@ async def run() -> None:
             else None
         )
         max_ge_hooks = build_max_georgia_hooks(os.environ, db_path)
+        # MAX выключен или подписчик недоступен — номера, которые мониторит
+        # только MAX, не проверяются (см. reader/public_bot/unwatched_plates.py).
+        unwatched_plate_filter = UnwatchedMaxPlateFilter(subscription_repository, max_ge_hooks)
         subscription_service = SubscriptionService(
             task_repository, subscription_repository, user_repository, check_service,
             owner_resolver_client=client, bot_username=_BOT_USERNAME,
@@ -694,7 +699,7 @@ async def run() -> None:
         if daily_recheck_repository is not None:
             daily_recheck_service = build_daily_recheck_service(
                 settings.fine_monitor, daily_recheck_repository, task_repository, check_service,
-                fine_status_tracker, gate=batch_gate,
+                fine_status_tracker, gate=batch_gate, plate_filter=unwatched_plate_filter,
             )
             logger.info(
                 "Georgia daily recheck enabled: %s-%s %s, scope %s, at most %d plates, unverified backlog %s",
@@ -748,6 +753,7 @@ async def run() -> None:
             collector_ingest_service = CollectorIngestService(
                 task_repository, detected_fine_repository, check_service,
                 plate_bootstrap_repository, manual_bootstrap_service,
+                plate_filter=unwatched_plate_filter,
             )
             collector_api_coroutine = run_collector_api_forever(
                 collector_ingest_service,

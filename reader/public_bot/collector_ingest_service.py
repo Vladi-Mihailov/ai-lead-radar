@@ -43,6 +43,7 @@ from reader.fines.plate_bootstrap_repository import GeorgiaPlateBootstrapReposit
 from reader.fines.task_repository import FineMonitoringTaskRepository
 from reader.public_bot import texts
 from reader.public_bot.manual_bootstrap_service import ManualBootstrapService
+from reader.public_bot.unwatched_plates import UnwatchedMaxPlateFilter
 
 
 @dataclass(frozen=True)
@@ -92,12 +93,17 @@ class CollectorIngestService:
         check_service: FineCheckService,
         plate_bootstrap_repository: GeorgiaPlateBootstrapRepository,
         manual_bootstrap_service: ManualBootstrapService,
+        *,
+        plate_filter: UnwatchedMaxPlateFilter | None = None,
     ):
         self._tasks = task_repository
         self._detected_fines = detected_fine_repository
         self._check_service = check_service
         self._bootstrap = plate_bootstrap_repository
         self._manual_bootstrap = manual_bootstrap_service
+        # Номера только MAX без доступного подписчика — без первичной
+        # проверки (см. reader/public_bot/unwatched_plates.py).
+        self._plate_filter = plate_filter
 
     def active_plates(self) -> list[str]:
         """Нормализованные car_number'ы всех активных задач — только ключи
@@ -108,7 +114,10 @@ class CollectorIngestService:
         return sorted(plates)
 
     def pending_bootstrap_plates(self) -> list[str]:
-        return self._bootstrap.list_pending()
+        plates = self._bootstrap.list_pending()
+        if self._plate_filter is None:
+            return plates
+        return self._plate_filter.keep_watched(plates, purpose="первичная проверка REDNET")
 
     async def ingest_feed_match(self, car_number: str, record: ParsedFineRecord) -> FeedMatchResult:
         """tasks пуст (плита больше не отслеживается — race: список plates

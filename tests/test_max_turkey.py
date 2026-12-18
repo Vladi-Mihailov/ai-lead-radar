@@ -9,6 +9,7 @@
 
 import asyncio
 import re
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -24,13 +25,25 @@ from reader.max_bot.runtime import MaxDispatcher, MaxResponder  # noqa: E402
 from reader.max_bot.storage import MaxBotStorage  # noqa: E402
 from reader.max_bot.turkey import keyboards as kb  # noqa: E402
 from reader.max_bot.turkey.conversation import MaxTurkeyBot  # noqa: E402
-from reader.max_bot.turkey.embedded import create_monitoring_hook, run_max_turkey  # noqa: E402
+from reader.max_bot.settings import load_max_bot_config  # noqa: E402
+from reader.max_bot.turkey import embedded  # noqa: E402
+from reader.max_bot.turkey.embedded import (  # noqa: E402
+    build_runtime_factory,
+    create_monitoring_hook,
+    monitored_plates_limit,
+    run_max_turkey,
+)
 from reader.max_bot.turkey.monitoring import MaxTurkeyMonitoringHook  # noqa: E402
 from reader.max_bot.turkey.repository import MaxTurkeyRepository  # noqa: E402
-from reader.max_bot.turkey.service import CHECK_IN_PROGRESS, MAX_CARS_PER_USER, MaxTurkeyService  # noqa: E402
+from reader.max_bot.turkey.service import (  # noqa: E402
+    CHECK_IN_PROGRESS,
+    MAX_CARS_PER_USER,
+    MaxTurkeyService,
+    MonitoredPlatesLimitReached,
+)
 from reader.max_bot.updates import parse_update  # noqa: E402
 from reader.turkey_bot.avrasya.models import AvrasyaCaptchaChallenge, AvrasyaSubmitOutcome  # noqa: E402
-from reader.turkey_bot.gib.daily_queue import GibCheckQueue, GibDailyBudget  # noqa: E402
+from reader.turkey_bot.gib.daily_queue import MAX_GIB_RESERVE, GibCheckQueue, GibDailyBudget  # noqa: E402
 from reader.turkey_bot.gib.models import CaptchaChallenge  # noqa: E402
 from reader.turkey_bot.gib.parser import parse_submit_response  # noqa: E402
 from reader.turkey_bot.kgm.models import KgmCaptchaChallenge, KgmSubmitOutcome  # noqa: E402
@@ -337,15 +350,106 @@ async def test_plate_with_telegram_and_max_subscribers_is_checked_once(tmp_path)
     assert len(world.service.history(USER, PLATE)) == 1
 
 
-async def test_max_only_plates_get_gib_only_after_telegram_plates(tmp_path):
+_MAX_PLATES = [f"M{index:03d}MM34" for index in range(1, 8)]
+
+
+def _spend(world, attempts):
+    for _ in range(attempts):
+        assert world.budget.try_consume()
+
+
+async def test_max_reserve_goes_first_and_takes_at_most_five_attempts(tmp_path):
     world = World(tmp_path)
+    assert MAX_GIB_RESERVE == 5
     world.telegram_subscribe(PLATE2)
     world.queue.plan([PLATE2], now=DAY1 - timedelta(days=3), seed_last_success=lambda _plate: DAY1 - timedelta(days=3))
-    world.max_car(PLATE)  # новый номер: в общей очереди он встал бы первым
-    for _ in range(99):
-        world.budget.try_consume()
+    for plate in _MAX_PLATES[:6]:
+        world.max_car(plate)
     await world.pass_and_notify()
-    assert world.gib.submits == [PLATE2] and sorted(world.kgm.submits) == [PLATE, PLATE2]
+
+    # Резерв: 5 номеров MAX в начале; затем Telegram; шестой номер MAX — в
+    # конце, из остатка лимита. Каждый номер — один раз GİB и один раз KGM.
+    first, rest = world.gib.submits[:5], world.gib.submits[5:]
+    assert set(first) <= set(_MAX_PLATES[:6]) and len(set(first)) == 5
+    assert rest == [PLATE2, (set(_MAX_PLATES[:6]) - set(first)).pop()]
+    assert sorted(world.kgm.submits) == sorted([PLATE2, *_MAX_PLATES[:6]])
+    assert world.budget.used_today() == 7
+
+
+async def test_max_reserve_stays_inside_the_daily_limit(tmp_path):
+    world = World(tmp_path)
+    world.telegram_subscribe(PLATE2)
+    for plate in _MAX_PLATES[:6]:
+        world.max_car(plate)
+    _spend(world, 97)
+    await world.pass_and_notify()
+    # В сутках осталось 3 попытки: резерв MAX берёт их, лимит 100 не превышен.
+    assert len(world.gib.submits) == 3 and set(world.gib.submits) <= set(_MAX_PLATES)
+    assert world.budget.used_today() == 100 and world.budget.try_consume() is False
+    assert sorted(world.kgm.submits) == sorted([PLATE2, *_MAX_PLATES[:6]])
+
+
+async def test_unused_max_reserve_goes_to_telegram_plates(tmp_path):
+    world = World(tmp_path)
+    telegram_plates = [f"T{index:03d}TT34" for index in range(1, 6)]
+    for plate in telegram_plates:
+        world.telegram_subscribe(plate)
+    world.max_car(PLATE)
+    _spend(world, 94)
+    await world.pass_and_notify()
+    # MAX взял из резерва 1 попытку — оставшиеся 5 достались Telegram.
+    assert world.gib.submits[0] == PLATE and sorted(world.gib.submits[1:]) == sorted(telegram_plates)
+    assert world.budget.used_today() == 100
+
+
+async def test_max_reserve_is_per_day_a_repeated_pass_gets_only_the_rest(tmp_path):
+    world = World(tmp_path)
+    for plate in _MAX_PLATES[:3]:
+        world.max_car(plate)
+    await world.pass_and_notify()
+    assert sorted(world.gib.submits) == sorted(_MAX_PLATES[:3]) and world.budget.reserve_used_today() == 3
+
+    # Повторный проход в те же сутки (рестарт процесса в минуту прохода):
+    # резерв — только оставшиеся 2 попытки, третий новый номер MAX — после Telegram.
+    for plate in _MAX_PLATES[3:6]:
+        world.max_car(plate)
+    world.telegram_subscribe(PLATE2)
+    world.gib.submits.clear()
+    await world.pass_and_notify()
+    assert set(world.gib.submits[:2]) <= set(_MAX_PLATES[3:6]) and world.gib.submits[2] == PLATE2
+    assert sorted(world.gib.submits[:2] + world.gib.submits[3:]) == sorted(_MAX_PLATES[3:6])
+    assert world.budget.reserve_used_today() == 5
+
+
+async def test_max_reserve_failure_never_stops_the_telegram_pass(tmp_path):
+    world = World(tmp_path)
+    world.telegram_subscribe(PLATE2)
+    world.max_car(PLATE)
+
+    def broken(_attempts):
+        raise sqlite3.OperationalError("database is locked")
+
+    world.budget.reserve_for = broken
+    await world.pass_and_notify()
+    # Резерв не сработал — Telegram как обычно, номер MAX — в конце прохода.
+    assert world.gib.submits == [PLATE2, PLATE] and world.kgm.submits == [PLATE2, PLATE]
+
+
+async def test_max_reserve_rotates_so_no_max_plate_waits_forever(tmp_path):
+    world = World(tmp_path)
+    for plate in _MAX_PLATES:
+        world.max_car(plate)
+    checked_by_day = []
+    for day in range(2):
+        world.clock.now = DAY1 + timedelta(days=day)
+        _spend(world, 95)  # как будто остальное сутки уже израсходовали номера Telegram
+        world.gib.submits.clear()
+        await world.pass_and_notify()
+        checked_by_day.append(list(world.gib.submits))
+    assert [len(checked) for checked in checked_by_day] == [5, 5]
+    # На вторые сутки первыми — два номера, которым вчера не хватило резерва.
+    assert set(checked_by_day[1][:2]) == set(_MAX_PLATES) - set(checked_by_day[0])
+    assert set(checked_by_day[0]) | set(checked_by_day[1]) == set(_MAX_PLATES)
 
 
 async def test_max_down_no_max_only_checks_and_no_burst_after_recovery(tmp_path):
@@ -385,6 +489,7 @@ class _OnTelegramSend(FakeTelegramNotifier):
 
 async def test_max_paused_during_the_pass_its_plates_are_not_checked(tmp_path):
     world = World(tmp_path)
+    world.monitoring._max_gib_reserve = 0  # номер MAX дожидается конца прохода
     world.gib.answers[PLATE2] = _gib_debt("1500.00")
     world.telegram_subscribe(PLATE2)
     world.max_car(PLATE)
@@ -392,6 +497,24 @@ async def test_max_paused_during_the_pass_its_plates_are_not_checked(tmp_path):
     await world.monitoring.run_scheduled_batch("21:00")
     assert world.gib.submits == [PLATE2] and world.kgm.submits == [PLATE2]
     assert world.budget.used_today() == 1
+
+
+async def test_max_paused_during_its_reserve_no_further_max_plates_are_checked(tmp_path):
+    world = World(tmp_path)
+    world.telegram_subscribe(PLATE2)
+    world.max_car(PLATE)
+    world.max_car(PLATE2.replace("B", "C"))
+    real_submit = world.kgm.submit
+
+    async def pause_after_first(*, plate, captcha_code):
+        outcome = await real_submit(plate=plate, captcha_code=captcha_code)
+        world.storage.set_paused(True)
+        return outcome
+
+    world.kgm.submit = pause_after_first
+    await world.monitoring.run_scheduled_batch("21:00")
+    first_max = world.kgm.submits[0]
+    assert world.kgm.submits == [first_max, PLATE2] and world.gib.submits == [first_max, PLATE2]
 
 
 async def test_max_started_during_the_pass_its_plates_are_checked_at_the_end(tmp_path):
@@ -720,6 +843,67 @@ async def test_car_limit_per_user(tmp_path):
     await world.message("B999BB99", mid="m-limit")
     assert "максимум" in world.last_text()
     assert world.repo.count_cars_for_user(USER) == MAX_CARS_PER_USER
+
+
+async def test_closed_test_limits_how_many_plates_are_under_max_monitoring(tmp_path):
+    world = World(tmp_path)
+    world.service._monitored_plates_limit = 3
+    cars = [world.max_car(plate) for plate in _MAX_PLATES[:3]]
+    fourth = world.max_car(_MAX_PLATES[3], monitoring=False)
+    with pytest.raises(MonitoredPlatesLimitReached):
+        world.service.enable_monitoring(fourth)
+    assert not world.service.monitoring_active(USER, _MAX_PLATES[3])
+
+    # Номер, который уже под MAX-мониторингом, места не занимает: второй
+    # подписчик и повторное включение — без ограничения.
+    world.max_car(_MAX_PLATES[0], OTHER)
+    world.service.enable_monitoring(cars[1])
+    assert world.service.monitoring_active(OTHER, _MAX_PLATES[0])
+
+    # Кнопки: подписка не создаётся, пользователь видит причину и карточку.
+    await world.press(kb.action("on", fourth.id))
+    assert "закрытое тестирование" in world.last_text() and _MAX_PLATES[3] in world.last_text()
+    await world.press(kb.action("offeron", fourth.id), ts=1797000000002)
+    assert any(call["op"] == "send" and "закрытое тестирование" in _plain(call["text"]) for call in world.api.calls)
+    assert not world.service.monitoring_active(USER, _MAX_PLATES[3])
+    assert world.repo.monitored_plates() == set(_MAX_PLATES[:3])
+
+    # Отключение освобождает место.
+    world.service.disable_monitoring(cars[2])
+    world.service.enable_monitoring(fourth)
+    assert world.repo.monitored_plates() == {*_MAX_PLATES[:2], _MAX_PLATES[3]}
+
+
+def test_monitored_plates_limit_setting_defaults_to_three():
+    name = "MAX_TR_MONITORED_PLATES_LIMIT"
+    assert monitored_plates_limit({}) == 3
+    assert monitored_plates_limit({name: " 2 "}) == 2
+    assert monitored_plates_limit({name: "0"}) == 0
+    assert monitored_plates_limit({name: "OFF"}) is None
+    assert monitored_plates_limit({name: "three"}) == 3 and monitored_plates_limit({name: "-1"}) == 3
+
+
+def test_runtime_service_gets_the_monitored_plates_limit(tmp_path, monkeypatch):
+    seen = []
+
+    class _Recording(MaxTurkeyService):
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs.get("monitored_plates_limit"))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(embedded, "MaxTurkeyService", _Recording)
+    ca = tmp_path / "ca.pem"
+    ca.write_text("PEM", encoding="utf-8")
+    config = load_max_bot_config("tr", {
+        "MAX_TR_ENABLED": "on", "MAX_TR_BOT_TOKEN": "t", "MAX_TR_WEBHOOK_SECRET": "a" * 32, "MAX_CA_BUNDLE": str(ca),
+    })
+    db = tmp_path / "users.db"
+    runs = TurkeyCheckRunRepository(db)
+    runtime = build_runtime_factory(db, None, runs, None, payment_help_url=None, monitored_plates_limit=2)(
+        config, FakeApi(),
+    )
+    runtime.close()
+    assert seen == [2]
 
 
 async def test_enable_from_check_result_offer_keeps_the_result_on_screen(tmp_path):
