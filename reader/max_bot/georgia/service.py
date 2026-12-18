@@ -235,18 +235,23 @@ class MaxGeorgiaService:
         try:
             # Общий guard задачи (Telegram «🔎» и MAX): police.ge по одному
             # номеру — не параллельно.
+            # Проверка, которую MAX застал (если задача занята): её начало —
+            # нижняя граница «свежего» результата.
+            finished_before, holder_started = self._guard.task_check_state(task.id)
             wait_started = self._clock()
             acquired, waited = await self._acquire(task.id)
             if not acquired:
                 return CHECK_SKIPPED
             try:
-                if waited:
-                    # Пока MAX ждал, задачу проверил кто-то другой — его
-                    # результат и показывается, без второго запроса к police.ge
-                    # (в том числе когда та проверка не удалась).
+                finished_after, _ = self._guard.task_check_state(task.id)
+                if waited and finished_after != finished_before:
+                    # Пока MAX ждал, закончилась проверка задачи под guard'ом
+                    # (Telegram «🔎» или другой MAX-пользователь) — её результат
+                    # и показывается, без второго запроса к police.ge (в том
+                    # числе когда та проверка не удалась).
                     reused = self._reuse_finished_check(
-                        subscription, task, since=wait_started, task_was_active=task_was_active,
-                        mark_bootstrap=mark_bootstrap,
+                        subscription, task, since=holder_started or wait_started,
+                        task_was_active=task_was_active, mark_bootstrap=mark_bootstrap,
                     )
                     if reused is not None:
                         return reused
@@ -274,9 +279,11 @@ class MaxGeorgiaService:
         self, subscription: MaxGeSubscription, task, *, since: datetime, task_was_active: bool,
         mark_bootstrap: bool,
     ) -> CheckNowOutcome | object | None:
-        """Результат проверки задачи, закончившейся, пока MAX ждал guard'а,
-        — из БД, без запроса к police.ge. None — за время ожидания задачу не
-        проверяли: MAX проверяет сам."""
+        """Результат проверки задачи под guard'ом, закончившейся, пока MAX
+        ждал, — из БД (она уже полностью записана: guard освобождается после
+        сохранения), без запроса к police.ge. since — начало проверки, которую
+        MAX застал. None — с тех пор police.ge по задаче не спрашивали
+        (например, guard держали без проверки): MAX проверяет сам."""
         fresh = self._tasks.get(task.id)
         floor = _naive_utc(since).replace(microsecond=0)
         if fresh is None or fresh.last_checked_at is None or _naive_utc(fresh.last_checked_at) < floor:
@@ -285,6 +292,10 @@ class MaxGeorgiaService:
             fresh.last_successful_checked_at is not None and _naive_utc(fresh.last_successful_checked_at) >= floor
         )
         result = self._checks.read_last_known_state(fresh)
+        if succeeded and result.status == "ok" and mark_bootstrap and self._bootstrap is not None:
+            # Как в _check: живой ответ police.ge — первичная проверка номера
+            # выполнена, чья бы проверка это ни была.
+            self._bootstrap.mark_completed(subscription.car_number, completed_at=self._clock())
         return self._outcome(
             subscription, fresh, result, live=succeeded, mark_bootstrap=mark_bootstrap,
             task_was_active=task_was_active,

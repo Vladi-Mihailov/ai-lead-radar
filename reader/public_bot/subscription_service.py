@@ -351,6 +351,12 @@ class SubscriptionService:
         # нажатие Telegram — «уже выполняется», как и раньше; MAX пропускает
         # ждущий Telegram вперёд.
         self._telegram_waiting: set[int] = set()
+        # Когда начата текущая проверка задачи под guard'ом и сколько таких
+        # проверок уже закончилось — по этому MAX узнаёт, что задачу
+        # проверили, пока он ждал (task_check_state). Только учёт в памяти:
+        # на Telegram-проверки не влияет.
+        self._task_check_started_at: dict[int, datetime] = {}
+        self._finished_task_checks: dict[int, int] = {}
         # Разовая проверка менеджера без сохранения (см. check_plate_once) —
         # ОТДЕЛЬНЫЙ guard: у такой проверки нет task.id, поэтому ключи —
         # номер и менеджер, а _check_in_progress выше не трогается.
@@ -366,12 +372,26 @@ class SubscriptionService:
         вызывающий код обязан вызвать end_task_check()."""
         if task_id in self._check_in_progress or task_id in self._telegram_waiting:
             return False
-        self._check_in_progress.add(task_id)
+        self._take_task_check(task_id)
         self._external_checks[task_id] = asyncio.Event()
         return True
 
     def end_task_check(self, task_id: int) -> None:
+        self._release_task_check(task_id)
+
+    def task_check_state(self, task_id: int) -> tuple[int, datetime | None]:
+        """(сколько проверок задачи под guard'ом — Telegram «🔎» и MAX — уже
+        закончилось; когда началась идущая сейчас, None — guard свободен)."""
+        return self._finished_task_checks.get(task_id, 0), self._task_check_started_at.get(task_id)
+
+    def _take_task_check(self, task_id: int) -> None:
+        self._check_in_progress.add(task_id)
+        self._task_check_started_at[task_id] = datetime.now(timezone.utc)
+
+    def _release_task_check(self, task_id: int) -> None:
         self._check_in_progress.discard(task_id)
+        self._task_check_started_at.pop(task_id, None)
+        self._finished_task_checks[task_id] = self._finished_task_checks.get(task_id, 0) + 1
         event = self._external_checks.pop(task_id, None)
         if event is not None:
             event.set()
@@ -383,7 +403,7 @@ class SubscriptionService:
         ждёт окончания этой проверки (не дольше _EXTERNAL_CHECK_WAIT_SECONDS)
         и проверяет сам, последовательно; одно такое ожидание на задачу."""
         if task_id not in self._check_in_progress:
-            self._check_in_progress.add(task_id)
+            self._take_task_check(task_id)
             return True
         if task_id not in self._external_checks or task_id in self._telegram_waiting:
             return False
@@ -400,7 +420,7 @@ class SubscriptionService:
                     await asyncio.wait_for(event.wait(), remaining)
                 except asyncio.TimeoutError:
                     return False
-            self._check_in_progress.add(task_id)
+            self._take_task_check(task_id)
             return True
         finally:
             self._telegram_waiting.discard(task_id)
@@ -893,7 +913,18 @@ class SubscriptionService:
         # берём первую. Один и тот же путь для self-service и delegated —
         # task creation/extension не зависит от того, кто в итоге окажется
         # владельцем-подписчиком.
-        return self._task_repository.extend_period_if_shorter(existing[0].id, end_date)
+        task = existing[0]
+        if (
+            task.created_by_user_id == 0 and task.telegram_chat_id == 0
+            and telegram_user_id and telegram_chat_id
+        ):
+            # Задачу создал MAX (владелец и чат 0, см. reader/max_bot/georgia):
+            # первый Telegram-пользователь становится её владельцем — как если
+            # бы задачу создал он (без MAX так и было бы).
+            self._task_repository.adopt_max_created_task(
+                task.id, telegram_chat_id=telegram_chat_id, created_by_user_id=telegram_user_id,
+            )
+        return self._task_repository.extend_period_if_shorter(task.id, end_date)
 
     def _create_or_update_subscription(
         self,
@@ -1267,7 +1298,7 @@ class SubscriptionService:
             # на ВСЕХ путях выхода, включая asyncio.CancelledError (см.
             # задачу: "released after... cancellation") — finally
             # выполняется даже когда эта корутина отменена снаружи.
-            self._check_in_progress.discard(task.id)
+            self._release_task_check(task.id)
 
     # ---- trusted-operator task-level admin (см. design report: пересмотр
     # архитектуры — fine_monitoring_tasks = source of truth автомобилей/
@@ -1514,7 +1545,7 @@ class SubscriptionService:
                 await on_check_started()
             return await self.check_now_task(task_id)
         finally:
-            self._check_in_progress.discard(task_id)
+            self._release_task_check(task_id)
 
     def has_active_task_for_car(self, car_number: str) -> bool:
         """Есть ли у номера active fine_monitoring_task — ТОТ ЖЕ источник,
@@ -1618,7 +1649,7 @@ class SubscriptionService:
                 provider_unavailable=check_result.provider_unavailable,
             )
         finally:
-            self._check_in_progress.discard(task.id)
+            self._release_task_check(task.id)
 
     def list_tasks_for_car(self, car_number: str) -> list[FineMonitoringTask]:
         """ВСЕ fine_monitoring_tasks с этим car_number, ЛЮБОГО статуса (см.

@@ -682,13 +682,24 @@ async def test_telegram_check_now_waits_for_max_check(fx):
     for _ in range(20):
         await asyncio.sleep(0)
 
+    # Проверка Telegram (4-й запрос) находит новый штраф P-9: по нему видно,
+    # чей результат показал поздний MAX.
+    original = fx.provider.search_by_plate
+
+    async def search(plate):
+        if len(fx.provider.calls) == 3:
+            fx.provider.records[_CAR] = [_record(_CAR, "P-1", 50), _record(_CAR, "P-9", 70)]
+        return await original(plate)
+
+    fx.provider.search_by_plate = search
     fx.provider.gate.set()
     await max_check
     outcome = await telegram_check
     late = await late_max
-    assert outcome.check_ok and [fine.external_fine_id for fine in outcome.fines] == ["P-1"]
+    assert outcome.check_ok and {fine.external_fine_id for fine in outcome.fines} == {"P-1", "P-9"}
     assert started == [True]
-    assert late.check_ok and [fine.external_fine_id for fine in late.fines] == ["P-1"]
+    # Поздний MAX пропустил ждущий Telegram вперёд и показал его результат.
+    assert late.check_ok and {fine.external_fine_id for fine in late.fines} == {"P-1", "P-9"}
     # добавления (2) + MAX «🔎» + Telegram «🔎»; поздний MAX — без запроса.
     assert fx.provider.calls == [_CAR] * 4
     assert fx.provider.max_active == 1
@@ -702,6 +713,11 @@ async def test_waiting_max_reuses_a_failed_check_without_a_new_request(fx):
     fx.provider.records[_CAR] = [_record(_CAR, "P-1", 50)]
     subscription = await fx.add_car()
     telegram = fx.telegram_subscription()
+    # Последняя удачная проверка — час назад; точка отсчёта подписки ещё не
+    # определена: неудачная чужая проверка не должна её поставить.
+    fx.sql("UPDATE fine_monitoring_tasks SET last_checked_at = datetime('now', '-1 hour'), "
+           "last_successful_checked_at = datetime('now', '-1 hour')")
+    fx.sql("UPDATE max_ge_subscriptions SET baseline_at = NULL, baseline_source = NULL")
     gate = asyncio.Event()
     original = fx.provider.search_by_plate
 
@@ -726,6 +742,81 @@ async def test_waiting_max_reuses_a_failed_check_without_a_new_request(fx):
 
     assert fx.provider.calls == [_CAR, _CAR]
     assert outcome.check_ok and [fine.external_fine_id for fine in outcome.fines] == ["P-1"]
+    assert fx.repository.get(subscription.id).baseline_pending
+
+
+async def test_waiting_max_checks_itself_when_nobody_checked(fx):
+    """Guard держали, но police.ge за это время никто не спрашивал — MAX
+    проверяет сам (один запрос), а не показывает старое."""
+    fx.provider.records[_CAR] = [_record(_CAR, "P-1", 50)]
+    subscription = await fx.add_car()
+    task_id = subscription.monitoring_task_id
+    fx.sql("UPDATE fine_monitoring_tasks SET last_checked_at = datetime('now', '-1 hour'), "
+           "last_successful_checked_at = datetime('now', '-1 hour')")
+    fx.provider.records[_CAR].append(_record(_CAR, "P-2", 60))
+    assert fx.subscription_service.try_begin_task_check(task_id)
+    max_check = asyncio.create_task(fx.service.check_now(subscription.id, max_user_id=_MAX_USER))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not max_check.done()
+    fx.subscription_service.end_task_check(task_id)
+    outcome = await max_check
+
+    assert fx.provider.calls == [_CAR, _CAR]
+    assert {fine.external_fine_id for fine in outcome.fines} == {"P-1", "P-2"}
+
+
+async def test_second_waiter_reuses_the_check_it_found_in_progress(fx):
+    """Два MAX-пользователя ждут одну долгую проверку (police.ge ответил
+    задолго до её конца): оба показывают её результат, ни одного своего
+    запроса — второй ориентируется на застанную им проверку, а не на
+    повторное использование первым."""
+    fx.provider.records[_CAR] = [_record(_CAR, "P-1", 50)]
+    mine = await fx.add_car()
+    other = await fx.add_car(user=_OTHER_MAX_USER)
+    task_id = mine.monitoring_task_id
+    calls_before = list(fx.provider.calls)
+    assert fx.subscription_service.try_begin_task_check(task_id)
+    # Проверка-держатель началась 10 с назад, ответ police.ge записан 5 с назад.
+    fx.subscription_service._task_check_started_at[task_id] = datetime.now(timezone.utc) - timedelta(seconds=10)
+    fx.sql("UPDATE fine_monitoring_tasks SET last_checked_at = datetime('now', '-5 seconds'), "
+           "last_successful_checked_at = datetime('now', '-5 seconds')")
+    first = asyncio.create_task(fx.service.check_now(mine.id, max_user_id=_MAX_USER))
+    second = asyncio.create_task(fx.service.check_now(other.id, max_user_id=_OTHER_MAX_USER))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    fx.subscription_service.end_task_check(task_id)
+    first_outcome, second_outcome = await first, await second
+
+    assert fx.provider.calls == calls_before
+    assert [fine.external_fine_id for fine in first_outcome.fines] == ["P-1"]
+    assert [fine.external_fine_id for fine in second_outcome.fines] == ["P-1"]
+
+
+async def test_reused_live_add_check_completes_the_plate_bootstrap(fx):
+    """MAX добавляет номер, который сейчас проверяет Telegram «🔎»: живой
+    ответ police.ge этой проверки — первичная проверка номера выполнена
+    (без ручной проверки менеджера и без запроса REDNET)."""
+    fx.provider.records[_CAR] = [_record(_CAR, "P-1", 50)]
+    telegram = fx.telegram_subscription()
+    assert fx.bootstrap.get(_CAR) is None
+    fx.provider.gate = asyncio.Event()
+    telegram_check = asyncio.create_task(
+        fx.subscription_service.check_now(telegram.id, telegram_user_id=_TELEGRAM_OWNER),
+    )
+    while fx.provider.active == 0:
+        await asyncio.sleep(0)
+    add = asyncio.create_task(fx.add_car())
+    for _ in range(50):
+        await asyncio.sleep(0)
+    fx.provider.gate.set()
+    await telegram_check
+    subscription = await add
+
+    assert fx.provider.calls == [_CAR]
+    assert fx.bootstrap.get(_CAR).is_completed is True
+    assert fx.repository.get(subscription.id).baseline_source == BASELINE_ADD_CHECK
+    assert fx.alerts and fx.alerts[-1][1] is None  # без кнопок первичной проверки
 
 
 # ---- 6. Точка отсчёта: существующие штрафы не приходят новыми ----
@@ -803,6 +894,8 @@ async def test_cache_only_add_of_a_monitored_plate_sets_the_baseline(fx):
     assert fx.provider.calls == [_CAR]
     refreshed = fx.repository.get(subscription.id)
     assert refreshed.baseline_source == BASELINE_CACHED_ADD and refreshed.notice_state == "none"
+    baseline_at = refreshed.baseline_at.replace(tzinfo=None)
+    assert abs((datetime.now(timezone.utc).replace(tzinfo=None) - baseline_at).total_seconds()) < 60
     assert "P-1" in fx.api.last_text() and _html(max_texts.NOTIFICATIONS_NOTE) in fx.api.last_text()
 
     fx.breaker.record_success()
@@ -926,6 +1019,35 @@ async def test_manager_car_with_max_subscriber_stays_in_auto_checks(fx):
     fx.hooks.mark_alive()
     fx.storage.mark_blocked(_MAX_USER)
     assert fx.payable.auto_car_numbers(cars, today=today) == {_OTHER_CAR}
+
+
+async def test_manager_add_adopts_a_task_created_from_max(fx):
+    """Менеджер ставит без клиента номер, задачу которого уже создал MAX:
+    задача становится его (как если бы её создал он), и номер остаётся в
+    автоматических проверках суммы после удаления MAX-подписки."""
+    today = date(2026, 12, 18)
+    fx.provider.records[_CAR] = [_record(_CAR, "P-1", 50)]
+    subscription = await fx.add_car()
+    task = fx.tasks.get(subscription.monitoring_task_id)
+    assert (task.telegram_chat_id, task.created_by_user_id) == (0, 0)
+
+    await fx.subscription_service.add_delegated_car_without_client(
+        created_by_telegram_user_id=_TRUSTED, created_by_telegram_chat_id=_TRUSTED, car_number=_CAR, today=today,
+    )
+    adopted = fx.tasks.get(task.id)
+    assert (adopted.telegram_chat_id, adopted.created_by_user_id) == (_TRUSTED, _TRUSTED)
+    assert [t.id for t in fx.tasks.get_active_by_car_number(_CAR)] == [task.id]
+
+    assert fx.service.delete(subscription.id, max_user_id=_MAX_USER)
+    assert fx.payable.auto_car_numbers([_CAR], today=today) == {_CAR}
+
+    # Задачу с настоящим владельцем следующий Telegram-пользователь не забирает.
+    fx.telegram_subscription(user=_TELEGRAM_OWNER)
+    await fx.subscription_service.add_delegated_car_without_client(
+        created_by_telegram_user_id=_TELEGRAM_OWNER, created_by_telegram_chat_id=_TELEGRAM_OWNER,
+        car_number=_CAR, today=today,
+    )
+    assert fx.tasks.get(task.id).created_by_user_id == _TRUSTED
 
 
 async def test_manager_stop_and_resume_include_max_subscriptions(fx):

@@ -256,7 +256,7 @@ def test_no_fines_confirm_for_max_task_reaches_its_telegram_subscribers(fx):
     """Задача создана из MAX (чат 0), но на неё подписан Telegram-клиент:
     «штрафов не найдено» получает его чат (без MAX задачу создал бы он и
     получил бы это сообщение). Каждому чату — ровно одно сообщение;
-    истёкшая подписка и подписка на другую задачу того же номера не в счёт."""
+    истёкшая подписка не в счёт."""
     max_task = fx.make_task(telegram_chat_id=0, created_by_user_id=0)
     _subscribe(fx, max_task, user_id=7001, chat_id=7001)
     _subscribe(fx, max_task, user_id=7002, chat_id=7002, end_date=_today() - timedelta(days=1))

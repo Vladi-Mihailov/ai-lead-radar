@@ -719,6 +719,7 @@ async def run() -> None:
             ManualBootstrapService(
                 plate_bootstrap_repository, task_repository, detected_fine_repository, check_service,
                 subscription_repository=subscription_repository,
+                tz=ZoneInfo(settings.fine_monitor.timezone),
             )
             if plate_bootstrap_repository is not None
             else None

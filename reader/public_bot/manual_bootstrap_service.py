@@ -94,6 +94,7 @@ class ManualBootstrapService:
         detected_fine_repository: DetectedFineRepository,
         check_service: FineCheckService,
         subscription_repository=None,
+        tz=None,
     ):
         self._bootstrap = plate_bootstrap_repository
         self._tasks = task_repository
@@ -102,6 +103,8 @@ class ManualBootstrapService:
         # FineSubscriptionRepository — только для no_fines_recipient_chats
         # (задачи, созданные из MAX); None — как раньше, только чат задачи.
         self._subscriptions = subscription_repository
+        # Часовой пояс дат подписок (как у бота); None — UTC.
+        self._tz = tz or timezone.utc
 
     def get_status(self, car_number: str) -> PlateBootstrapState | None:
         return self._bootstrap.get(car_number)
@@ -117,7 +120,7 @@ class ManualBootstrapService:
         Telegram-подписок этой задачи: без MAX задачу создал бы первый из них
         и получил бы это сообщение. Без повторов, в порядке задач."""
         chats: list[int] = []
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(self._tz).date()
         for task in tasks:
             if task.telegram_chat_id:
                 candidates = [task.telegram_chat_id]
