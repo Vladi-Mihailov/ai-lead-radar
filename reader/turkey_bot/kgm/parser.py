@@ -38,7 +38,13 @@ fixture заодно показал, что lblKgm/lblAvrasya сохраняют
 оператор НЕ ПРОВЕРЕН (его таблица не читается), остальные секции
 разбираются и сверяются как обычно, результат — kind="partial" (см.
 models.py::KgmSubmitOutcome). Любое другое расхождение по-прежнему
-делает недоверенной всю страницу (unexpected)."""
+делает недоверенной всю страницу (unexpected).
+
+Частный случай того же исключения — label, в котором только название
+оператора, без статуса (см. _OPERATOR_LABEL_NAMES): KGM не вернул результат
+этого оператора. Отличается он только diagnostics (у partial —
+code=section_status_missing вместо section_label_unrecognized); оператор так
+же НЕ ПРОВЕРЕН и никогда не считается "без долга"."""
 
 import re
 from datetime import date, datetime
@@ -107,6 +113,28 @@ _HAS_DEBT_LABEL_RE = re.compile(r":\s*(\d+)\s*kayıt\s*$")
 # оператор не проверен, а не "без долга". У "Avrupa Otoyolu" перед ним нет
 # двоеточия, поэтому двоеточие не требуется.
 _NO_DEBT_LABEL_RE = re.compile(r"kayıt yok\.?$")
+
+# Название оператора в label — ровно как его показывает сайт перед статусом
+# ("N kayıt" / "Kayıt yok."; live fixtures и контрольный ответ 18.12.2026).
+# Только для diagnostics: label, равный названию СВОЕГО оператора без
+# статуса, значит, что KGM не вернул результат этого оператора, а не что сайт
+# сменил формат. Повод — 17.12.2026 (otoyol у 95 машин одного прохода) и
+# 15–16.12 (kgm): длина label в логе совпала с длиной названия без статуса,
+# сам текст тогда не логировался; через несколько часов сайт снова отвечал
+# "Kayıt yok.". Секция при этом всё равно НЕ ПРОВЕРЕНА: на классификацию
+# (kind, суммы) таблица не влияет.
+_OPERATOR_LABEL_NAMES: dict[str, str] = {
+    "kgm": "KARAYOLLARI GENEL MÜDÜRLÜĞÜ",
+    "avrasya": "AVRASYA TÜNELİ İŞLETME İNŞAAT VE YATIRIM A.Ş. (AVRASYA TÜNELİ)",
+    "otoyol": "OTOYOL YATIRIM VE İŞLETME A.Ş. (GEBZE-ORHANGAZİ-İZMİR OTOYOLU)",
+    "yss": "ICA (YSS KÖPRÜSÜ VE KUZEY ÇEVRE OTOYOLU)",
+    "avrupa_otoyolu": "AVRUPA OTOYOLU YATIRIM VE İŞLETME A.Ş.",
+    "anadolu_otoyolu": "KMO ANADOLU OTOYOL İŞLETMESİ A.Ş",
+    "ika_otoyolu": "İKA İZMİR OTOYOL YATIRIM VE İŞLETME A.Ş. (KUZEY EGE OTOYOLU İŞLETMESİ)",
+    "ankara_nigde_otoyolu": "ERG OTOYOL YATIRIM VE İŞLETME A.Ş. (ANKARA-NİĞDE OTOYOLU)",
+    "canakkale_koprusu": "ÇANAKKALE OTOYOL VE KÖPRÜSÜ İNŞAAT YATIRIM VE İŞLETME A.Ş.",
+    "aydin_denizli": "FERNAS OTOYOL İŞLETMESİ A.Ş. (AYDIN-DENİZLİ OTOYOLU)",
+}
 
 # См. задачу "KGM diagnostic logging" — фиксированный словарь для
 # БЕЗОПАСНОЙ классификации свободного текста сайта (lblHata, <title>
@@ -215,10 +243,32 @@ def _response_shape(text: str) -> str:
     return f"chars={len(text)} shape=html title_keywords={title_keywords} lblhata_keywords={hata_keywords}"
 
 
+def _is_status_missing(operator_key: str, label_text: str) -> bool:
+    """label — только название оператора, без статуса (см.
+    _OPERATOR_LABEL_NAMES): KGM не вернул результат этого оператора."""
+    name = _OPERATOR_LABEL_NAMES.get(operator_key)
+    return name is not None and _fold(label_text).rstrip(" :") == _fold(name).rstrip(" :")
+
+
+def _unchecked_code(unchecked: list[tuple[str, str]]) -> str:
+    """code частичного ответа (kind="partial"): section_status_missing — у
+    ВСЕХ непроверенных секций label без статуса (сайт не вернул результат
+    оператора); иначе — неизвестный текст label хотя бы у одной
+    (section_label_unrecognized, как и раньше)."""
+    if all(_is_status_missing(operator_key, label_text) for operator_key, label_text in unchecked):
+        return "section_status_missing"
+    return "section_label_unrecognized"
+
+
 def _unchecked_detail(unchecked: list[tuple[str, str]]) -> str:
-    """detail для непроверенных секций: operator_key и безопасная сводка
-    текста его label (см. _text_detail) — сам текст не пишется."""
-    return ", ".join(f"{operator_key} {_text_detail(label_text)}" for operator_key, label_text in unchecked)
+    """detail для непроверенных секций: operator_key и либо status_missing
+    (label — только название оператора), либо безопасная сводка текста его
+    label (см. _text_detail) — сам текст не пишется."""
+    return ", ".join(
+        f"{operator_key} status_missing" if _is_status_missing(operator_key, label_text)
+        else f"{operator_key} {_text_detail(label_text)}"
+        for operator_key, label_text in unchecked
+    )
 
 
 def _unexpected(message: str, *, category: str, code: str, detail: str = "") -> KgmSubmitOutcome:
@@ -489,7 +539,10 @@ def parse_result_panel(html: str) -> KgmSubmitOutcome:
             unchecked.append((operator_key, label_text))
 
     if len(unchecked) == len(_OPERATOR_SECTIONS):
-        # Не проверено ни одной секции — это уже не частичный результат.
+        # Не проверено ни одной секции — это уже не частичный результат. code
+        # здесь всегда прежний: без статуса у ВСЕХ операторов сразу — скорее
+        # смена формата страницы, чем пропавший ответ одного оператора
+        # (detail всё равно помечает такие секции status_missing).
         first_key, first_text = unchecked[0]
         return _unexpected(
             f"{first_key}: unrecognized label text: {first_text!r}",
@@ -556,7 +609,7 @@ def parse_result_panel(html: str) -> KgmSubmitOutcome:
                 f"{operator_key}: {label_text!r}" for operator_key, label_text in unchecked
             ),
             diagnostics=KgmDiagnostics(
-                category="result_structure", code="section_label_unrecognized",
+                category="result_structure", code=_unchecked_code(unchecked),
                 detail=f"{_unchecked_detail(unchecked)} remainder={remainder}",
             ),
             unchecked_operators=tuple(operator_key for operator_key, _label_text in unchecked),
