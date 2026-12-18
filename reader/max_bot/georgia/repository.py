@@ -1,7 +1,5 @@
 """MAX-подписки Грузии и их доставки — свои таблицы (max_ge_*). Telegram-
-таблицы подписок и доставок этот модуль не пишет; читает только
-fine_monitoring_subscriptions в stopped_only_car_numbers (счётчик для
-автоматических проверок суммы, без данных клиентов).
+таблицы подписок и доставок этот модуль не пишет и не читает.
 
 Подписка ссылается на ОБЩУЮ задачу fine_monitoring_tasks (monitoring_task_id):
 машина, подключённая и в Telegram, и в MAX, проверяется одной задачей.
@@ -273,6 +271,16 @@ class MaxGeorgiaRepository:
         )
         self._conn.commit()
 
+    def drop_pending_notice(self, subscription_id: int) -> bool:
+        """Итог первой проверки ещё ждёт отправки, а клиент уже видит
+        результат в ответе на свою проверку — отдельное сообщение не нужно."""
+        cursor = self._conn.execute(
+            "UPDATE max_ge_subscriptions SET notice_state = ? WHERE id = ? AND notice_state = ?",
+            (NOTICE_NONE, subscription_id, NOTICE_PENDING),
+        )
+        self._conn.commit()
+        return cursor.rowcount == 1
+
     def set_notice_state(self, subscription_id: int, state: str) -> None:
         self._conn.execute(
             "UPDATE max_ge_subscriptions SET notice_state = ? WHERE id = ?", (state, subscription_id),
@@ -361,26 +369,6 @@ class MaxGeorgiaRepository:
             list(car_numbers),
         ).fetchall()
         return [(row[0], row[1]) for row in rows]
-
-    def max_only_subscriptions(self) -> list[tuple[str, int, str]]:
-        """(номер, max_user_id, статус) неудалённых MAX-подписок на активные
-        задачи без единой неудалённой невыключенной Telegram-подписки — номера,
-        которые в автоматических проверках суммы держатся только MAX-
-        подписками (см. hooks.py: все выключены или получатели недоступны —
-        номер не берётся, как номер со всеми выключенными Telegram-
-        подписками в FineSubscriptionRepository.monitored_car_numbers)."""
-        rows = self._conn.execute(
-            """
-            SELECT t.car_number, m.max_user_id, m.status FROM fine_monitoring_tasks t
-            JOIN max_ge_subscriptions m ON m.monitoring_task_id = t.id AND m.status != 'archived'
-            WHERE t.status = 'active'
-              AND NOT EXISTS (
-                    SELECT 1 FROM fine_monitoring_subscriptions s
-                    WHERE s.monitoring_task_id = t.id AND s.status NOT IN ('archived', 'stopped')
-                )
-            """
-        ).fetchall()
-        return [(row[0], row[1], row[2]) for row in rows]
 
     def count_by_status(self) -> dict[str, int]:
         return dict(self._conn.execute("SELECT status, COUNT(*) FROM max_ge_subscriptions GROUP BY status").fetchall())

@@ -168,13 +168,11 @@ class CollectorIngestService:
         customer_notify_messages: list[tuple[int, str]] = []
         if completed and not records:
             customer_text = texts.format_no_fines_found(car_number)
-            seen_chat_ids: set[int] = set()
-            for task in tasks:
-                # Задача, созданная из MAX, — без Telegram-чата (0): её клиенту
-                # пишет MAX-бот (reader/max_bot/georgia/delivery.py).
-                if task.telegram_chat_id and task.telegram_chat_id not in seen_chat_ids:
-                    seen_chat_ids.add(task.telegram_chat_id)
-                    customer_notify_messages.append((task.telegram_chat_id, customer_text))
+            # Задача, созданная из MAX, — без Telegram-чата (0): её MAX-клиенту
+            # пишет MAX-бот (reader/max_bot/georgia/delivery.py), Telegram-
+            # подписчикам такой задачи — см. no_fines_recipient_chats.
+            for chat_id in self._manual_bootstrap.no_fines_recipient_chats(tasks):
+                customer_notify_messages.append((chat_id, customer_text))
 
         return BootstrapResultOutcome(
             tasks_affected=len(tasks),

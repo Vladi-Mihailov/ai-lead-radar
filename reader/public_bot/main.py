@@ -54,7 +54,7 @@ from reader.fines.translation import FineTranslationService
 from reader.logging_setup import setup_logging
 from reader.max_bot.georgia.embedded import MaxGeorgiaDeps, build_max_georgia_runtime, telegram_manager_alert
 from reader.max_bot.georgia.hooks import build_max_georgia_hooks
-from reader.max_bot.runtime import run_embedded_max_bot
+from reader.max_bot.runtime import embedded_max_bot_config, run_embedded_max_bot
 from reader.protocol_support.repository import ProtocolSupportRepository
 from reader.protocol_support.service import BotProfile, ProtocolSupportService
 from reader.protocol_support.telethon_gateway import (
@@ -410,6 +410,35 @@ def build_daily_recheck_service(
     )
 
 
+
+def _max_georgia_bot(
+    *, db_path, task_repository, detected_fine_repository, check_service, subscription_service, controller,
+    status_tracker, notification_control, settings, payable_amount_service, plate_bootstrap_repository, hooks, client,
+):
+    """Корутина MAX-бота Грузии из объектов процесса (см.
+    reader/max_bot/georgia/embedded.py)."""
+    return run_embedded_max_bot("ge", os.environ, functools.partial(
+        build_max_georgia_runtime,
+        deps=MaxGeorgiaDeps(
+            db_path=db_path,
+            task_repository=task_repository,
+            detected_fine_repository=detected_fine_repository,
+            check_service=check_service,
+            subscription_service=subscription_service,
+            controller=controller,
+            status_tracker=status_tracker,
+            notification_control=notification_control,
+            tz=ZoneInfo(settings.fine_monitor.timezone),
+            payment_help_url=f"https://t.me/{settings.public_bot.payment_help_contact_username}",
+            payable_amount_service=payable_amount_service,
+            plate_bootstrap_repository=plate_bootstrap_repository,
+            hooks=hooks,
+            manager_alert=telegram_manager_alert(
+                client, chat_id=settings.public_bot.support_chat_id, paused=notification_control.is_paused,
+            ),
+        ),
+    ))
+
 async def _run_concurrently(coroutines: list) -> None:
     """Как asyncio.gather, но при ошибке в одной корутине отменяет
     остальные — тот же приём, что и reader/main.py::_run_concurrently (не
@@ -689,6 +718,7 @@ async def run() -> None:
         manual_bootstrap_service = (
             ManualBootstrapService(
                 plate_bootstrap_repository, task_repository, detected_fine_repository, check_service,
+                subscription_repository=subscription_repository,
             )
             if plate_bootstrap_repository is not None
             else None
@@ -840,27 +870,18 @@ async def run() -> None:
         # MAX-бот Грузии (см. reader/max_bot/georgia/embedded.py) — из тех же
         # объектов процесса; MAX_GE_ENABLED != on — сразу завершается, ошибки
         # MAX наружу не выходят (run_supervised), Telegram не затрагивают.
-        background_tasks.append(run_embedded_max_bot("ge", os.environ, functools.partial(
-            build_max_georgia_runtime,
-            deps=MaxGeorgiaDeps(
-                db_path=db_path,
-                task_repository=task_repository,
-                detected_fine_repository=detected_fine_repository,
-                check_service=check_service,
-                subscription_service=subscription_service,
-                controller=controller,
-                status_tracker=fine_status_tracker,
-                notification_control=notification_control,
-                tz=ZoneInfo(settings.fine_monitor.timezone),
-                payment_help_url=f"https://t.me/{settings.public_bot.payment_help_contact_username}",
-                payable_amount_service=payable_amount_service,
-                plate_bootstrap_repository=plate_bootstrap_repository,
-                hooks=max_ge_hooks,
-                manager_alert=telegram_manager_alert(
-                    client, chat_id=settings.public_bot.support_chat_id, paused=notification_control.is_paused,
-                ),
-            ),
-        )))
+        # MAX включён, но хуки не собрались — MAX-бот не запускается: без
+        # хуков ⛔/▶️ менеджера и проверки суммы не видели бы MAX-подписок.
+        if max_ge_hooks is None and embedded_max_bot_config("ge", os.environ, log=False) is not None:
+            logger.error("MAX GE: хуки подписок не собраны — MAX-бот Грузии не запущен, Telegram работает как обычно")
+        else:
+            background_tasks.append(_max_georgia_bot(
+                db_path=db_path, task_repository=task_repository, detected_fine_repository=detected_fine_repository,
+                check_service=check_service, subscription_service=subscription_service, controller=controller,
+                status_tracker=fine_status_tracker, notification_control=notification_control,
+                settings=settings, payable_amount_service=payable_amount_service,
+                plate_bootstrap_repository=plate_bootstrap_repository, hooks=max_ge_hooks, client=client,
+            ))
         await _run_concurrently(background_tasks)
     finally:
         await http_client.aclose()

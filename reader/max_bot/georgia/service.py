@@ -22,6 +22,7 @@ from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from reader.fines.models import UNLIMITED_END_DATE
+from reader.fines.suppression import is_fine_output_suppressed
 from reader.max_bot.georgia.repository import MaxGeorgiaRepository, MaxGeSubscription
 from reader.public_bot.amount_delivery_service import EXCLUSION_SHOWN_IN_REPLY
 from reader.public_bot.subscription_service import CHECK_ALREADY_IN_PROGRESS, CheckNowOutcome
@@ -34,6 +35,11 @@ BASELINE_ADD_CHECK = "add_check"
 BASELINE_CHECK_NOW = "check_now"
 BASELINE_FULL_CHECK = "full_check"
 BASELINE_BOOTSTRAP = "bootstrap"
+# Добавление, пока police.ge не отвечает, номера, который уже был под
+# мониторингом с завершённой первичной проверкой: клиент видит то, что
+# система знает о номере сейчас (последняя проверка + новые протоколы
+# feed'а), — дальше новое приходит уведомлениями.
+BASELINE_CACHED_ADD = "cached_add"
 
 # Сколько MAX-добавление ждёт, пока закончится чужая проверка той же задачи
 # (например, «🔎» в Telegram), прежде чем проверить сам — последовательно, не
@@ -46,6 +52,10 @@ _GUARD_POLL_SECONDS = 0.5
 # выполнена (клиенту нейтрально: «не удалось, попробуйте через минуту»; чужая
 # проверка номера не раскрывается).
 CHECK_SKIPPED = object()
+
+
+def _naive_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is None else value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def requester_id(max_user_id: int) -> int:
@@ -164,6 +174,8 @@ class MaxGeorgiaService:
         общим guard'ом задачи. Повторное добавление уже сохранённого номера
         включает его и проверяет так же — тоже под guard'ом."""
         is_first_car = not self._repository.has_any_for_user(max_user_id)
+        # Номер уже под мониторингом (до этого добавления) — см. BASELINE_CACHED_ADD.
+        task_was_active = bool(self._tasks.get_active_by_car_number(car_number))
         if self._bootstrap is not None:
             self._bootstrap.ensure_pending(car_number)
         existing = self._repository.get_for_user_and_car(max_user_id, car_number)
@@ -179,7 +191,9 @@ class MaxGeorgiaService:
                 max_user_id=max_user_id, car_number=car_number, monitoring_task_id=task.id,
             )
             already_added = not created
-        check = await self._guarded_check(subscription, task, max_user_id=max_user_id, mark_bootstrap=True)
+        check = await self._guarded_check(
+            subscription, task, max_user_id=max_user_id, mark_bootstrap=True, task_was_active=task_was_active,
+        )
         if check is CHECK_ALREADY_IN_PROGRESS or check is CHECK_SKIPPED:
             check = None
         return MaxAddOutcome(
@@ -210,6 +224,7 @@ class MaxGeorgiaService:
 
     async def _guarded_check(
         self, subscription: MaxGeSubscription, task, *, max_user_id: int, mark_bootstrap: bool,
+        task_was_active: bool = False,
     ) -> CheckNowOutcome | object | None:
         # «Уже проверяется» — только про собственную проверку пользователя
         # (ключ — MAX-пользователь и номер), чужие проверки номера ему не видны.
@@ -220,30 +235,85 @@ class MaxGeorgiaService:
         try:
             # Общий guard задачи (Telegram «🔎» и MAX): police.ge по одному
             # номеру — не параллельно.
-            if not await self._acquire(task.id):
+            wait_started = self._clock()
+            acquired, waited = await self._acquire(task.id)
+            if not acquired:
                 return CHECK_SKIPPED
             try:
-                return await self._check(subscription, task, mark_bootstrap=mark_bootstrap)
+                if waited:
+                    # Пока MAX ждал, задачу проверил кто-то другой — его
+                    # результат и показывается, без второго запроса к police.ge
+                    # (в том числе когда та проверка не удалась).
+                    reused = self._reuse_finished_check(
+                        subscription, task, since=wait_started, task_was_active=task_was_active,
+                        mark_bootstrap=mark_bootstrap,
+                    )
+                    if reused is not None:
+                        return reused
+                return await self._check(
+                    subscription, task, mark_bootstrap=mark_bootstrap, task_was_active=task_was_active,
+                )
             finally:
                 self._guard.end_task_check(task.id)
         finally:
             self._own_checks.discard(own_key)
 
-    async def _check(self, subscription: MaxGeSubscription, task, *, mark_bootstrap: bool) -> CheckNowOutcome:
+    async def _check(
+        self, subscription: MaxGeSubscription, task, *, mark_bootstrap: bool, task_was_active: bool = False,
+    ) -> CheckNowOutcome | object:
         result = await self._checks.check_task_or_read_cached(self._tasks.get(task.id) or task)
         live_ok = result.status == "ok" and not result.from_cache
-        if live_ok:
-            checked_at = self._clock()
-            if mark_bootstrap and self._bootstrap is not None:
-                # Как Telegram add_car: только генуинно живой ответ.
-                self._bootstrap.mark_completed(subscription.car_number, completed_at=checked_at)
-            if subscription.baseline_pending:
-                # Всё, что police.ge вернул на этой проверке, клиент
-                # видит в ответе — это история, а не новые штрафы.
-                self._repository.set_baseline(
-                    subscription.id, at=checked_at,
-                    source=BASELINE_ADD_CHECK if mark_bootstrap else BASELINE_CHECK_NOW, notice=False,
-                )
+        if live_ok and mark_bootstrap and self._bootstrap is not None:
+            # Как Telegram add_car: только генуинно живой ответ.
+            self._bootstrap.mark_completed(subscription.car_number, completed_at=self._clock())
+        return self._outcome(
+            subscription, task, result, live=live_ok, mark_bootstrap=mark_bootstrap, task_was_active=task_was_active,
+        )
+
+    def _reuse_finished_check(
+        self, subscription: MaxGeSubscription, task, *, since: datetime, task_was_active: bool,
+        mark_bootstrap: bool,
+    ) -> CheckNowOutcome | object | None:
+        """Результат проверки задачи, закончившейся, пока MAX ждал guard'а,
+        — из БД, без запроса к police.ge. None — за время ожидания задачу не
+        проверяли: MAX проверяет сам."""
+        fresh = self._tasks.get(task.id)
+        floor = _naive_utc(since).replace(microsecond=0)
+        if fresh is None or fresh.last_checked_at is None or _naive_utc(fresh.last_checked_at) < floor:
+            return None
+        succeeded = (
+            fresh.last_successful_checked_at is not None and _naive_utc(fresh.last_successful_checked_at) >= floor
+        )
+        result = self._checks.read_last_known_state(fresh)
+        return self._outcome(
+            subscription, fresh, result, live=succeeded, mark_bootstrap=mark_bootstrap,
+            task_was_active=task_was_active,
+        )
+
+    def _outcome(
+        self, subscription: MaxGeSubscription, task, result, *, live: bool, mark_bootstrap: bool,
+        task_was_active: bool,
+    ) -> CheckNowOutcome | object:
+        """Ответ клиенту и точка отсчёта подписки по результату проверки.
+        live — результат живого ответа police.ge (своего или только что
+        законченного чужого)."""
+        fresh = self._tasks.get(task.id) or task
+        if (
+            result.from_cache and not live and fresh.last_successful_checked_at is None
+            and not is_fine_output_suppressed(subscription.car_number)
+        ):
+            # Номер ещё ни разу не проверен, а police.ge сейчас не отвечает:
+            # «штрафов нет» было бы неправдой — нейтральное «не удалось».
+            return CHECK_SKIPPED
+        if live and result.status == "ok":
+            # Всё, что известно по этой проверке, клиент видит в ответе — это
+            # история, а не новые штрафы.
+            self._settle_baseline(subscription, source=BASELINE_ADD_CHECK if mark_bootstrap else BASELINE_CHECK_NOW)
+        elif (
+            result.status == "ok" and mark_bootstrap and task_was_active
+            and not self.bootstrap_pending(subscription.car_number)
+        ):
+            self._settle_baseline(subscription, source=BASELINE_CACHED_ADD)
         return CheckNowOutcome(
             car_number=subscription.car_number,
             check_ok=result.shows_as_ok,
@@ -253,17 +323,28 @@ class MaxGeorgiaService:
             subscription_id=subscription.id,
         )
 
-    async def _acquire(self, task_id: int) -> bool:
+    def _settle_baseline(self, subscription: MaxGeSubscription, *, source: str) -> None:
+        current = self._repository.get(subscription.id) or subscription
+        if current.baseline_pending:
+            self._repository.set_baseline(subscription.id, at=self._clock(), source=source, notice=False)
+        else:
+            # Точку отсчёта уже определила доставка по другой проверке, а
+            # результат клиент видит в этом ответе — отдельное сообщение
+            # «первичная проверка выполнена» не нужно.
+            self._repository.drop_pending_notice(subscription.id)
+
+    async def _acquire(self, task_id: int) -> tuple[bool, bool]:
+        """(guard захвачен, пришлось ждать чужую проверку)."""
         if self._guard.try_begin_task_check(task_id):
-            return True
+            return True, False
         waited = 0.0
         while waited < self._guard_wait_seconds:
             await self._sleep(_GUARD_POLL_SECONDS)
             waited += _GUARD_POLL_SECONDS
             if self._guard.try_begin_task_check(task_id):
-                return True
+                return True, True
         logger.info("MAX GE: проверка задачи id=%s всё ещё идёт — MAX-проверка не выполнена", task_id)
-        return False
+        return False, True
 
     # ---- уведомления вкл/выкл, удаление ----
 

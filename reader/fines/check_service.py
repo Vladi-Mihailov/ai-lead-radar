@@ -207,6 +207,13 @@ class FineCheckService:
             return self._read_last_known_state(task)
         return result
 
+    def read_last_known_state(self, task: FineMonitoringTask) -> CheckResult:
+        """Последнее достоверное состояние задачи из БД без запроса к
+        police.ge (см. _read_last_known_state) — для MAX-бота: результат
+        только что законченной чужой проверки той же задачи без повторного
+        запроса."""
+        return self._read_last_known_state(task)
+
     def _read_last_known_state(self, task: FineMonitoringTask) -> CheckResult:
         """"Текущее состояние по нашей БД" — см. задачу "CAN IDENTIFY
         CURRENT/UNPAID FINES": detected_fines-строки задачи, чей

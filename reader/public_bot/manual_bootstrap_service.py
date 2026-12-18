@@ -93,17 +93,48 @@ class ManualBootstrapService:
         task_repository: FineMonitoringTaskRepository,
         detected_fine_repository: DetectedFineRepository,
         check_service: FineCheckService,
+        subscription_repository=None,
     ):
         self._bootstrap = plate_bootstrap_repository
         self._tasks = task_repository
         self._detected_fines = detected_fine_repository
         self._check_service = check_service
+        # FineSubscriptionRepository — только для no_fines_recipient_chats
+        # (задачи, созданные из MAX); None — как раньше, только чат задачи.
+        self._subscriptions = subscription_repository
 
     def get_status(self, car_number: str) -> PlateBootstrapState | None:
         return self._bootstrap.get(car_number)
 
     def list_pending(self) -> list[str]:
         return self._bootstrap.list_pending()
+
+    def no_fines_recipient_chats(self, tasks: list[FineMonitoringTask]) -> list[int]:
+        """Telegram-чаты для «штрафов не найдено» по первичной проверке:
+        чат владельца каждой задачи (telegram_chat_id), как раньше. У задачи,
+        созданной из MAX, Telegram-чата нет (telegram_chat_id = 0; её
+        MAX-клиенту итог пришлёт MAX-бот) — тогда владельцам действующих
+        Telegram-подписок этой задачи: без MAX задачу создал бы первый из них
+        и получил бы это сообщение. Без повторов, в порядке задач."""
+        chats: list[int] = []
+        today = datetime.now(timezone.utc).date()
+        for task in tasks:
+            if task.telegram_chat_id:
+                candidates = [task.telegram_chat_id]
+            elif self._subscriptions is not None:
+                candidates = [
+                    subscription.telegram_chat_id
+                    for subscription in self._subscriptions.list_active_subscribers_for_car(
+                        task.car_number, today=today,
+                    )
+                    if subscription.monitoring_task_id == task.id and subscription.telegram_chat_id
+                ]
+            else:
+                candidates = []
+            for chat_id in candidates:
+                if chat_id not in chats:
+                    chats.append(chat_id)
+        return chats
 
     def tasks_for_plate(self, car_number: str) -> list[FineMonitoringTask]:
         """Fan-out (см. модульный докстрок + производственный случай

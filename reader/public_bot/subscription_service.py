@@ -7,6 +7,7 @@ reader/public_bot/main.py — сборка). Никакой отдельной �
 provider/check-логики здесь нет.
 """
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -208,6 +209,9 @@ class AddCarWithoutClientOutcome:
 CHECK_ALREADY_IN_PROGRESS = object()
 
 _CLAIM_TOKEN_TTL = timedelta(days=7)
+# Сколько Telegram «🔎» ждёт окончания проверки той же задачи, начатой
+# другим мессенджером (MAX), прежде чем ответить «уже выполняется».
+_EXTERNAL_CHECK_WAIT_SECONDS = 60.0
 
 # Подписки, которые пользователь может вручную проверить через
 # "🔎 Проверить сейчас" (см. задачу "fix: allow manual checks for stopped
@@ -338,6 +342,15 @@ class SubscriptionService:
         # check_now_task_for_search() below, so it's already atomic under
         # asyncio's cooperative scheduling.
         self._check_in_progress: set[int] = set()
+        # Проверки задач, начатые другим мессенджером (MAX) через
+        # try_begin_task_check: task_id -> событие их окончания. Telegram
+        # «🔎» по такой задаче не пропадает, а ждёт окончания и проверяет сам
+        # (см. _enter_task_check). Без MAX словарь всегда пуст.
+        self._external_checks: dict[int, asyncio.Event] = {}
+        # Задачи, по которым Telegram уже ждёт окончания проверки MAX: второе
+        # нажатие Telegram — «уже выполняется», как и раньше; MAX пропускает
+        # ждущий Telegram вперёд.
+        self._telegram_waiting: set[int] = set()
         # Разовая проверка менеджера без сохранения (см. check_plate_once) —
         # ОТДЕЛЬНЫЙ guard: у такой проверки нет task.id, поэтому ключи —
         # номер и менеджер, а _check_in_progress выше не трогается.
@@ -348,15 +361,49 @@ class SubscriptionService:
 
     def try_begin_task_check(self, task_id: int) -> bool:
         """Тот же guard _check_in_progress, что у «🔎 Проверить сейчас»
-        Telegram: False — эта задача уже проверяется прямо сейчас. True —
-        guard захвачен, вызывающий код обязан вызвать end_task_check()."""
-        if task_id in self._check_in_progress:
+        Telegram: False — эта задача уже проверяется прямо сейчас или её
+        ждёт Telegram «🔎» (он идёт первым). True — guard захвачен,
+        вызывающий код обязан вызвать end_task_check()."""
+        if task_id in self._check_in_progress or task_id in self._telegram_waiting:
             return False
         self._check_in_progress.add(task_id)
+        self._external_checks[task_id] = asyncio.Event()
         return True
 
     def end_task_check(self, task_id: int) -> None:
         self._check_in_progress.discard(task_id)
+        event = self._external_checks.pop(task_id, None)
+        if event is not None:
+            event.set()
+
+    async def _enter_task_check(self, task_id: int) -> bool:
+        """Захват guard'а проверки задачи для Telegram. Задача свободна —
+        захват сразу, без единого await (как раньше). Её проверяет Telegram —
+        False («уже выполняется», как раньше). Её проверяет MAX — Telegram
+        ждёт окончания этой проверки (не дольше _EXTERNAL_CHECK_WAIT_SECONDS)
+        и проверяет сам, последовательно; одно такое ожидание на задачу."""
+        if task_id not in self._check_in_progress:
+            self._check_in_progress.add(task_id)
+            return True
+        if task_id not in self._external_checks or task_id in self._telegram_waiting:
+            return False
+        self._telegram_waiting.add(task_id)
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _EXTERNAL_CHECK_WAIT_SECONDS
+            while task_id in self._check_in_progress:
+                event = self._external_checks.get(task_id)
+                remaining = deadline - loop.time()
+                if event is None or remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(event.wait(), remaining)
+                except asyncio.TimeoutError:
+                    return False
+            self._check_in_progress.add(task_id)
+            return True
+        finally:
+            self._telegram_waiting.discard(task_id)
 
     # ---- self-service (обычный пользователь) ----
 
@@ -1193,9 +1240,8 @@ class SubscriptionService:
         if task is None:
             return None
 
-        if task.id in self._check_in_progress:
+        if not await self._enter_task_check(task.id):
             return CHECK_ALREADY_IN_PROGRESS
-        self._check_in_progress.add(task.id)
         try:
             if on_check_started is not None:
                 await on_check_started()
@@ -1461,9 +1507,8 @@ class SubscriptionService:
         if not tasks:
             return None
         task_id = tasks[0].id  # то же допущение, что и в check_now_task_by_car_number()
-        if task_id in self._check_in_progress:
+        if not await self._enter_task_check(task_id):
             return CHECK_ALREADY_IN_PROGRESS
-        self._check_in_progress.add(task_id)
         try:
             if on_check_started is not None:
                 await on_check_started()
@@ -1557,9 +1602,8 @@ class SubscriptionService:
         if task is None:
             return None
 
-        if task.id in self._check_in_progress:
+        if not await self._enter_task_check(task.id):
             return CHECK_ALREADY_IN_PROGRESS
-        self._check_in_progress.add(task.id)
         try:
             if on_check_started is not None:
                 await on_check_started()

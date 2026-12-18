@@ -200,10 +200,10 @@ class PayableAmountService:
         # Подписки клиентов в другом мессенджере (MAX, см.
         # reader/max_bot/georgia/hooks.py): client_car_numbers(car_numbers) —
         # номера с действующей подпиской клиента, которому сейчас можно
-        # написать (как клиентская связь); stopped_only_car_numbers() —
-        # номера без Telegram-подписок, ни одна MAX-подписка которых сейчас
-        # не может получить уведомление. None — только Telegram (прежнее
-        # поведение бит в бит).
+        # написать (как клиентская связь). Задачи, созданные из MAX, без
+        # Telegram-подписок в monitored_car_numbers() не входят никогда
+        # (см. FineSubscriptionRepository) — только через эту связь. None —
+        # только Telegram (прежнее поведение бит в бит).
         self._external = external_subscribers
         self._client = client
         self._statuses = status_tracker
@@ -290,14 +290,6 @@ class PayableAmountService:
         cars = self.client_linked_car_numbers(car_numbers, today=today)
         if self._all_monitored_enabled and car_numbers:
             monitored = self._subscriptions.monitored_car_numbers()
-            if self._external is not None:
-                # Номер без Telegram-подписок, MAX-подписки которого сейчас
-                # недоступны (выключены, получатель недоступен, MAX не
-                # работает), — как номер, все подписки которого выключены.
-                try:
-                    monitored = monitored - set(self._external.stopped_only_car_numbers())
-                except Exception:
-                    logger.exception("Georgia payable amount: external stopped subscriptions not read")
             cars |= {car for car in car_numbers if car in monitored}
         return cars
 

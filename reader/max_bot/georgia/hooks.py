@@ -102,17 +102,6 @@ class MaxGeorgiaSubscriberHooks:
             if self._available(max_user_id)
         }
 
-    def stopped_only_car_numbers(self) -> set[str]:
-        rows = self._repository.max_only_subscriptions()
-        if not rows:
-            return set()
-        usable = self.notifier_alive() and not self._storage.is_paused()
-        cars: dict[str, bool] = {}
-        for car_number, max_user_id, status in rows:
-            reachable = usable and status == "active" and self._available(max_user_id)
-            cars[car_number] = cars.get(car_number, False) or reachable
-        return {car_number for car_number, reachable in cars.items() if not reachable}
-
 
 def build_max_georgia_hooks(env: Mapping[str, str], db_path: Path | str) -> MaxGeorgiaSubscriberHooks | None:
     """None — MAX Грузии не запустится (выключен или настроен с ошибкой) или
