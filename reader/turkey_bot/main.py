@@ -79,6 +79,7 @@ from reader.protocol_support.repository import ProtocolSupportRepository
 from reader.protocol_support.service import BotProfile, ProtocolSupportService
 from reader.protocol_support.telethon_gateway import TelethonSupportGateway, register_support_group_handlers
 from reader.turkey_bot.handlers import register
+from reader.max_bot.turkey.embedded import create_monitoring_hook, run_max_turkey
 from reader.turkey_bot.keyboards import main_menu_keyboard
 from reader.turkey_bot.kgm.route import kgm_check_factory_from_env
 from reader.turkey_bot.known_users_repository import (
@@ -281,10 +282,14 @@ async def run() -> None:
         register_support_group_handlers(client, support)
 
         notifier = _TelethonNotifier(client)
+        # MAX-бот Турции (docs/max-bots.md, docs/max-bots-tr.md) — внутри этого
+        # процесса, с ТЕМ ЖЕ check_service и историей проверок; по умолчанию
+        # выключен (MAX_TR_ENABLED), тогда max_hook=None и проход как раньше.
+        max_hook = create_monitoring_hook(os.environ, db_path, run_repository)
         monitoring_service = TurkeyMonitoringService(
             check_service, run_repository, subscription_repository, notifier,
             linked_clients=TurkeyLinkedClientNotifier(client_link_repository, run_repository, subscription_repository),
-            gib_queue=gib_check_queue, gib_budget=gib_daily_budget,
+            gib_queue=gib_check_queue, gib_budget=gib_daily_budget, max_hook=max_hook,
         )
         monitoring_job = TurkeyMonitoringJob(monitoring_service)
         # См. задачу "Retry orchestration Unified Turkey checks" п.3 —
@@ -305,6 +310,12 @@ async def run() -> None:
         await _run_concurrently([
             client.run_until_disconnected(),
             scheduler.run_forever(),
+            # Выключен — сразу завершается; включён — ошибки MAX логируются и
+            # MAX-часть перезапускается сама, Telegram-бот не останавливается.
+            run_max_turkey(
+                os.environ, db_path, check_service, run_repository, max_hook,
+                payment_help_url=f"https://t.me/{settings.public_bot.payment_help_contact_username}",
+            ),
         ])
     finally:
         conversation_state_repository.close()
