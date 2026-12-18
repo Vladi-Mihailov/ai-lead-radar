@@ -841,11 +841,22 @@ class FineSubscriptionRepository:
         у FineMonitoringTaskRepository.list_active), и не все её подписки
         остановлены вручную. Дата окончания, отсутствие подписок (номер
         менеджера без клиента), истёкшие и ожидающие подписки не исключают;
-        архивные дубли не учитываются."""
+        архивные дубли не учитываются. Задача, созданная из MAX (владелец и
+        чат 0), без Telegram-подписок — не номер менеджера: её номер берут
+        только MAX-подписки, которым сейчас можно написать
+        (PayableAmountService, external_subscribers), — и при выключенном MAX
+        сессий Georgian Card ради неё нет."""
         rows = self._conn.execute(
             """
             SELECT DISTINCT t.car_number FROM fine_monitoring_tasks t
             WHERE t.status = 'active'
+              AND NOT (
+                    t.created_by_user_id = 0 AND t.telegram_chat_id = 0
+                    AND NOT EXISTS (
+                        SELECT 1 FROM fine_monitoring_subscriptions s
+                        WHERE s.monitoring_task_id = t.id AND s.status != 'archived'
+                    )
+                )
               AND NOT (
                     EXISTS (
                         SELECT 1 FROM fine_monitoring_subscriptions s

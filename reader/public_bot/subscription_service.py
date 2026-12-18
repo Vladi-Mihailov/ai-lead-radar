@@ -7,10 +7,12 @@ reader/public_bot/main.py — сборка). Никакой отдельной �
 provider/check-логики здесь нет.
 """
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from typing import Protocol
 
 from reader.fines.check_service import FineCheckService
 from reader.fines.models import (
@@ -41,6 +43,19 @@ from reader.users.repository import UserRepository
 logger = logging.getLogger(__name__)
 
 _SOURCE = "geshtrafbot"
+
+
+class ExternalSubscribers(Protocol):
+    """Подписки клиентов этого же бота в другом мессенджере (MAX, см.
+    reader/max_bot/georgia/hooks.py) на ТЕ ЖЕ задачи мониторинга: ⛔/▶️
+    менеджера и счётчик подписчиков в подтверждении ⛔ учитывают и их.
+    Сбой внешней части не мешает Telegram (см. вызовы ниже)."""
+
+    def count_active_for_task(self, task_id: int) -> int: ...
+
+    def stop_for_task_by_manager(self, task_id: int, *, stopped_by: int | None) -> int: ...
+
+    def restore_after_manager_resume(self, task_id: int, *, now: datetime) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -161,6 +176,9 @@ class TrustedResumeOutcome:
 
     task: FineMonitoringTask
     restored_subscriptions: list[FineMonitoringSubscription]
+    # Сколько подписок другого мессенджера (MAX) вернулось вместе с задачей;
+    # 0 — нет внешних подписок или MAX не подключён.
+    restored_external_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -191,6 +209,9 @@ class AddCarWithoutClientOutcome:
 CHECK_ALREADY_IN_PROGRESS = object()
 
 _CLAIM_TOKEN_TTL = timedelta(days=7)
+# Сколько Telegram «🔎» ждёт окончания проверки той же задачи, начатой
+# другим мессенджером (MAX), прежде чем ответить «уже выполняется».
+_EXTERNAL_CHECK_WAIT_SECONDS = 60.0
 
 # Подписки, которые пользователь может вручную проверить через
 # "🔎 Проверить сейчас" (см. задачу "fix: allow manual checks for stopped
@@ -289,8 +310,12 @@ class SubscriptionService:
         # восстановленный клиент получил бы старые штрафы как новые.
         restored_history_excluder: Callable[[FineMonitoringSubscription], int] | None = None,
         late_link_history_excluder: Callable[[FineMonitoringSubscription], int] | None = None,
+        # Подписки MAX на те же задачи (см. ExternalSubscribers). None —
+        # только Telegram (прежнее поведение бит в бит).
+        external_subscribers: ExternalSubscribers | None = None,
     ):
         self._restored_history_excluder = restored_history_excluder
+        self._external_subscribers = external_subscribers
         # Поздняя привязка клиента к уже добавленной машине (см.
         # link_client_to_task): уже известные штрафы исключаются из рассылки
         # новой привязке — и клиенту, и менеджеру, — новыми они не считаются.
@@ -317,11 +342,88 @@ class SubscriptionService:
         # check_now_task_for_search() below, so it's already atomic under
         # asyncio's cooperative scheduling.
         self._check_in_progress: set[int] = set()
+        # Проверки задач, начатые другим мессенджером (MAX) через
+        # try_begin_task_check: task_id -> событие их окончания. Telegram
+        # «🔎» по такой задаче не пропадает, а ждёт окончания и проверяет сам
+        # (см. _enter_task_check). Без MAX словарь всегда пуст.
+        self._external_checks: dict[int, asyncio.Event] = {}
+        # Задачи, по которым Telegram уже ждёт окончания проверки MAX: второе
+        # нажатие Telegram — «уже выполняется», как и раньше; MAX пропускает
+        # ждущий Telegram вперёд.
+        self._telegram_waiting: set[int] = set()
+        # Когда начата текущая проверка задачи под guard'ом и сколько таких
+        # проверок уже закончилось — по этому MAX узнаёт, что задачу
+        # проверили, пока он ждал (task_check_state). Только учёт в памяти:
+        # на Telegram-проверки не влияет.
+        self._task_check_started_at: dict[int, datetime] = {}
+        self._finished_task_checks: dict[int, int] = {}
         # Разовая проверка менеджера без сохранения (см. check_plate_once) —
         # ОТДЕЛЬНЫЙ guard: у такой проверки нет task.id, поэтому ключи —
         # номер и менеджер, а _check_in_progress выше не трогается.
         self._one_off_plates_in_progress: set[str] = set()
         self._one_off_users_in_progress: set[int] = set()
+
+    # ---- общий guard проверки задачи для других мессенджеров (MAX) ----
+
+    def try_begin_task_check(self, task_id: int) -> bool:
+        """Тот же guard _check_in_progress, что у «🔎 Проверить сейчас»
+        Telegram: False — эта задача уже проверяется прямо сейчас или её
+        ждёт Telegram «🔎» (он идёт первым). True — guard захвачен,
+        вызывающий код обязан вызвать end_task_check()."""
+        if task_id in self._check_in_progress or task_id in self._telegram_waiting:
+            return False
+        self._take_task_check(task_id)
+        self._external_checks[task_id] = asyncio.Event()
+        return True
+
+    def end_task_check(self, task_id: int) -> None:
+        self._release_task_check(task_id)
+
+    def task_check_state(self, task_id: int) -> tuple[int, datetime | None]:
+        """(сколько проверок задачи под guard'ом — Telegram «🔎» и MAX — уже
+        закончилось; когда началась идущая сейчас, None — guard свободен)."""
+        return self._finished_task_checks.get(task_id, 0), self._task_check_started_at.get(task_id)
+
+    def _take_task_check(self, task_id: int) -> None:
+        self._check_in_progress.add(task_id)
+        self._task_check_started_at[task_id] = datetime.now(timezone.utc)
+
+    def _release_task_check(self, task_id: int) -> None:
+        self._check_in_progress.discard(task_id)
+        self._task_check_started_at.pop(task_id, None)
+        self._finished_task_checks[task_id] = self._finished_task_checks.get(task_id, 0) + 1
+        event = self._external_checks.pop(task_id, None)
+        if event is not None:
+            event.set()
+
+    async def _enter_task_check(self, task_id: int) -> bool:
+        """Захват guard'а проверки задачи для Telegram. Задача свободна —
+        захват сразу, без единого await (как раньше). Её проверяет Telegram —
+        False («уже выполняется», как раньше). Её проверяет MAX — Telegram
+        ждёт окончания этой проверки (не дольше _EXTERNAL_CHECK_WAIT_SECONDS)
+        и проверяет сам, последовательно; одно такое ожидание на задачу."""
+        if task_id not in self._check_in_progress:
+            self._take_task_check(task_id)
+            return True
+        if task_id not in self._external_checks or task_id in self._telegram_waiting:
+            return False
+        self._telegram_waiting.add(task_id)
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _EXTERNAL_CHECK_WAIT_SECONDS
+            while task_id in self._check_in_progress:
+                event = self._external_checks.get(task_id)
+                remaining = deadline - loop.time()
+                if event is None or remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(event.wait(), remaining)
+                except asyncio.TimeoutError:
+                    return False
+            self._take_task_check(task_id)
+            return True
+        finally:
+            self._telegram_waiting.discard(task_id)
 
     # ---- self-service (обычный пользователь) ----
 
@@ -811,7 +913,18 @@ class SubscriptionService:
         # берём первую. Один и тот же путь для self-service и delegated —
         # task creation/extension не зависит от того, кто в итоге окажется
         # владельцем-подписчиком.
-        return self._task_repository.extend_period_if_shorter(existing[0].id, end_date)
+        task = existing[0]
+        if (
+            task.created_by_user_id == 0 and task.telegram_chat_id == 0
+            and telegram_user_id and telegram_chat_id
+        ):
+            # Задачу создал MAX (владелец и чат 0, см. reader/max_bot/georgia):
+            # первый Telegram-пользователь становится её владельцем — как если
+            # бы задачу создал он (без MAX так и было бы).
+            self._task_repository.adopt_max_created_task(
+                task.id, telegram_chat_id=telegram_chat_id, created_by_user_id=telegram_user_id,
+            )
+        return self._task_repository.extend_period_if_shorter(task.id, end_date)
 
     def _create_or_update_subscription(
         self,
@@ -1158,9 +1271,8 @@ class SubscriptionService:
         if task is None:
             return None
 
-        if task.id in self._check_in_progress:
+        if not await self._enter_task_check(task.id):
             return CHECK_ALREADY_IN_PROGRESS
-        self._check_in_progress.add(task.id)
         try:
             if on_check_started is not None:
                 await on_check_started()
@@ -1186,7 +1298,7 @@ class SubscriptionService:
             # на ВСЕХ путях выхода, включая asyncio.CancelledError (см.
             # задачу: "released after... cancellation") — finally
             # выполняется даже когда эта корутина отменена снаружи.
-            self._check_in_progress.discard(task.id)
+            self._release_task_check(task.id)
 
     # ---- trusted-operator task-level admin (см. design report: пересмотр
     # архитектуры — fine_monitoring_tasks = source of truth автомобилей/
@@ -1319,8 +1431,8 @@ class SubscriptionService:
             task_id, start_date=today, end_date=UNLIMITED_END_DATE,
         )
         restored: list[FineMonitoringSubscription] = []
+        moment = now or datetime.now(timezone.utc).replace(tzinfo=None)
         if self._restored_history_excluder is not None:
-            moment = now or datetime.now(timezone.utc).replace(tzinfo=None)
             # Исключение известных штрафов — ДО включения каждой подписки (см.
             # restore_after_manager_resume): сбой посередине ничего не включает.
             restored, outcomes = self._subscription_repository.restore_after_manager_resume(
@@ -1331,7 +1443,16 @@ class SubscriptionService:
                     "Georgia manager resume task=%d: client subscriptions %s",
                     task_id, ", ".join(f"{name}={count}" for name, count in sorted(outcomes.items())),
                 )
-        return TrustedResumeOutcome(task=self._task_repository.get(task_id), restored_subscriptions=restored)
+        restored_external = 0
+        if self._external_subscribers is not None:
+            try:
+                restored_external = self._external_subscribers.restore_after_manager_resume(task_id, now=moment)
+            except Exception:
+                logger.exception("Georgia manager resume task=%d: external subscriptions not restored", task_id)
+        return TrustedResumeOutcome(
+            task=self._task_repository.get(task_id), restored_subscriptions=restored,
+            restored_external_count=restored_external,
+        )
 
     def get_active_task_for_trusted_admin(self, task_id: int) -> FineMonitoringTask | None:
         """None — задача не существует ИЛИ уже не 'active' (завершена/
@@ -1351,7 +1472,13 @@ class SubscriptionService:
         этой задачи — используется ПЕРЕД показом подтверждения ⛔, чтобы
         честно предупредить trusted-оператора, что остановка затронет
         клиента(ов), а не только его самого (см. design report)."""
-        return self._subscription_repository.count_active_or_pending_for_task(task_id)
+        count = self._subscription_repository.count_active_or_pending_for_task(task_id)
+        if self._external_subscribers is not None:
+            try:
+                count += self._external_subscribers.count_active_for_task(task_id)
+            except Exception:
+                logger.exception("Georgia task=%d: external subscribers not counted", task_id)
+        return count
 
     async def check_now_task(self, task_id: int) -> CheckNowOutcome | None:
         """Task-level 🔎 Проверить сейчас для trusted-оператора ПО task_id —
@@ -1411,15 +1538,14 @@ class SubscriptionService:
         if not tasks:
             return None
         task_id = tasks[0].id  # то же допущение, что и в check_now_task_by_car_number()
-        if task_id in self._check_in_progress:
+        if not await self._enter_task_check(task_id):
             return CHECK_ALREADY_IN_PROGRESS
-        self._check_in_progress.add(task_id)
         try:
             if on_check_started is not None:
                 await on_check_started()
             return await self.check_now_task(task_id)
         finally:
-            self._check_in_progress.discard(task_id)
+            self._release_task_check(task_id)
 
     def has_active_task_for_car(self, car_number: str) -> bool:
         """Есть ли у номера active fine_monitoring_task — ТОТ ЖЕ источник,
@@ -1507,9 +1633,8 @@ class SubscriptionService:
         if task is None:
             return None
 
-        if task.id in self._check_in_progress:
+        if not await self._enter_task_check(task.id):
             return CHECK_ALREADY_IN_PROGRESS
-        self._check_in_progress.add(task.id)
         try:
             if on_check_started is not None:
                 await on_check_started()
@@ -1524,7 +1649,7 @@ class SubscriptionService:
                 provider_unavailable=check_result.provider_unavailable,
             )
         finally:
-            self._check_in_progress.discard(task.id)
+            self._release_task_check(task.id)
 
     def list_tasks_for_car(self, car_number: str) -> list[FineMonitoringTask]:
         """ВСЕ fine_monitoring_tasks с этим car_number, ЛЮБОГО статуса (см.
@@ -1602,4 +1727,9 @@ class SubscriptionService:
 
         self._task_repository.set_status(task_id, "stopped")
         self._subscription_repository.stop_all_for_task_by_manager(task_id, stopped_by=stopped_by)
+        if self._external_subscribers is not None:
+            try:
+                self._external_subscribers.stop_for_task_by_manager(task_id, stopped_by=stopped_by)
+            except Exception:
+                logger.exception("Georgia manager stop task=%d: external subscriptions not stopped", task_id)
         return True

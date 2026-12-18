@@ -52,6 +52,9 @@ from reader.fines.rednet_check_now_provider import (
 from reader.fines.task_repository import FineMonitoringTaskRepository
 from reader.fines.translation import FineTranslationService
 from reader.logging_setup import setup_logging
+from reader.max_bot.georgia.embedded import MaxGeorgiaDeps, build_max_georgia_runtime, telegram_manager_alert
+from reader.max_bot.georgia.hooks import build_max_georgia_hooks
+from reader.max_bot.runtime import embedded_max_bot_config, run_embedded_max_bot
 from reader.protocol_support.repository import ProtocolSupportRepository
 from reader.protocol_support.service import BotProfile, ProtocolSupportService
 from reader.protocol_support.telethon_gateway import (
@@ -336,6 +339,7 @@ async def _run_delivery_poller(
 
 def build_payable_amount_service(
     fine_monitor, repository, status_tracker, subscription_repository, *, trusted_user_ids,
+    external_subscribers=None,
 ) -> PayableAmountService:
     """settings.fine_monitor.payable_amount_* -> PayableAmountService."""
     client = GeorgianCardAmountClient(GeorgianCardConfig(
@@ -348,6 +352,7 @@ def build_payable_amount_service(
     return PayableAmountService(
         repository, client, status_tracker, subscription_repository,
         tz=ZoneInfo(fine_monitor.timezone),
+        external_subscribers=external_subscribers,
         limits=PayableAmountLimits(
             max_sessions_per_day=fine_monitor.payable_amount_max_sessions_per_day,
             max_auto_sessions_per_day=fine_monitor.payable_amount_max_auto_sessions_per_day,
@@ -404,6 +409,35 @@ def build_daily_recheck_service(
         unverified_backlog=fine_monitor.daily_recheck_unverified_backlog,
     )
 
+
+
+def _max_georgia_bot(
+    *, db_path, task_repository, detected_fine_repository, check_service, subscription_service, controller,
+    status_tracker, notification_control, settings, payable_amount_service, plate_bootstrap_repository, hooks, client,
+):
+    """Корутина MAX-бота Грузии из объектов процесса (см.
+    reader/max_bot/georgia/embedded.py)."""
+    return run_embedded_max_bot("ge", os.environ, functools.partial(
+        build_max_georgia_runtime,
+        deps=MaxGeorgiaDeps(
+            db_path=db_path,
+            task_repository=task_repository,
+            detected_fine_repository=detected_fine_repository,
+            check_service=check_service,
+            subscription_service=subscription_service,
+            controller=controller,
+            status_tracker=status_tracker,
+            notification_control=notification_control,
+            tz=ZoneInfo(settings.fine_monitor.timezone),
+            payment_help_url=f"https://t.me/{settings.public_bot.payment_help_contact_username}",
+            payable_amount_service=payable_amount_service,
+            plate_bootstrap_repository=plate_bootstrap_repository,
+            hooks=hooks,
+            manager_alert=telegram_manager_alert(
+                client, chat_id=settings.public_bot.support_chat_id, paused=notification_control.is_paused,
+            ),
+        ),
+    ))
 
 async def _run_concurrently(coroutines: list) -> None:
     """Как asyncio.gather, но при ошибке в одной корутине отменяет
@@ -493,6 +527,10 @@ async def run() -> None:
     # ТОТ ЖЕ приём, что и у support_repository выше: виден в finally,
     # даже если исключение произошло ДО соответствующего присваивания.
     rednet_checknow_http_client = None
+    # Подписки MAX Грузии в общих механизмах (⛔/▶️ менеджера, счётчики,
+    # автоматические проверки суммы) — только при MAX_GE_ENABLED=on (см.
+    # reader/max_bot/georgia/hooks.py); иначе None и всё как раньше.
+    max_ge_hooks = None
     try:
         # Тот же PoliceGeSession/PoliceGeProvider/FineCheckService, что и у
         # операторского Fine Monitor (см. reader/main.py::
@@ -591,9 +629,11 @@ async def run() -> None:
             if bootstrap_infrastructure_needed(settings.fine_monitor)
             else None
         )
+        max_ge_hooks = build_max_georgia_hooks(os.environ, db_path)
         subscription_service = SubscriptionService(
             task_repository, subscription_repository, user_repository, check_service,
             owner_resolver_client=client, bot_username=_BOT_USERNAME,
+            external_subscribers=max_ge_hooks,
             plate_bootstrap_repository=plate_bootstrap_repository,
             # ▶️ менеджера возвращает отключённые его ⛔ подписки клиентов без
             # повторной рассылки уже известных штрафов.
@@ -678,6 +718,8 @@ async def run() -> None:
         manual_bootstrap_service = (
             ManualBootstrapService(
                 plate_bootstrap_repository, task_repository, detected_fine_repository, check_service,
+                subscription_repository=subscription_repository,
+                tz=ZoneInfo(settings.fine_monitor.timezone),
             )
             if plate_bootstrap_repository is not None
             else None
@@ -722,6 +764,7 @@ async def run() -> None:
             payable_amount_service = build_payable_amount_service(
                 settings.fine_monitor, payable_amount_repository, fine_status_tracker, subscription_repository,
                 trusted_user_ids=settings.public_bot.trusted_operator_user_ids,
+                external_subscribers=max_ge_hooks,
             )
             # Уведомления об увеличении — отдельный флаг; граница включения
             # хранится в БД (события до неё не рассылаются никогда).
@@ -825,6 +868,21 @@ async def run() -> None:
             background_tasks.append(run_daily_recheck_loop(daily_recheck_service))
         if payable_amount_service is not None and payable_amount_service.auto_enabled:
             background_tasks.append(run_payable_amount_loop(payable_amount_service))
+        # MAX-бот Грузии (см. reader/max_bot/georgia/embedded.py) — из тех же
+        # объектов процесса; MAX_GE_ENABLED != on — сразу завершается, ошибки
+        # MAX наружу не выходят (run_supervised), Telegram не затрагивают.
+        # MAX включён, но хуки не собрались — MAX-бот не запускается: без
+        # хуков ⛔/▶️ менеджера и проверки суммы не видели бы MAX-подписок.
+        if max_ge_hooks is None and embedded_max_bot_config("ge", os.environ, log=False) is not None:
+            logger.error("MAX GE: хуки подписок не собраны — MAX-бот Грузии не запущен, Telegram работает как обычно")
+        else:
+            background_tasks.append(_max_georgia_bot(
+                db_path=db_path, task_repository=task_repository, detected_fine_repository=detected_fine_repository,
+                check_service=check_service, subscription_service=subscription_service, controller=controller,
+                status_tracker=fine_status_tracker, notification_control=notification_control,
+                settings=settings, payable_amount_service=payable_amount_service,
+                plate_bootstrap_repository=plate_bootstrap_repository, hooks=max_ge_hooks, client=client,
+            ))
         await _run_concurrently(background_tasks)
     finally:
         await http_client.aclose()
@@ -846,6 +904,8 @@ async def run() -> None:
             daily_recheck_repository.close()
         if payable_amount_repository is not None:
             payable_amount_repository.close()
+        if max_ge_hooks is not None:
+            max_ge_hooks.close()
 
 
 def main() -> None:

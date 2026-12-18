@@ -30,6 +30,7 @@ from reader.public_bot.collector_ingest_service import (
 from reader.public_bot.manual_bootstrap_service import (
     ManualBootstrapService,
 )
+from reader.public_bot.subscription_repository import FineSubscriptionRepository
 
 pytestmark = pytest.mark.asyncio
 
@@ -44,13 +45,16 @@ class _AlwaysAvailableProvider(FineProvider):
         raise AssertionError("collector ingest path must never call search_by_plate()")
 
 
-def _make_service(tmp_path):
+def _make_service(tmp_path, *, subscription_repo=None):
     db_path = tmp_path / "users.db"
     task_repo = FineMonitoringTaskRepository(db_path)
     fine_repo = DetectedFineRepository(db_path)
     bootstrap_repo = GeorgiaPlateBootstrapRepository(db_path)
     check_service = FineCheckService(_AlwaysAvailableProvider(), task_repo, fine_repo)
-    manual_bootstrap = ManualBootstrapService(bootstrap_repo, task_repo, fine_repo, check_service)
+    manual_bootstrap = ManualBootstrapService(
+        bootstrap_repo, task_repo, fine_repo, check_service,
+        subscription_repository=subscription_repo,
+    )
     service = CollectorIngestService(task_repo, fine_repo, check_service, bootstrap_repo, manual_bootstrap)
     return service, task_repo, fine_repo, bootstrap_repo
 
@@ -144,6 +148,41 @@ async def test_bootstrap_result_zero_fines_completes_and_sends_canonical_custome
     assert outcome.fines_persisted == 0
     assert bootstrap_repo.is_completed("AA001AA")
     assert outcome.customer_notify_messages == [(-100111, texts.format_no_fines_found("AA001AA"))]
+
+
+async def test_bootstrap_result_zero_fines_skips_task_without_telegram_chat(tmp_path):
+    """Задача, созданная из MAX (telegram_chat_id 0): «штрафов нет» её клиенту
+    шлёт MAX-бот, в Telegram-чат 0 ничего не отправляется."""
+    service, task_repo, _fine_repo, bootstrap_repo = _make_service(tmp_path)
+    _create_task(task_repo, "AA001AA", chat_id=0, created_by=0)
+    _create_task(task_repo, "AA001AA", chat_id=-100111)
+    bootstrap_repo.ensure_pending("AA001AA")
+
+    outcome = await service.ingest_bootstrap_result("AA001AA", [])
+
+    assert outcome.bootstrap_completed is True
+    assert outcome.customer_notify_messages == [(-100111, texts.format_no_fines_found("AA001AA"))]
+
+
+async def test_bootstrap_result_zero_fines_for_max_task_reaches_its_telegram_subscriber(tmp_path):
+    """Задача из MAX (чат 0) с Telegram-подпиской: «штрафов не найдено»
+    уходит в чат подписчика, а не в чат 0."""
+    subscription_repo = FineSubscriptionRepository(tmp_path / "users.db")
+    service, task_repo, _fine_repo, bootstrap_repo = _make_service(tmp_path, subscription_repo=subscription_repo)
+    max_task = _create_task(task_repo, "AA001AA", chat_id=0, created_by=0)
+    today = datetime.now(timezone.utc).date()
+    subscription_repo.create(
+        monitoring_task_id=max_task.id, car_number="AA001AA",
+        telegram_user_id=7001, telegram_chat_id=7001, telegram_username=None,
+        start_date=today, end_date=date(today.year + 1, 1, 1),
+    )
+    bootstrap_repo.ensure_pending("AA001AA")
+
+    outcome = await service.ingest_bootstrap_result("AA001AA", [])
+
+    assert outcome.bootstrap_completed is True
+    assert outcome.customer_notify_messages == [(7001, texts.format_no_fines_found("AA001AA"))]
+    subscription_repo.close()
 
 
 async def test_bootstrap_result_with_fines_completes_without_zero_fine_message(tmp_path):

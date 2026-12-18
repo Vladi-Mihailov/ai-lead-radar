@@ -99,6 +99,7 @@ class _Fixture:
         self.manual_bootstrap_service = ManualBootstrapService(
             self.bootstrap_repository, self.task_repository,
             self.detected_fine_repository, self.check_service,
+            subscription_repository=self.subscription_repository,
         )
         self.controller = ConversationController(
             self.conversation_state_repository, self.subscription_service, self.statistics_service,
@@ -229,6 +230,52 @@ def test_no_fines_confirm_sends_canonical_customer_message(fx):
     reply = fx.controller.handle_manual_bootstrap_nofine_confirm(_PLATE, telegram_user_id=_ADMIN_ID)
 
     assert reply.customer_notify_messages == [(12345, texts.format_no_fines_found(_PLATE))]
+
+
+def test_no_fines_confirm_skips_task_created_from_max(fx):
+    """Задача из MAX (telegram_chat_id 0) — её клиенту пишет MAX-бот, в
+    Telegram-чат 0 ничего не уходит."""
+    fx.make_task(telegram_chat_id=0)
+    fx.bootstrap_repository.ensure_pending(_PLATE)
+
+    reply = fx.controller.handle_manual_bootstrap_nofine_confirm(_PLATE, telegram_user_id=_ADMIN_ID)
+
+    assert reply.customer_notify_messages == []
+
+
+def _subscribe(fx, task, *, user_id, chat_id, end_date=None):
+    today = _today()
+    return fx.subscription_repository.create(
+        monitoring_task_id=task.id, car_number=task.car_number,
+        telegram_user_id=user_id, telegram_chat_id=chat_id, telegram_username=None,
+        start_date=today, end_date=end_date or today + timedelta(days=30),
+    )
+
+
+def test_no_fines_confirm_for_max_task_reaches_its_telegram_subscribers(fx):
+    """Задача создана из MAX (чат 0), но на неё подписан Telegram-клиент:
+    «штрафов не найдено» получает его чат (без MAX задачу создал бы он и
+    получил бы это сообщение). Каждому чату — ровно одно сообщение;
+    истёкшая подписка не в счёт."""
+    max_task = fx.make_task(telegram_chat_id=0, created_by_user_id=0)
+    _subscribe(fx, max_task, user_id=7001, chat_id=7001)
+    _subscribe(fx, max_task, user_id=7002, chat_id=7002, end_date=_today() - timedelta(days=1))
+    fx.bootstrap_repository.ensure_pending(_PLATE)
+
+    reply = fx.controller.handle_manual_bootstrap_nofine_confirm(_PLATE, telegram_user_id=_ADMIN_ID)
+
+    assert reply.customer_notify_messages == [(7001, texts.format_no_fines_found(_PLATE))]
+
+
+def test_no_fines_recipient_chats_dedupes_task_chat_and_subscriber_chat(fx):
+    own_task = fx.make_task(telegram_chat_id=5001, created_by_user_id=5001)
+    max_task = fx.make_task(telegram_chat_id=0, created_by_user_id=0)
+    _subscribe(fx, max_task, user_id=5001, chat_id=5001)
+    _subscribe(fx, max_task, user_id=7003, chat_id=7003)
+
+    chats = fx.manual_bootstrap_service.no_fines_recipient_chats([own_task, max_task])
+
+    assert chats == [5001, 7003]
 
 
 def test_no_fines_confirm_is_idempotent_when_already_completed(fx):

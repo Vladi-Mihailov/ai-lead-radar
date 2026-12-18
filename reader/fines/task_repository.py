@@ -266,6 +266,13 @@ WHERE id = ? AND monitoring_scope != 'operator'
 # end_date сравнивается с ТЕМ ЖЕ самым :end_date, что и записывается —
 # однострочный compare-and-set: пишем, только если кандидат СТРОГО позже
 # уже сохранённого значения (см. extend_period_if_shorter()).
+_ADOPT_MAX_CREATED_TASK = """
+UPDATE fine_monitoring_tasks
+SET telegram_chat_id = :telegram_chat_id, created_by_user_id = :created_by_user_id,
+    updated_at = CURRENT_TIMESTAMP
+WHERE id = :id AND telegram_chat_id = 0 AND created_by_user_id = 0
+"""
+
 _EXTEND_PERIOD_IF_SHORTER = """
 UPDATE fine_monitoring_tasks
 SET end_date = :end_date, updated_at = CURRENT_TIMESTAMP
@@ -712,6 +719,16 @@ class FineMonitoringTaskRepository:
         if task is None:
             raise RuntimeError(f"Задача мониторинга {task_id} не найдена")
         return task
+
+    def adopt_max_created_task(self, task_id: int, *, telegram_chat_id: int, created_by_user_id: int) -> None:
+        """Задача, созданная из MAX (владелец и чат 0), получает владельцем
+        Telegram-пользователя, который поставил на мониторинг тот же номер.
+        Задачи с настоящим владельцем не меняются (условие в WHERE)."""
+        self._conn.execute(
+            _ADOPT_MAX_CREATED_TASK,
+            {"id": task_id, "telegram_chat_id": telegram_chat_id, "created_by_user_id": created_by_user_id},
+        )
+        self._conn.commit()
 
     def extend_period_if_shorter(self, task_id: int, candidate_end_date: date) -> FineMonitoringTask:
         """Продлевает end_date задачи, ТОЛЬКО если candidate_end_date
