@@ -48,7 +48,19 @@ gib_budget, как в reader/turkey_bot/main.py):
     теряет его для остальных подписок номера;
   - сбой планирования очереди не отменяет проход: тогда в этом проходе GİB
     не запрашивается, Avrasya и KGM проверяются у всех;
-  - итог прохода — одна строка лога "Turkey GİB queue" (только числа)."""
+  - итог прохода — одна строка лога "Turkey GİB queue" (только числа).
+
+MAX-ПОДПИСЧИКИ (см. reader/max_bot/turkey/monitoring.py; max_hook передаётся
+только при включённом MAX TR):
+  - номер с Telegram-подписками проверяется как раньше; результат проверки
+    его ПЕРВОЙ подписки (той, что запрашивала GİB) передаётся MAX-части —
+    второй проверки номера ради MAX нет;
+  - номер, на который подписаны только в MAX, проверяется ОДИН раз за проход
+    по тем же правилам (очередь и суточный лимит GİB, Avrasya по
+    выключателю, KGM) и с тем же однократным +5-минутным повтором провайдеров,
+    упавших на CAPTCHA;
+  - сбой MAX-части (БД MAX, отправка) логируется и не влияет на проверки и
+    уведомления Telegram-подписчиков."""
 
 from __future__ import annotations
 
@@ -109,6 +121,14 @@ class NotifierLike(Protocol):
     async def send(self, *, telegram_chat_id: int, text: str) -> None: ...
 
 
+class MaxMonitoringHookLike(Protocol):
+    """MAX-подписчики (reader/max_bot/turkey/monitoring.py::MaxTurkeyMonitoringHook)."""
+
+    def active_plates(self) -> set[str]: ...
+
+    async def on_plate_result(self, plate: str, result: UnifiedCheckResult, *, initiator: str) -> None: ...
+
+
 @dataclass(frozen=True)
 class _PendingRetry:
     """Provider-specific retry state (см. задачу п.5) — ОДНА запись на
@@ -125,6 +145,10 @@ class _PendingRetry:
     providers: tuple[str, ...]
     slot_label: str
     retry_at: datetime
+    # Результат повтора передаётся и MAX-части (повтор первой подписки номера).
+    max_notify: bool = False
+    # Номер только MAX-подписчиков: Telegram-сохранения и уведомлений нет.
+    max_only: bool = False
 
 
 @dataclass
@@ -152,6 +176,7 @@ class TurkeyMonitoringService:
         gib_queue: GibCheckQueue | None = None,
         gib_budget: GibDailyBudget | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        max_hook: MaxMonitoringHookLike | None = None,
     ):
         self._check_service = check_service
         self._runs = run_repository
@@ -169,6 +194,8 @@ class TurkeyMonitoringService:
         self._gib_queue = gib_queue
         self._gib_budget = gib_budget
         self._clock = clock
+        # MAX-подписчики (см. модуль docstring); None — MAX TR выключен.
+        self._max_hook = max_hook
 
     async def run_scheduled_batch(self, slot_label: str) -> None:
         now = self._clock()
@@ -177,12 +204,18 @@ class TurkeyMonitoringService:
             "Turkey monitoring batch (slot=%s): %d активных подписок к проверке",
             slot_label, len(subscriptions),
         )
+        max_only = self._max_only_plates(subscriptions)
         if self._gib_queue is not None:
-            await self._run_queue_batch(subscriptions, slot_label=slot_label, now=now)
+            await self._run_queue_batch(subscriptions, slot_label=slot_label, now=now, max_only=max_only)
             return
+        max_notified: set[str] = set()
         for subscription in subscriptions:
             try:
-                await self._check_one(subscription, slot_label=slot_label, now=now)
+                await self._check_one(
+                    subscription, slot_label=slot_label, now=now,
+                    max_notify=subscription.plate not in max_notified,
+                )
+                max_notified.add(subscription.plate)
             except Exception:
                 # Одна упавшая подписка не должна останавливать батч (см.
                 # design report п.4: провайдеры/подписки независимы).
@@ -190,6 +223,73 @@ class TurkeyMonitoringService:
                     "Turkey monitoring: ошибка при проверке plate=%s (subscription_id=%s)",
                     subscription.plate, subscription.id,
                 )
+        for plate in max_only:
+            try:
+                await self._check_max_only_plate(plate, request_gib=True, slot_label=slot_label, now=now, stats=None)
+            except Exception:
+                logger.exception("Turkey monitoring: ошибка при проверке номера MAX-подписчиков")
+
+    # ---- MAX-подписчики (см. модуль docstring) ----
+
+    def _max_only_plates(self, subscriptions) -> list[str]:
+        """Номера, на которые подписаны только в MAX (их Telegram-подписок в
+        этом проходе нет). Сбой MAX-части — пустой список и запись в журнал."""
+        if self._max_hook is None:
+            return []
+        try:
+            max_plates = self._max_hook.active_plates()
+        except Exception:
+            logger.exception("Turkey monitoring: не удалось получить номера MAX-подписчиков — MAX в проходе пропущен")
+            return []
+        telegram_plates = {subscription.plate for subscription in subscriptions}
+        return sorted(plate for plate in max_plates if plate not in telegram_plates)
+
+    async def _max_on_result(self, plate: str, result: UnifiedCheckResult, *, initiator: str) -> None:
+        if self._max_hook is None:
+            return
+        try:
+            await self._max_hook.on_plate_result(plate, result, initiator=initiator)
+        except Exception:
+            logger.exception("Turkey monitoring: MAX-часть не обработала результат номера — проход продолжается")
+
+    async def _check_max_only_plate(
+        self, plate: str, *, request_gib: bool, slot_label: str, now: datetime, stats: _GibBatchStats | None,
+    ) -> UnifiedCheckResult:
+        """Одна проверка номера только MAX-подписчиков: те же провайдеры,
+        лимиты и правила очереди GİB, что и у номера Telegram-подписки."""
+        if stats is not None:
+            result = await self._check_service.check(
+                plate, max_attempts=_SCHEDULED_MAX_ATTEMPTS, mode="scheduled",
+                providers=None if request_gib else _PROVIDERS_WITHOUT_GIB,
+                gib_max_attempts=SCHEDULED_MAX_ATTEMPTS_PER_CAR,
+            )
+            if request_gib:
+                self._record_gib_outcome(
+                    plate, result.provider_result("gib"), at=self._clock(), day=quota_day(now), stats=stats,
+                )
+        else:
+            result = await self._check_service.check(plate, max_attempts=_SCHEDULED_MAX_ATTEMPTS, mode="scheduled")
+        await self._max_on_result(plate, result, initiator=f"max_monitoring_{slot_label}")
+        self._maybe_enqueue_max_retry(plate, result, slot_label=slot_label, now=now)
+        return result
+
+    def _maybe_enqueue_max_retry(self, plate: str, result: UnifiedCheckResult, *, slot_label: str, now: datetime) -> None:
+        failed_providers = tuple(
+            p.provider for p in result.providers
+            if p.status == ProviderStatus.ERROR and p.error_type in _CAPTCHA_RETRY_ERROR_TYPES
+            and not (self._gib_queue is not None and p.provider == "gib")
+        )
+        if not failed_providers:
+            return
+        self._pending_retries.append(_PendingRetry(
+            subscription_id=0, telegram_user_id=0, telegram_chat_id=0, plate=plate,
+            providers=failed_providers, slot_label=slot_label, retry_at=now + _RETRY_DELAY,
+            max_notify=True, max_only=True,
+        ))
+        logger.info(
+            "Turkey monitoring: запланирован retry через 5 минут (номер MAX-подписчиков) providers=%s slot=%s",
+            failed_providers, slot_label,
+        )
 
     async def check_now_and_notify_if_changed(
         self, subscription: TurkeyMonitoringSubscription, *, initiator: str,
@@ -237,12 +337,16 @@ class TurkeyMonitoringService:
         stats.requested += 1
         return True
 
-    async def _run_queue_batch(self, subscriptions, *, slot_label: str, now: datetime) -> None:
+    async def _run_queue_batch(
+        self, subscriptions, *, slot_label: str, now: datetime, max_only: list[str] | None = None,
+    ) -> None:
         by_plate: dict[str, list[TurkeyMonitoringSubscription]] = {}
         for subscription in subscriptions:
             by_plate.setdefault(subscription.plate, []).append(subscription)
+        # Номера только MAX-подписчиков — в ту же очередь и тот же лимит GİB.
+        all_plates = list(by_plate) + [plate for plate in (max_only or ()) if plate not in by_plate]
         try:
-            queue = [entry.plate for entry in self._plan_gib(by_plate, now=now)]
+            queue = [entry.plate for entry in self._plan_gib(all_plates, now=now)]
         except Exception:
             # Без очереди GİB в этом проходе не запрашивается; Avrasya и KGM —
             # у всех, как обычно.
@@ -251,16 +355,20 @@ class TurkeyMonitoringService:
         queued = set(queue)
         # Сначала номера в порядке очереди GİB, затем уже пробованные сегодня
         # (им — только Avrasya и KGM).
-        ordered = queue + [plate for plate in by_plate if plate not in queued]
-        stats = _GibBatchStats(plates=len(by_plate))
+        ordered = queue + [plate for plate in all_plates if plate not in queued]
+        stats = _GibBatchStats(plates=len(all_plates))
         pass_day = quota_day(now)
         for plate in ordered:
             try:
-                await self._check_plate(
-                    plate, by_plate[plate],
-                    request_gib=self._may_request_gib(plate, queued, stats, pass_day=pass_day),
-                    slot_label=slot_label, now=now, stats=stats,
-                )
+                request_gib = self._may_request_gib(plate, queued, stats, pass_day=pass_day)
+                if plate in by_plate:
+                    await self._check_plate(
+                        plate, by_plate[plate], request_gib=request_gib, slot_label=slot_label, now=now, stats=stats,
+                    )
+                else:
+                    await self._check_max_only_plate(
+                        plate, request_gib=request_gib, slot_label=slot_label, now=now, stats=stats,
+                    )
             except Exception:
                 logger.exception("Turkey monitoring: ошибка при проверке номера в очереди GİB")
         try:
@@ -297,6 +405,7 @@ class TurkeyMonitoringService:
                         providers=None if request_gib else _PROVIDERS_WITHOUT_GIB,
                         gib_max_attempts=SCHEDULED_MAX_ATTEMPTS_PER_CAR,
                         on_checked=take_gib if request_gib else None,
+                        max_notify=True,
                     )
                     first_result = result
                 else:
@@ -366,6 +475,7 @@ class TurkeyMonitoringService:
         providers: tuple[str, ...] | None = None, gib_max_attempts: int | None = None,
         reuse_gib: ProviderCheckResult | None = None,
         on_checked: Callable[[UnifiedCheckResult], None] | None = None,
+        max_notify: bool = False,
     ) -> UnifiedCheckResult:
         # Baseline — ПО ПОДПИСЧИКУ, а не по всему номеру (см.
         # TurkeyCheckRunRepository.get_last_successful_provider_result_for_
@@ -416,7 +526,10 @@ class TurkeyMonitoringService:
                 "Turkey monitoring: не удалось отправить уведомление подписчику (plate=%s)", subscription.plate,
             )
         await self._notify_linked_clients(subscription.telegram_user_id, subscription.plate, result, run_id)
-        self._maybe_enqueue_retry(subscription, result, slot_label=slot_label, now=now)
+        if max_notify:
+            # Тот же результат — MAX-подписчикам номера (без второй проверки).
+            await self._max_on_result(subscription.plate, result, initiator=f"max_monitoring_{slot_label}")
+        self._maybe_enqueue_retry(subscription, result, slot_label=slot_label, now=now, max_notify=max_notify)
 
         return result
 
@@ -432,6 +545,16 @@ class TurkeyMonitoringService:
         providers, поэтому providers, уже сравненные и, если нужно,
         уведомлённые в первом проходе, здесь вообще не участвуют — см.
         задачу: "не создавать duplicate user notifications")."""
+        if retry.max_only:
+            result = await self._check_service.check(
+                retry.plate, max_attempts=_SCHEDULED_MAX_ATTEMPTS, mode="scheduled_retry", providers=retry.providers,
+            )
+            await self._max_on_result(retry.plate, result, initiator=f"max_monitoring_{retry.slot_label}_retry")
+            logger.info(
+                "Turkey monitoring retry finished (номер MAX-подписчиков): providers=%s slot=%s",
+                retry.providers, retry.slot_label,
+            )
+            return
         # Тот же baseline по подписчику, что и в _check_one.
         previous_by_provider = {
             provider: self._runs.get_last_successful_provider_result_for_subscriber(
@@ -458,6 +581,8 @@ class TurkeyMonitoringService:
         except Exception:
             logger.exception("Turkey monitoring retry: не удалось отправить уведомление подписчику (plate=%s)", retry.plate)
         await self._notify_linked_clients(retry.telegram_user_id, retry.plate, result, run_id)
+        if retry.max_notify:
+            await self._max_on_result(retry.plate, result, initiator=f"max_monitoring_{retry.slot_label}_retry")
         logger.info(
             "Turkey monitoring retry finished: plate=%s providers=%s slot=%s",
             retry.plate, retry.providers, retry.slot_label,
@@ -500,7 +625,7 @@ class TurkeyMonitoringService:
 
     def _maybe_enqueue_retry(
         self, subscription: TurkeyMonitoringSubscription, result: UnifiedCheckResult,
-        *, slot_label: str, now: datetime,
+        *, slot_label: str, now: datetime, max_notify: bool = False,
     ) -> None:
         """См. задачу п.3 — retry через 5 минут ТОЛЬКО для providers,
         упавших именно на CAPTCHA (captcha_unavailable/captcha_rejected).
@@ -525,6 +650,7 @@ class TurkeyMonitoringService:
             providers=failed_providers,
             slot_label=slot_label,
             retry_at=now + _RETRY_DELAY,
+            max_notify=max_notify,
         ))
         logger.info(
             "Turkey monitoring: запланирован retry через 5 минут plate=%s providers=%s slot=%s",
