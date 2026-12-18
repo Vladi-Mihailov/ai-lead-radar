@@ -871,6 +871,36 @@ class FineSubscriptionRepository:
         ).fetchall()
         return {row[0] for row in rows}
 
+    def max_created_only_car_numbers(self, car_numbers: list[str]) -> set[str]:
+        """Из car_numbers — номера, все задачи которых созданы из MAX
+        (владелец и чат 0) и ни у одной нет Telegram-подписки (архивные не в
+        счёт): за таким номером не следит ни Telegram-клиент, ни менеджер —
+        только MAX-подписки (см. reader/public_bot/unwatched_plates.py).
+        Номера без задач не возвращаются."""
+        plates = sorted(set(car_numbers))
+        found: set[str] = set()
+        for start in range(0, len(plates), 500):
+            chunk = plates[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"""
+                SELECT t.car_number FROM fine_monitoring_tasks t
+                WHERE t.car_number IN ({placeholders})
+                GROUP BY t.car_number
+                HAVING SUM(
+                    CASE WHEN t.created_by_user_id = 0 AND t.telegram_chat_id = 0
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM fine_monitoring_subscriptions s
+                                  WHERE s.monitoring_task_id = t.id AND s.status != 'archived'
+                              )
+                         THEN 0 ELSE 1 END
+                ) = 0
+                """,
+                chunk,
+            ).fetchall()
+            found.update(row[0] for row in rows)
+        return found
+
     def list_by_car_numbers(self, car_numbers: list[str]) -> list[FineMonitoringSubscription]:
         """list_by_car_number() сразу для нескольких номеров — ОДИН SELECT
         (см. задачу "дополнить статистику штрафов информацией о

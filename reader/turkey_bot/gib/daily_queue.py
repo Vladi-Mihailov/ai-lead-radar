@@ -43,6 +43,11 @@ HTTP-обращения попытки, поэтому расходуется и
 Время последней успешной проверки для номера, впервые попавшего в очередь,
 берётся из уже сохранённой истории проверок (см. monitoring_service.py), так
 что первый проход после выкладки начинает с давно не проверенных машин.
+
+Резерв MAX (решение владельца 18.12.2026): до MAX_GIB_RESERVE попыток из тех
+же DAILY_REQUEST_LIMIT — номерам, на которые подписаны только в MAX, в начале
+прохода (GibDailyBudget.reserve_for). Лимит и интервал не меняются; что
+резерв не израсходовал, достаётся номерам Telegram в том же проходе.
 """
 
 from __future__ import annotations
@@ -50,7 +55,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +67,9 @@ from reader.turkey_bot.gib.rate_limit import QUOTA_TZ
 logger = logging.getLogger(__name__)
 
 DAILY_REQUEST_LIMIT = 100
+# Резерв попыток GİB в сутки для ожидающих номеров только MAX-подписчиков —
+# внутри DAILY_REQUEST_LIMIT (см. модуль docstring).
+MAX_GIB_RESERVE = 5
 # Попыток GİB на одну машину за плановый проход. Журнал с 01.11 (2545
 # плановых проверок GİB): 84 % — с первой попытки, максимум — 5 попыток.
 SCHEDULED_MAX_ATTEMPTS_PER_CAR = 5
@@ -124,15 +133,33 @@ class GibDailyBudget:
         self._conn = _connect(db_path)
         self._limit = daily_limit
         self._clock = clock
+        # Временный потолок счётчика суток (reserve_for); None — только лимит.
+        self._ceiling: int | None = None
 
     @property
     def daily_limit(self) -> int:
         return self._limit
 
+    def _cap(self) -> int:
+        return self._limit if self._ceiling is None else min(self._limit, self._ceiling)
+
+    @contextmanager
+    def reserve_for(self, attempts: int) -> Iterator[None]:
+        """Пока действует, списать можно не больше attempts попыток сверх уже
+        израсходованных за сутки — и, как всегда, не больше суточного лимита
+        (резерв номеров MAX в начале прохода, см. модуль docstring)."""
+        previous = self._ceiling
+        self._ceiling = self.used_today() + max(0, attempts)
+        try:
+            yield
+        finally:
+            self._ceiling = previous
+
     def try_consume(self) -> bool:
         """Списать одну попытку за текущие стамбульские сутки. False — лимит
         исчерпан: попытку делать нельзя."""
         day = quota_day(self._clock())
+        cap = self._cap()
         with self._conn:
             self._conn.execute(
                 "INSERT OR IGNORE INTO turkey_gib_daily_budget (quota_day, used) VALUES (?, 0)", (day,),
@@ -140,10 +167,13 @@ class GibDailyBudget:
             cursor = self._conn.execute(
                 "UPDATE turkey_gib_daily_budget SET used = used + 1, updated_at = CURRENT_TIMESTAMP "
                 "WHERE quota_day = ? AND used < ?",
-                (day, self._limit),
+                (day, cap),
             )
         if cursor.rowcount != 1:
-            logger.info("GİB daily budget: лимит %d запросов на сутки %s исчерпан", self._limit, day)
+            if cap < self._limit:
+                logger.info("GİB daily budget: резерв MAX на сутки %s израсходован", day)
+            else:
+                logger.info("GİB daily budget: лимит %d запросов на сутки %s исчерпан", self._limit, day)
             return False
         return True
 
@@ -154,7 +184,7 @@ class GibDailyBudget:
         return row[0] if row else 0
 
     def remaining_today(self) -> int:
-        return max(0, self._limit - self.used_today())
+        return max(0, self._cap() - self.used_today())
 
     def close(self) -> None:
         self._conn.close()

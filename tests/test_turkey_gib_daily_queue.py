@@ -25,6 +25,7 @@ from reader.turkey_bot.debt_refresh_service import TurkeyDebtRefreshService  # n
 from reader.turkey_bot.gib import daily_queue  # noqa: E402
 from reader.turkey_bot.gib.daily_queue import (  # noqa: E402
     DAILY_REQUEST_LIMIT,
+    MAX_GIB_RESERVE,
     GibCheckQueue,
     GibDailyBudget,
     GibQueueEntry,
@@ -86,6 +87,25 @@ def test_budget_allows_100_requests_and_refuses_the_101st(tmp_path):
     assert all(budget.try_consume() for _ in range(100))
     assert budget.try_consume() is False
     assert budget.used_today() == 100 and budget.remaining_today() == 0
+
+
+def test_reserve_caps_spending_inside_the_daily_limit_only_while_it_lasts(tmp_path):
+    budget = GibDailyBudget(tmp_path / "users.db", clock=_Clock())
+    assert MAX_GIB_RESERVE == 5
+    for _ in range(10):
+        budget.try_consume()
+    with budget.reserve_for(MAX_GIB_RESERVE):
+        assert budget.remaining_today() == 5
+        assert [budget.try_consume() for _ in range(6)] == [True] * 5 + [False]
+        assert budget.remaining_today() == 0
+    # После резерва — снова весь остаток суточного лимита.
+    assert budget.used_today() == 15 and budget.remaining_today() == 85
+    for _ in range(83):
+        budget.try_consume()
+    with budget.reserve_for(MAX_GIB_RESERVE):
+        assert budget.remaining_today() == 2
+        assert [budget.try_consume() for _ in range(3)] == [True, True, False]
+    assert budget.used_today() == DAILY_REQUEST_LIMIT and budget.try_consume() is False
 
 
 def test_budget_survives_a_restart(tmp_path):

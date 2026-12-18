@@ -85,6 +85,7 @@ from reader.public_bot.payable_amount_service import PayableAmountService  # noq
 from reader.public_bot.statistics_service import BotStatisticsService  # noqa: E402
 from reader.public_bot.subscription_repository import FineSubscriptionRepository  # noqa: E402
 from reader.public_bot.subscription_service import CHECK_ALREADY_IN_PROGRESS, SubscriptionService  # noqa: E402
+from reader.public_bot.unwatched_plates import UnwatchedMaxPlateFilter  # noqa: E402
 from reader.users.repository import UserRepository  # noqa: E402
 
 _TBILISI = ZoneInfo("Asia/Tbilisi")
@@ -1410,6 +1411,52 @@ async def test_georgian_card_skips_max_only_cars_nobody_can_be_told_about(fx):
     fx.telegram_subscription()
     fx.storage.set_paused(True)
     assert fx.payable.auto_car_numbers([_CAR], today=today) == {_CAR}
+
+
+async def test_max_only_plate_without_an_available_subscriber_gets_no_police_ge_checks(fx):
+    """Решение владельца 18.12.2026: MAX выключен, на паузе, тестировщик
+    исключён из списка допуска или заблокировал бота — первичной проверки и
+    вечерней перепроверки для номера, который мониторит только MAX, нет
+    (reader/public_bot/unwatched_plates.py). Подписки и история не
+    меняются; доступ вернули — номер снова проверяется. Номер с
+    Telegram-подпиской проверяется всегда."""
+    fx.provider.records[_CAR] = [_record(_CAR, "P-1", 50)]
+    subscription = await fx.add_car()
+    plate_filter = UnwatchedMaxPlateFilter(fx.telegram_subscriptions, fx.hooks)
+    assert plate_filter.unwatched([_CAR]) == set()
+
+    fx.storage.set_paused(True)  # max_bot_admin.py ge pause
+    assert plate_filter.unwatched([_CAR]) == {_CAR}
+    fx.storage.set_paused(False)
+    fx.storage.mark_blocked(_MAX_USER)
+    assert plate_filter.unwatched([_CAR]) == {_CAR}
+    await fx.text("/start")  # вернулся — отметка снята
+    assert plate_filter.unwatched([_CAR]) == set()
+    # MAX выключен: хуков нет.
+    assert UnwatchedMaxPlateFilter(fx.telegram_subscriptions, None).unwatched([_CAR]) == {_CAR}
+
+    # Закрытое тестирование: не в списке допуска — без проверок; вернули — снова.
+    allowlist_hooks = MaxGeorgiaSubscriberHooks(
+        MaxGeorgiaRepository(fx.db_path), MaxBotStorage(fx.db_path, bot="ge"), public_access=False,
+    )
+    try:
+        allowlist_hooks.mark_alive()
+        allowlist_filter = UnwatchedMaxPlateFilter(fx.telegram_subscriptions, allowlist_hooks)
+        assert allowlist_filter.unwatched([_CAR]) == {_CAR}
+        fx.storage.allow(_MAX_USER)
+        assert allowlist_filter.unwatched([_CAR]) == set()
+    finally:
+        allowlist_hooks.close()
+
+    # Подписка, задача и история те же.
+    assert fx.repository.get(subscription.id).is_active
+    assert [task.status for task in fx.tasks.list_by_car_number(_CAR)] == ["active"]
+
+    # Номер с Telegram-подпиской — в проверках, что бы ни было с MAX.
+    fx.telegram_subscription()
+    fx.storage.set_paused(True)
+    assert plate_filter.unwatched([_CAR]) == set()
+    assert UnwatchedMaxPlateFilter(fx.telegram_subscriptions, None).unwatched([_CAR]) == set()
 
 
 async def test_only_blocking_errors_mark_the_max_user_blocked(fx):

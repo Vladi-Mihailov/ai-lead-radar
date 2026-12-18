@@ -31,6 +31,7 @@ from reader.public_bot.manual_bootstrap_service import (
     ManualBootstrapService,
 )
 from reader.public_bot.subscription_repository import FineSubscriptionRepository
+from reader.public_bot.unwatched_plates import UnwatchedMaxPlateFilter
 
 pytestmark = pytest.mark.asyncio
 
@@ -45,7 +46,18 @@ class _AlwaysAvailableProvider(FineProvider):
         raise AssertionError("collector ingest path must never call search_by_plate()")
 
 
-def _make_service(tmp_path, *, subscription_repo=None):
+class _MaxSubscribers:
+    """MaxGeorgiaSubscriberHooks.client_car_numbers: номера с MAX-подписчиком,
+    которому сейчас можно писать."""
+
+    def __init__(self, served=()):
+        self.served = set(served)
+
+    def client_car_numbers(self, car_numbers):
+        return {car for car in car_numbers if car in self.served}
+
+
+def _make_service(tmp_path, *, subscription_repo=None, plate_filter=None):
     db_path = tmp_path / "users.db"
     task_repo = FineMonitoringTaskRepository(db_path)
     fine_repo = DetectedFineRepository(db_path)
@@ -55,7 +67,9 @@ def _make_service(tmp_path, *, subscription_repo=None):
         bootstrap_repo, task_repo, fine_repo, check_service,
         subscription_repository=subscription_repo,
     )
-    service = CollectorIngestService(task_repo, fine_repo, check_service, bootstrap_repo, manual_bootstrap)
+    service = CollectorIngestService(
+        task_repo, fine_repo, check_service, bootstrap_repo, manual_bootstrap, plate_filter=plate_filter,
+    )
     return service, task_repo, fine_repo, bootstrap_repo
 
 
@@ -182,6 +196,77 @@ async def test_bootstrap_result_zero_fines_for_max_task_reaches_its_telegram_sub
 
     assert outcome.bootstrap_completed is True
     assert outcome.customer_notify_messages == [(7001, texts.format_no_fines_found("AA001AA"))]
+    subscription_repo.close()
+
+
+def test_pending_bootstrap_skips_a_max_only_plate_without_an_available_max_subscriber(tmp_path):
+    """Решение владельца 18.12.2026: MAX выключен или тестировщик исключён из
+    списка допуска — первичной проверки номера, который мониторит только MAX,
+    нет; состояние bootstrap не меняется, вернули доступ — номер снова в
+    очереди. Номер Telegram (и номер MAX с Telegram-подпиской) — как раньше."""
+    subscription_repo = FineSubscriptionRepository(tmp_path / "users.db")
+    subscribers = _MaxSubscribers()
+    service, task_repo, _fine_repo, bootstrap_repo = _make_service(
+        tmp_path, subscription_repo=subscription_repo,
+        plate_filter=UnwatchedMaxPlateFilter(subscription_repo, subscribers),
+    )
+    _create_task(task_repo, "AA001AA", chat_id=0, created_by=0)  # только MAX
+    _create_task(task_repo, "BB002BB")  # Telegram-клиент
+    shared = _create_task(task_repo, "CC003CC", chat_id=0, created_by=0)
+    today = datetime.now(timezone.utc).date()
+    subscription_repo.create(
+        monitoring_task_id=shared.id, car_number="CC003CC", telegram_user_id=7001, telegram_chat_id=7001,
+        telegram_username=None, start_date=today, end_date=date(today.year + 1, 1, 1),
+    )
+    for car in ("AA001AA", "BB002BB", "CC003CC"):
+        bootstrap_repo.ensure_pending(car)
+
+    assert service.pending_bootstrap_plates() == ["BB002BB", "CC003CC"]
+    assert bootstrap_repo.list_pending() == ["AA001AA", "BB002BB", "CC003CC"]
+
+    subscribers.served.add("AA001AA")  # доступ вернули
+    assert service.pending_bootstrap_plates() == ["AA001AA", "BB002BB", "CC003CC"]
+
+    # MAX выключен (хуков нет) — номер только MAX снова без первичной проверки.
+    service._plate_filter = UnwatchedMaxPlateFilter(subscription_repo, None)
+    assert service.pending_bootstrap_plates() == ["BB002BB", "CC003CC"]
+    subscription_repo.close()
+
+
+def test_max_created_only_car_numbers_ignores_archived_subscriptions_only(tmp_path):
+    subscription_repo = FineSubscriptionRepository(tmp_path / "users.db")
+    _service, task_repo, _fine_repo, _bootstrap_repo = _make_service(tmp_path, subscription_repo=subscription_repo)
+    today = datetime.now(timezone.utc).date()
+
+    def subscribe(task, car, user):
+        return subscription_repo.create(
+            monitoring_task_id=task.id, car_number=car, telegram_user_id=user, telegram_chat_id=user,
+            telegram_username=None, start_date=today, end_date=date(today.year + 1, 1, 1),
+        )
+
+    _create_task(task_repo, "MAX0001")  # дальше — задача из MAX
+    task_repo._conn.execute("UPDATE fine_monitoring_tasks SET telegram_chat_id = 0, created_by_user_id = 0")
+    task_repo._conn.commit()
+    archived = subscribe(task_repo.list_by_car_number("MAX0001")[0], "MAX0001", 7001)
+    subscription_repo._conn.execute(
+        "UPDATE fine_monitoring_subscriptions SET status = 'archived' WHERE id = ?", (archived.id,),
+    )
+    subscription_repo._conn.commit()
+    stopped_task = _create_task(task_repo, "MAXSTOP", chat_id=0, created_by=0)
+    stopped = subscribe(stopped_task, "MAXSTOP", 7002)
+    subscription_repo._conn.execute(
+        "UPDATE fine_monitoring_subscriptions SET status = 'stopped' WHERE id = ?", (stopped.id,),
+    )
+    subscription_repo._conn.commit()
+    _create_task(task_repo, "MIXED01", chat_id=0, created_by=0)
+    _create_task(task_repo, "MIXED01")  # и задача Telegram на тот же номер
+    _create_task(task_repo, "MANAGER", chat_id=-100222, created_by=5)  # номер менеджера без подписок
+
+    plates = ["MAX0001", "MAXSTOP", "MIXED01", "MANAGER", "NOTASKS"]
+    # Остановленная клиентом Telegram-подписка — решение клиента, номер не
+    # «только MAX» (правила Telegram не меняются).
+    assert subscription_repo.max_created_only_car_numbers(plates) == {"MAX0001"}
+    assert subscription_repo.max_created_only_car_numbers([]) == set()
     subscription_repo.close()
 
 

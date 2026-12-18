@@ -237,6 +237,13 @@ class MaxTurkeyRepository:
         )
         self._conn.commit()
 
+    def monitored_plates(self) -> set[str]:
+        """Все разные номера с включённым MAX-мониторингом — у любого
+        пользователя, в том числе вне списка допуска (для лимита закрытого
+        теста: исключённый из допуска тестировщик место не освобождает)."""
+        rows = self._conn.execute("SELECT DISTINCT plate FROM max_tr_monitoring WHERE active = 1").fetchall()
+        return {row[0] for row in rows}
+
     # Подписка обслуживается, только если пользователь не заблокировал бота
     # (bot_stopped / отказ доставки) и — в закрытом тесте — есть в списке
     # допуска: иначе его номер не проверяется и уведомления ему не готовятся.

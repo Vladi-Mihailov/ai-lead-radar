@@ -26,6 +26,7 @@ from reader.max_bot.turkey.service import (
     CarLimitReached,
     ManualCheckView,
     MaxTurkeyService,
+    MonitoredPlatesLimitReached,
 )
 from reader.max_bot.updates import MaxEvent
 from reader.turkey_bot import texts as tr_texts
@@ -124,17 +125,26 @@ class MaxTurkeyBot:
         elif action == "chk":
             await self._run_check(event, responder, car)
         elif action == "on":
-            self._service.enable_monitoring(car)
+            try:
+                self._service.enable_monitoring(car)
+            except MonitoredPlatesLimitReached:
+                card = self._car_card(car)
+                await responder.answer(event, Reply(
+                    text=f"{max_texts.MONITORED_PLATES_LIMIT_TEXT}\n\n{card.text}", keyboard=card.keyboard,
+                ))
+                return
             await responder.answer(event, self._car_card(car))
         elif action == "offeron":
             # Под результатом проверки: результат остаётся на экране, карточка —
             # новым сообщением (как у Telegram-бота).
-            self._service.enable_monitoring(car)
+            try:
+                self._service.enable_monitoring(car)
+                header = tr_texts.MONITORING_OFFER_ENABLED_TEXT
+            except MonitoredPlatesLimitReached:
+                header = max_texts.MONITORED_PLATES_LIMIT_TEXT
             card = self._car_card(car)
-            await responder.send(user_id, Reply(
-                text=f"{tr_texts.MONITORING_OFFER_ENABLED_TEXT}\n\n{card.text}", keyboard=card.keyboard,
-            ))
-            await responder.notify(event, "✅")
+            await responder.send(user_id, Reply(text=f"{header}\n\n{card.text}", keyboard=card.keyboard))
+            await responder.notify(event, "✅" if header == tr_texts.MONITORING_OFFER_ENABLED_TEXT else "🔒")
         elif action == "off":
             self._service.disable_monitoring(car)
             await responder.answer(event, self._car_card(car))

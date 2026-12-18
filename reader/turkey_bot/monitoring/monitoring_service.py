@@ -60,10 +60,13 @@ MAX-ПОДПИСЧИКИ (см. reader/max_bot/turkey/monitoring.py; max_hook п
     по тем же правилам (Avrasya по выключателю, KGM, лимит GİB) и с тем же
     однократным +5-минутным повтором провайдеров, упавших на CAPTCHA (повтор
     — только если номер всё ещё обслуживается MAX);
-  - очередь GİB: сначала номера Telegram-подписок (в своём обычном порядке),
-    затем номера только MAX-подписчиков — им достаётся GİB, только если
-    суточный лимит не израсходован номерами Telegram: включение MAX не
-    откладывает GİB Telegram-клиентов;
+  - очередь GİB (решение владельца 18.12.2026): в начале прохода — номера
+    только MAX-подписчиков в порядке общей очереди GİB (давно не проверенные
+    первыми, каждый проверенный уходит в конец — ротация без голодания), не
+    больше MAX_GIB_RESERVE попыток из того же суточного лимита; затем номера
+    Telegram-подписок в своём обычном порядке со всем остатком лимита
+    (неизрасходованный резерв — им); в конце — номера MAX, которым резерва не
+    хватило или чья MAX-часть заработала позже, из того, что осталось;
   - сбой MAX-части (БД MAX, отправка) логируется и не влияет на проверки и
     уведомления Telegram-подписчиков."""
 
@@ -76,6 +79,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
 from reader.turkey_bot.gib.daily_queue import (
+    MAX_GIB_RESERVE,
     SCHEDULED_MAX_ATTEMPTS_PER_CAR,
     GibCheckQueue,
     GibDailyBudget,
@@ -184,6 +188,7 @@ class TurkeyMonitoringService:
         gib_budget: GibDailyBudget | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         max_hook: MaxMonitoringHookLike | None = None,
+        max_gib_reserve: int = MAX_GIB_RESERVE,
     ):
         self._check_service = check_service
         self._runs = run_repository
@@ -203,6 +208,8 @@ class TurkeyMonitoringService:
         self._clock = clock
         # MAX-подписчики (см. модуль docstring); None — MAX TR выключен.
         self._max_hook = max_hook
+        # Резерв попыток GİB для номеров только MAX-подписчиков (см. модуль docstring).
+        self._max_gib_reserve = max_gib_reserve
 
     async def run_scheduled_batch(self, slot_label: str) -> None:
         now = self._clock()
@@ -378,6 +385,12 @@ class TurkeyMonitoringService:
         ordered = queue + [plate for plate in by_plate if plate not in queued]
         stats = _GibBatchStats(plates=len(by_plate))
         pass_day = quota_day(now)
+        reserved: set[str] = set()
+        reserve_used = 0
+        if queue_ok:
+            reserved, reserve_used = await self._run_max_reserve(
+                subscriptions, slot_label=slot_label, now=now, stats=stats, pass_day=pass_day,
+            )
         for plate in ordered:
             try:
                 await self._check_plate(
@@ -387,8 +400,9 @@ class TurkeyMonitoringService:
                 )
             except Exception:
                 logger.exception("Turkey monitoring: ошибка при проверке номера в очереди GİB")
-        max_checked = await self._run_max_only_queue(
+        max_checked = len(reserved) + await self._run_max_only_queue(
             subscriptions, slot_label=slot_label, now=now, stats=stats, pass_day=pass_day, queue_ok=queue_ok,
+            skip=reserved,
         )
         try:
             used = self._gib_budget.used_today()
@@ -400,19 +414,67 @@ class TurkeyMonitoringService:
             slot_label, stats.plates, stats.requested, stats.succeeded, stats.failed, stats.deferred,
             stats.no_budget, stats.already_today, used, self._gib_budget.daily_limit,
             # Строка без MAX — прежняя; с MAX — сколько номеров только MAX-подписчиков.
-            f", из них только MAX={max_checked}" if max_checked else "",
+            (f", из них только MAX={max_checked} (резерв MAX: {reserve_used}/{self._max_gib_reserve} попыток)"
+             if max_checked else ""),
         )
+
+    async def _run_max_reserve(
+        self, subscriptions, *, slot_label: str, now: datetime, stats: _GibBatchStats, pass_day: str,
+    ) -> tuple[set[str], int]:
+        """Резерв GİB номеров только MAX-подписчиков — в начале прохода (см.
+        модуль docstring): по очереди GİB, пока в резерве есть попытки, и только
+        номера, которые MAX всё ещё обслуживает. Возвращает проверенные номера
+        (в конце прохода их больше не проверяют) и израсходованные попытки."""
+        if self._max_gib_reserve <= 0:
+            return set(), 0
+        max_plates = self._max_only_plates(subscriptions)
+        if not max_plates:
+            return set(), 0
+        try:
+            queue = [entry.plate for entry in self._plan_gib(max_plates, now=now)]
+            used_before = self._gib_budget.used_today()
+        except Exception:
+            logger.exception("Turkey GİB queue: резерв MAX не построен — номера MAX проверяются в конце прохода")
+            return set(), 0
+        queued = set(queue)
+        checked: set[str] = set()
+        with self._gib_budget.reserve_for(self._max_gib_reserve):
+            for plate in queue:
+                try:
+                    if self._gib_budget.remaining_today() <= 0:
+                        break
+                except Exception:
+                    logger.exception("Turkey GİB queue: не удалось прочитать резерв MAX")
+                    break
+                if not self._max_still_serves(plate):
+                    continue
+                checked.add(plate)
+                try:
+                    stats.plates += 1
+                    await self._check_max_only_plate(
+                        plate, request_gib=self._may_request_gib(plate, queued, stats, pass_day=pass_day),
+                        slot_label=slot_label, now=now, stats=stats,
+                    )
+                except Exception:
+                    logger.exception("Turkey monitoring: ошибка при проверке номера MAX-подписчиков в резерве GİB")
+        try:
+            spent = self._gib_budget.used_today() - used_before
+        except Exception:
+            spent = -1
+        return checked, spent
 
     async def _run_max_only_queue(
         self, subscriptions, *, slot_label: str, now: datetime, stats: _GibBatchStats, pass_day: str, queue_ok: bool,
+        skip: set[str] = frozenset(),
     ) -> int:
         """Номера только MAX-подписчиков — ПОСЛЕ всех номеров Telegram-подписок,
         в остатке того же суточного лимита GİB. Список берётся сейчас (к концу
         прохода MAX-часть успевает запуститься после рестарта процесса), и
         перед каждым номером — снова: MAX поставлен на паузу / перестал
         работать / подписку сняли — номер не проверяется (ни GİB, ни KGM).
-        Возвращает, сколько таких номеров проверено."""
-        max_plates = self._max_only_plates(subscriptions)
+        Возвращает, сколько таких номеров проверено. skip — уже проверенные в
+        резерве MAX в начале прохода."""
+        max_plates = [plate for plate in self._max_only_plates(subscriptions) if plate not in skip]
         if not max_plates:
             return 0
         queue: list[str] = []
