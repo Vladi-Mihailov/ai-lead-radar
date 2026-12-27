@@ -1,0 +1,261 @@
+# Threads (Meta) — универсальный источник мониторинга ПУБЛИЧНОГО спроса.
+#
+# Процесс: python -m reader.threads_monitor.main (отдельный процесс, не
+# трогает reader/main.py и существующие боты). Документация:
+# docs/threads/ARCHITECTURE.md, инструкция подключения Meta:
+# docs/threads/META_APP_SETUP.md.
+#
+# Новое направление добавляется ЗДЕСЬ (блок в directions) + свой словарь
+# (lexicon_file). Код менять не нужно, пока хватает общего движка правил
+# (сущности, шаблоны намерений, минус-слова, география).
+#
+# Секреты (токен Threads, токен бота уведомлений, соль дедупликации) — ТОЛЬКО
+# в .env / data/threads/ (chmod 600), никогда в этом файле.
+
+api:
+  base_url: https://graph.threads.net
+  api_version: v1.0
+  request_timeout_seconds: 20
+  # Повторы только для временных ошибок (сеть, 5xx); 429 — по Retry-After.
+  max_retries: 3
+  backoff_base_seconds: 5
+  backoff_max_seconds: 300
+  # Если 429 пришёл без Retry-After — пауза по умолчанию.
+  default_rate_limit_pause_seconds: 900
+  results_per_query: 50
+  # Сколько страниц пагинации читать за один поисковый запрос. Каждая
+  # страница — отдельный HTTP-запрос и, по документации Meta, отдельный
+  # запрос в счёт лимита keyword search, поэтому по умолчанию 1.
+  max_pages_per_query: 1
+  # Только эти поля запрашиваются у API: username/permalink НЕ запрашиваются
+  # вовсе (минимизация данных, см. docs/threads/ARCHITECTURE.md).
+  fields: [id, text, timestamp, media_type]
+  keyword_search_budget:
+    # Лимит Meta на keyword search для одного пользователя-владельца токена
+    # (скользящее окно). Проверить по docs/threads/THREADS_API_LIMITS.md
+    # перед запуском.
+    max_queries: 2200
+    window_hours: 24
+    # Доля бюджета, которую планировщик никогда не тратит (запас на ручные
+    # проверки и ошибки учёта).
+    reserve_fraction: 0.15
+  token:
+    file: data/threads/token.json
+    # Первичная загрузка: THREADS_ACCESS_TOKEN (+ THREADS_TOKEN_EXPIRES_AT,
+    # ISO-8601) из .env копируется в file при первом запуске.
+    env_var: THREADS_ACCESS_TOKEN
+    expires_at_env_var: THREADS_TOKEN_EXPIRES_AT
+    refresh_when_days_left: 10
+    warn_when_days_left: 7
+
+storage:
+  db_file: data/threads_monitor.db
+  # Отпечатки уже обработанных публикаций (HMAC id + SimHash текста) живут
+  # не дольше этого срока — только для дедупликации.
+  dedup_retention_days: 30
+  # Соль HMAC для отпечатков: THREADS_DEDUP_SALT или файл (создаётся сам).
+  dedup_salt_env_var: THREADS_DEDUP_SALT
+  dedup_salt_file: data/threads/dedup_salt
+  # Порог Хэмминга для SimHash (почти-дубликаты: репосты с мелкой правкой).
+  near_duplicate_max_distance: 3
+  # Добровольные заявки клиентов хранятся не дольше этого срока.
+  intake_retention_days: 90
+
+scheduler:
+  tick_seconds: 30
+  timezone: Asia/Tbilisi
+
+ai:
+  # Этап 2 (смысловая классификация неоднозначных случаев). Выключен: включение
+  # = платные запросы OpenAI, только после согласования.
+  enabled: false
+  provider: openai
+  model: gpt-5-mini
+  # Ключ — тот же OPENAI_API_KEY, что уже используют lead_ai/ocr.
+  api_key_env_var: OPENAI_API_KEY
+  max_calls_per_day: 300
+  max_input_chars: 400
+  timeout_seconds: 15
+  # Цены для учёта расходов (USD за 1 млн токенов). Сверить с прайсом
+  # провайдера перед включением.
+  price_per_1m_input_usd: 0.25
+  price_per_1m_output_usd: 2.00
+  # Случаи этапа 1 с уверенностью ниже этой отправляются на этап 2.
+  confidence_cutoff: 70
+
+notifications:
+  # bot_api — Telegram Bot API (токен из env), log — только в лог (локально).
+  transport: log
+  bot_token_env_var: THREADS_NOTIFY_BOT_TOKEN
+  # Белый список: уведомления уходят только этим numeric Telegram user_id
+  # (и только если id указан в получателях направления).
+  allowed_recipient_ids:
+    - 5712994689
+    - 410811386
+
+admin_panel:
+  # Раздел в reader/inviter_admin_bot (кнопка с title направления).
+  enabled: true
+
+geo_file: config/threads/geo.yaml
+
+directions:
+  - id: medicine_tbilisi
+    title: "💊 Медицина | Тбилиси"
+    enabled: true
+    # demand_analytics — только обезличенная статистика: без авторов, ссылок,
+    # текстов; без карточек людей, без рассылок/ответов/инвайтов.
+    mode: demand_analytics
+    lexicon_file: config/threads/medicine_tbilisi.yaml
+    languages: [ru, ka, en]
+    geo:
+      target_place: tbilisi
+      target_country: georgia
+      # В основную статистику — только этот класс географии.
+      count_in_main_stats: [TBILISI_CONFIRMED]
+    relevance_threshold: 60
+    # Желаемая частота повторного опроса одного запроса. Фактическую задаёт
+    # планировщик по бюджету API (см. api.keyword_search_budget).
+    poll_interval_minutes: 10
+    # Доля общего бюджета API для направления (сумма по включённым ≤ 1).
+    budget_share: 1.0
+    search_type: RECENT
+    include_product_queries: true
+    queries:
+      ru:
+        - лекарства Тбилиси
+        - лекарство Тбилиси
+        - аптека Тбилиси
+        - препарат Тбилиси
+        - таблетки Тбилиси
+        - где купить лекарство
+        - где найти препарат
+        - нет в аптеках
+        - не могу найти лекарство
+        - нужны лекарства
+        - привезти лекарства
+        - доставка лекарств
+        - лекарства из России
+        - лекарства из Москвы
+        - заказать лекарства
+        - передать лекарства
+        - кто летит в Тбилиси
+        - кто едет в Тбилиси
+        - аптеки Тбилиси нет
+        - лекарства Грузия
+      ka:
+        - წამალი თბილისში
+        - აფთიაქი თბილისი
+        - სად ვიყიდო წამალი
+        - წამალს ვეძებ
+        - აფთიაქებში არ არის
+        - წამლის ჩამოტანა რუსეთიდან
+        - მედიკამენტი თბილისში
+      en:
+        - pharmacy Tbilisi
+        - medicine Tbilisi
+        - meds Tbilisi
+        - where to buy medicine Tbilisi
+        - can't find medication Tbilisi
+        - medicine delivery Tbilisi
+        - anyone flying to Tbilisi
+    notifications:
+      daily_report:
+        enabled: true
+        time: "09:00"
+        recipients: [410811386]
+      collector_alerts:
+        recipients: [410811386]
+
+  # ---- Ниже — направления-заготовки. ВЫКЛЮЧЕНЫ. Перед включением: свой
+  # lexicon_file, запросы, правила, порог, получатели, согласование. ----
+
+  - id: insurance_georgia
+    title: "🛡 Страховка | Грузия"
+    enabled: false
+    mode: demand_analytics
+    lexicon_file: null
+    languages: [ru, ka, en]
+    geo: {target_place: null, target_country: georgia, count_in_main_stats: [TBILISI_CONFIRMED, TBILISI_POSSIBLE]}
+    relevance_threshold: 60
+    poll_interval_minutes: 30
+    budget_share: 0.0
+    search_type: RECENT
+    include_product_queries: false
+    queries: {ru: [], ka: [], en: []}
+    notifications: {daily_report: {enabled: false, time: "09:00", recipients: []}, collector_alerts: {recipients: []}}
+
+  - id: insurance_armenia
+    title: "🛡 Страховка | Армения"
+    enabled: false
+    mode: demand_analytics
+    lexicon_file: null
+    languages: [ru, en]
+    geo: {target_place: null, target_country: armenia, count_in_main_stats: []}
+    relevance_threshold: 60
+    poll_interval_minutes: 30
+    budget_share: 0.0
+    search_type: RECENT
+    include_product_queries: false
+    queries: {ru: [], en: []}
+    notifications: {daily_report: {enabled: false, time: "09:00", recipients: []}, collector_alerts: {recipients: []}}
+
+  - id: insurance_turkey
+    title: "🛡 Страховка | Турция"
+    enabled: false
+    mode: demand_analytics
+    lexicon_file: null
+    languages: [ru, en]
+    geo: {target_place: null, target_country: turkey, count_in_main_stats: []}
+    relevance_threshold: 60
+    poll_interval_minutes: 30
+    budget_share: 0.0
+    search_type: RECENT
+    include_product_queries: false
+    queries: {ru: [], en: []}
+    notifications: {daily_report: {enabled: false, time: "09:00", recipients: []}, collector_alerts: {recipients: []}}
+
+  - id: real_estate_tbilisi
+    title: "🏠 Недвижимость | Тбилиси"
+    enabled: false
+    mode: demand_analytics
+    lexicon_file: null
+    languages: [ru, ka, en]
+    geo: {target_place: tbilisi, target_country: georgia, count_in_main_stats: [TBILISI_CONFIRMED]}
+    relevance_threshold: 60
+    poll_interval_minutes: 30
+    budget_share: 0.0
+    search_type: RECENT
+    include_product_queries: false
+    queries: {ru: [], ka: [], en: []}
+    notifications: {daily_report: {enabled: false, time: "09:00", recipients: []}, collector_alerts: {recipients: []}}
+
+  - id: esim_travel
+    title: "📶 eSIM | Путешествия"
+    enabled: false
+    mode: demand_analytics
+    lexicon_file: null
+    languages: [ru, en]
+    geo: {target_place: null, target_country: null, count_in_main_stats: []}
+    relevance_threshold: 60
+    poll_interval_minutes: 30
+    budget_share: 0.0
+    search_type: RECENT
+    include_product_queries: false
+    queries: {ru: [], en: []}
+    notifications: {daily_report: {enabled: false, time: "09:00", recipients: []}, collector_alerts: {recipients: []}}
+
+  - id: delivery_from_russia
+    title: "📦 Доставка из России"
+    enabled: false
+    mode: demand_analytics
+    lexicon_file: null
+    languages: [ru]
+    geo: {target_place: tbilisi, target_country: georgia, count_in_main_stats: [TBILISI_CONFIRMED]}
+    relevance_threshold: 60
+    poll_interval_minutes: 30
+    budget_share: 0.0
+    search_type: RECENT
+    include_product_queries: false
+    queries: {ru: []}
+    notifications: {daily_report: {enabled: false, time: "09:00", recipients: []}, collector_alerts: {recipients: []}}

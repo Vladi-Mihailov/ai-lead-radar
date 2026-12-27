@@ -1,0 +1,289 @@
+"""Двухэтапная классификация публикации направления.
+
+Этап 1 (бесплатно, локально): нормализация, препараты/тематика, минус-слова,
+шаблоны намерений, география → категория + уверенность.
+Этап 2 (опционально, AI): только для неоднозначных случаев (уверенность
+ниже ai.confidence_cutoff), только обезличенный фрагмент
+(anonymize.scrub_for_ai). География всегда из этапа 1.
+
+Результат — ClassificationResult; to_dict() даёт структуру из ТЗ:
+{"category", "relevance_score", "city", "geo_confidence", "products",
+ "language", "demand_type"} + служебные поля (geo, stage, counted...).
+
+Текст публикации живёт только в памяти этого вызова — в результат он не
+попадает.
+"""
+
+import logging
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass, field, replace
+
+from reader.threads_monitor.anonymize import scrub_for_ai
+from reader.threads_monitor.geo import GEO_OTHER, GeoClassifier, GeoResult
+from reader.threads_monitor.lexicon import Lexicon
+from reader.threads_monitor.normalize import (
+    detect_language,
+    is_question,
+    normalize_text,
+    tokenize,
+)
+
+logger = logging.getLogger(__name__)
+
+IRRELEVANT = "IRRELEVANT"
+UNCERTAIN = "UNCERTAIN"
+SELLER_AD = "SELLER_AD"
+
+_CAPITALIZED_RE = re.compile(r"\b([A-ZА-ЯЁ][\w-]{3,})")
+_LATIN_WORD_RE = re.compile(r"^[a-z][a-z-]{3,}$")
+_STRONG_SLOTS = frozenset({
+    "купить", "найти", "достать", "заказать", "привезти", "передать", "продается",
+    "продаются", "продают", "продает", "buy", "find", "order", "препарат", "лекарство",
+    "лекарства", "таблетки", "капли", "уколы", "ампулы", "мазь", "сироп", "medicine",
+    "medication", "drug", "pills", "წამალი", "პრეპარატი",
+})
+
+
+@dataclass(frozen=True)
+class ClassificationResult:
+    category: str
+    relevance_score: int
+    city: str | None
+    geo_confidence: int
+    products: tuple[str, ...]
+    language: str
+    demand_type: str | None
+    geo: str
+    stage: str = "rules"              # rules | ai
+    confidence: int = 0               # уверенность этапа 1 (0–100)
+    counted: bool = False             # входит в основную статистику спроса
+    unknown_terms: tuple[str, ...] = ()
+    ai_cost_usd: float = 0.0
+    scores: dict = field(default_factory=dict, compare=False)
+
+    @property
+    def is_demand(self) -> bool:
+        return self.demand_type is not None
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data["products"] = list(self.products)
+        data["unknown_terms"] = list(self.unknown_terms)
+        data.pop("scores", None)
+        return data
+
+
+@dataclass(frozen=True)
+class AiVerdict:
+    category: str
+    relevance_score: int
+    products: tuple[str, ...]
+    cost_usd: float = 0.0
+
+
+AiClassifyFn = Callable[[str, dict], Awaitable[AiVerdict | None]]
+
+
+class DemandClassifier:
+    def __init__(
+        self,
+        lexicon: Lexicon,
+        geo: GeoClassifier,
+        *,
+        relevance_threshold: int = 60,
+        count_geo: tuple[str, ...] = ("TBILISI_CONFIRMED",),
+        ai_classify: AiClassifyFn | None = None,
+        ai_confidence_cutoff: int = 70,
+        ai_max_chars: int = 400,
+    ):
+        self._lex = lexicon
+        self._geo = geo
+        self._threshold = relevance_threshold
+        self._count_geo = tuple(count_geo)
+        self._ai = ai_classify
+        self._ai_cutoff = ai_confidence_cutoff
+        self._ai_max_chars = ai_max_chars
+        self._negative = [
+            re.compile(r"(?<!\w)" + re.escape(kw)) for kw in lexicon.negative_keywords
+        ]
+
+    # ---------------- этап 1 ----------------
+
+    def _intent_scores(self, norm: str, question: bool) -> dict[str, int]:
+        scores: dict[str, int] = {}
+        for pattern in self._lex.intents:
+            if pattern.not_question and question:
+                continue
+            if pattern.only_question and not question:
+                continue
+            if pattern.regex.search(norm):
+                scores[pattern.category] = scores.get(pattern.category, 0) + pattern.weight
+        return scores
+
+    def _products(self, tokens: list[str]) -> list[str]:
+        found: list[str] = []
+        for token in tokens:
+            canonical = self._lex.match_token(token)
+            if canonical and canonical not in found:
+                found.append(canonical)
+        return found
+
+    def _unknown_terms(self, text: str, norm_tokens: list[str], geo_skip: set[str]) -> list[str]:
+        """Кандидаты в новые препараты — см. config unknown_terms."""
+        capitalized = {normalize_text(m.group(1)) for m in _CAPITALIZED_RE.finditer(text)}
+        script_cyr = sum(1 for t in norm_tokens if re.search(r"[а-я]", t))
+        out: list[str] = []
+        for i, token in enumerate(norm_tokens[:-1]):
+            if token not in self._lex.slot_words:
+                continue
+            strong = token in _STRONG_SLOTS
+            for candidate in norm_tokens[i + 1:i + 3]:
+                if candidate in self._lex.stopwords or candidate in geo_skip:
+                    continue
+                if candidate in self._lex.slot_words or len(candidate) < self._lex.unknown_min_length:
+                    continue
+                if not candidate.isalpha() or self._lex.is_topic_token(candidate):
+                    continue
+                if self._lex.match_token(candidate):
+                    break
+                latin_in_cyr = bool(_LATIN_WORD_RE.match(candidate)) and script_cyr >= 2
+                if strong or candidate in capitalized or latin_in_cyr:
+                    if candidate not in out:
+                        out.append(candidate)
+                break
+        return out[:3]
+
+    def classify_rules(self, text: str) -> ClassificationResult:
+        norm = normalize_text(text)
+        tokens = tokenize(norm)
+        language = detect_language(text)
+        geo: GeoResult = self._geo.classify(norm, normalized=True)
+        question = is_question(norm, self._lex.question_markers)
+        products = self._products(tokens)
+        topic = any(self._lex.is_topic_token(t) for t in tokens)
+        scores = self._intent_scores(norm, question)
+
+        def result(category: str, relevance: int, confidence: int, *, demand_type=None, unknown=()) -> ClassificationResult:
+            counted = bool(
+                demand_type is not None and geo.geo in self._count_geo and relevance >= self._threshold
+            )
+            return ClassificationResult(
+                category=category, relevance_score=max(0, min(100, relevance)),
+                city=geo.city, geo_confidence=geo.confidence, products=tuple(products),
+                language=language, demand_type=demand_type, geo=geo.geo, stage="rules",
+                confidence=max(0, min(100, confidence)), counted=counted,
+                unknown_terms=tuple(unknown), scores=dict(scores),
+            )
+
+        if any(p.search(norm) for p in self._negative):
+            return result(IRRELEVANT, 0, 90)
+
+        demand_order = list(self._lex.demand_categories)
+        demand_any = max((scores.get(c, 0) for c in demand_order), default=0)
+        geo_tokens = self._geo.place_tokens(tokens)
+        if not products and not topic:
+            # Без препарата и тематики: медицинское обсуждение по явным
+            # маркерам (дозировка, эндокринолог) или неизвестное название в
+            # явном запросе (UNCERTAIN → этап 2); иначе — нерелевантно.
+            if scores.get("MEDICAL_DISCUSSION", 0) >= 3:
+                return result("MEDICAL_DISCUSSION", 15, 60)
+            if scores.get("NEWS", 0) >= 3 and scores.get("MEDICAL_DISCUSSION", 0):
+                return result("NEWS", 10, 55)
+            if demand_any >= 3:
+                unknown = self._unknown_terms(text, tokens, geo_tokens)
+                if unknown:
+                    return result(UNCERTAIN, 25, 30, unknown=unknown)
+            return result(IRRELEVANT, 0, 85 if not scores else 70)
+        if not products and not any(scores.values()):
+            # Одно тематическое слово («аптека на углу закрыта») — не спрос.
+            return result(IRRELEVANT, 5, 70)
+
+        demand_best, demand_score = None, 0
+        for category in demand_order:
+            value = scores.get(category, 0)
+            if value > demand_score:
+                demand_best, demand_score = category, value
+        seller = scores.get(SELLER_AD, 0)
+        other_best, other_score = None, 0
+        for category in self._lex.other_categories:
+            if category == SELLER_AD:
+                continue
+            value = scores.get(category, 0)
+            if value > other_score:
+                other_best, other_score = category, value
+
+        # Реклама: сильные признаки продавца и они не слабее признаков запроса.
+        if seller >= 3 and seller >= demand_score:
+            return result(SELLER_AD, 15, 85 if seller >= 5 or not demand_score else 60)
+        if seller >= 2 and demand_score == 0 and not question:
+            return result(SELLER_AD, 10, 60)
+
+        is_demand = demand_score >= 3 or (demand_score >= 2 and demand_score > other_score and other_score < 3)
+        if is_demand and demand_best is not None:
+            relevance = 55 + min(demand_score, 6) * 5
+            relevance += 15 if products else 8
+            relevance += 5 if question else 0
+            relevance -= 10 if seller else 0
+            relevance -= 10 if other_score >= 3 else 0
+            confidence = 90 if demand_score >= 3 else 65
+            if seller or other_score >= 3:
+                confidence -= 25
+            if not products and not question and demand_score < 4:
+                confidence -= 10
+            unknown = self._unknown_terms(text, tokens, geo_tokens)
+            return result(
+                demand_best, relevance, confidence,
+                demand_type=self._lex.demand_categories[demand_best], unknown=unknown,
+            )
+
+        if other_best is not None and other_score >= 2:
+            return result(other_best, 20, 80 if other_score >= 3 else 60)
+        if seller:
+            return result(SELLER_AD, 10, 45)
+        # Есть препарат/тематика, но намерение не распознано.
+        return result(UNCERTAIN, 30 if products else 20, 30 if demand_score else 35)
+
+    # ---------------- этап 2 ----------------
+
+    def needs_ai(self, r: ClassificationResult) -> bool:
+        if self._ai is None:
+            return False
+        if r.category == IRRELEVANT or r.geo == GEO_OTHER:
+            return False
+        return r.confidence < self._ai_cutoff
+
+    async def classify(self, text: str) -> ClassificationResult:
+        r = self.classify_rules(text)
+        if not self.needs_ai(r):
+            return r
+        snippet = scrub_for_ai(text, max_chars=self._ai_max_chars)
+        hints = {"rules_category": r.category, "products": list(r.products), "geo": r.geo}
+        try:
+            verdict = await self._ai(snippet, hints)
+        except Exception:
+            logger.warning("threads: этап 2 недоступен, остаётся результат правил", exc_info=False)
+            return r
+        if verdict is None:
+            return r
+        return self.merge_ai(r, verdict)
+
+    def merge_ai(self, r: ClassificationResult, verdict: AiVerdict) -> ClassificationResult:
+        products = list(r.products)
+        unknown = list(r.unknown_terms)
+        for name in verdict.products:
+            norm = normalize_text(name)
+            canonical = self._lex.match_token(norm) if " " not in norm else None
+            if canonical:
+                if canonical not in products:
+                    products.append(canonical)
+            elif norm and norm not in unknown and len(norm) >= self._lex.unknown_min_length:
+                unknown.append(norm)
+        demand_type = self._lex.demand_categories.get(verdict.category)
+        relevance = max(0, min(100, int(verdict.relevance_score)))
+        counted = bool(demand_type and r.geo in self._count_geo and relevance >= self._threshold)
+        return replace(
+            r, category=verdict.category, relevance_score=relevance, demand_type=demand_type,
+            products=tuple(products), unknown_terms=tuple(unknown[:3]), stage="ai",
+            counted=counted, ai_cost_usd=verdict.cost_usd,
+        )

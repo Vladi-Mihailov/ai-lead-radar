@@ -19,3 +19,6 @@ data/output/lead_pool/
 # GEORGIA_COLLECTOR_DB_PATH (см. .env.collector.example).
 georgia_collector_state.db*
 .env.collector
+
+# Threads-монитор (reader/threads_monitor): токен, соль дедупликации — секреты.
+data/threads/
