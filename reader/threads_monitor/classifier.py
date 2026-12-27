@@ -36,6 +36,21 @@ UNCERTAIN = "UNCERTAIN"
 SELLER_AD = "SELLER_AD"
 
 _CAPITALIZED_RE = re.compile(r"\b([A-ZА-ЯЁ][\w-]{3,})")
+_SENTENCE_START_RE = re.compile(r"(?:^|[.!?\n]|[\u2600-\u27bf\U0001F300-\U0001FAFF])\s*[\"«(]*$")
+
+
+def _mid_sentence_capitalized(text: str) -> set[str]:
+    """Кириллические слова с заглавной не в начале предложения
+    («где купить Трулисити»): первое слово предложения заглавное всегда."""
+    out = set()
+    for m in _CAPITALIZED_RE.finditer(text):
+        word = m.group(1)
+        if not re.match(r"[А-ЯЁ]", word):
+            continue
+        if _SENTENCE_START_RE.search(text[: m.start()]):
+            continue
+        out.add(normalize_text(word))
+    return out
 _LATIN_WORD_RE = re.compile(r"^[a-z][a-z-]{3,}$")
 _STRONG_SLOTS = frozenset({
     "купить", "найти", "достать", "заказать", "привезти", "передать", "продается",
@@ -129,11 +144,38 @@ class DemandClassifier:
                 found.append(canonical)
         return found
 
-    def _unknown_terms(self, text: str, norm_tokens: list[str], geo_skip: set[str]) -> list[str]:
-        """Кандидаты в новые препараты — см. config unknown_terms."""
-        capitalized = {normalize_text(m.group(1)) for m in _CAPITALIZED_RE.finditer(text)}
+    def _candidate_ok(self, candidate: str, geo_skip: set[str]) -> bool:
+        return (
+            candidate not in self._lex.stopwords
+            and candidate not in geo_skip
+            and candidate not in self._lex.slot_words
+            and len(candidate) >= self._lex.unknown_min_length
+            and candidate.isalpha()
+            and not self._lex.is_topic_token(candidate)
+            and self._lex.match_token(candidate) is None
+        )
+
+    def _unknown_terms(
+        self, text: str, norm_tokens: list[str], geo_skip: set[str], *, has_known: bool = False,
+    ) -> list[str]:
+        """Кандидаты в новые препараты — см. config unknown_terms.
+
+        1) слово сразу после «слота» (купить X, препарат X, ищу X);
+        2) если известных препаратов в публикации нет — ещё и слово с
+           заглавной буквы не в начале предложения или латинское слово в
+           кириллическом тексте («Саксенда есть у кого?» — заглавная в
+           начале тоже, если это не служебное слово из стоп-списка).
+        В статистику термин попадает только после min_occurrences
+        независимых публикаций и проверки администратором."""
+        capitalized = _mid_sentence_capitalized(text)
         script_cyr = sum(1 for t in norm_tokens if re.search(r"[а-я]", t))
         out: list[str] = []
+        if not has_known:
+            for token in norm_tokens:
+                latin_in_cyr = bool(_LATIN_WORD_RE.match(token)) and script_cyr >= 2
+                if (token in capitalized or latin_in_cyr) and self._candidate_ok(token, geo_skip):
+                    if token not in out:
+                        out.append(token)
         for i, token in enumerate(norm_tokens[:-1]):
             if token not in self._lex.slot_words:
                 continue
@@ -216,7 +258,7 @@ class DemandClassifier:
         # Реклама: сильные признаки продавца и они не слабее признаков запроса.
         if seller >= 3 and seller >= demand_score:
             return result(SELLER_AD, 15, 85 if seller >= 5 or not demand_score else 60)
-        if seller >= 2 and demand_score == 0 and not question:
+        if seller >= 2 and demand_score == 0 and not question and seller > other_score:
             return result(SELLER_AD, 10, 60)
 
         is_demand = demand_score >= 3 or (demand_score >= 2 and demand_score > other_score and other_score < 3)
@@ -231,7 +273,7 @@ class DemandClassifier:
                 confidence -= 25
             if not products and not question and demand_score < 4:
                 confidence -= 10
-            unknown = self._unknown_terms(text, tokens, geo_tokens)
+            unknown = self._unknown_terms(text, tokens, geo_tokens, has_known=bool(products))
             return result(
                 demand_best, relevance, confidence,
                 demand_type=self._lex.demand_categories[demand_best], unknown=unknown,
