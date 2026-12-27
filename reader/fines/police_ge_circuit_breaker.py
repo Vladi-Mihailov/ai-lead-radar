@@ -18,7 +18,19 @@ Check Now продолжали это делать для СОТЕН задач 
   "на пробу" (allow_request() снова True); если он успешен — CLOSED,
   cooldown сбрасывается на initial; если он тоже проваливается как
   transport failure — снова OPEN, cooldown удваивается (капается на
-  max_cooldown)."""
+  max_cooldown).
+
+Инцидент 2026-12-23 19:55 UTC (REDNET-коллектор): GeorgiaCollectorJob.run()
+проверял доступность через PoliceGeSession.is_available(), который вызывал
+allow_request() и ЗАБИРАЛ единственный пробный билет; затем сам запрос
+search_by_plate() снова вызывал allow_request(), получал False и бросал
+PoliceGeUnavailableError без HTTP-запроса — record_success/record_transport_
+failure не вызывался никогда, и breaker оставался закрытым для всех до
+перезапуска процесса (24.12 все циклы "circuit breaker open — skipping").
+Поэтому:
+- would_allow() — проверка БЕЗ выдачи билета (для is_available()/гейтов);
+- у пробного билета есть срок (probe_lease): если за это время результат не
+  записан, билет считается потерянным и выдаётся новый."""
 
 from __future__ import annotations
 
@@ -35,15 +47,18 @@ class PoliceGeCircuitBreaker:
         failure_threshold: int = 3,
         initial_cooldown: timedelta = timedelta(minutes=15),
         max_cooldown: timedelta = timedelta(minutes=60),
+        probe_lease: timedelta = timedelta(minutes=5),
     ):
         self._failure_threshold = failure_threshold
         self._initial_cooldown = initial_cooldown
         self._max_cooldown = max_cooldown
+        self._probe_lease = probe_lease
 
         self._consecutive_failures = 0
         self._current_cooldown = initial_cooldown
         self._opened_until: datetime | None = None
         self._half_open_probe_issued = False
+        self._half_open_probe_issued_at: datetime | None = None
         self._last_success_at: datetime | None = None
 
     def allow_request(self, *, now: datetime | None = None) -> bool:
@@ -62,15 +77,38 @@ class PoliceGeCircuitBreaker:
             return False
 
         if self._half_open_probe_issued:
-            # Пробный запрос уже выдан кому-то другому и ещё не завершился
-            # (см. докстрок класса про допустимую небольшую "гонку" —
-            # сознательно не используем lock/mutex ради простоты, см.
-            # финальный отчёт).
-            return False
+            if not self._probe_lease_expired(current_time):
+                # Пробный запрос уже выдан кому-то другому и ещё не завершился
+                # (см. докстрок класса про допустимую небольшую "гонку" —
+                # сознательно не используем lock/mutex ради простоты, см.
+                # финальный отчёт).
+                return False
+            # Билет выдан, но результат так и не записан (инцидент
+            # 2026-12-23, см. докстрок класса) — считаем его потерянным.
+            logger.warning(
+                "police_ge circuit half-open probe lease expired (no result since %s) — issuing a new probe",
+                self._half_open_probe_issued_at.isoformat() if self._half_open_probe_issued_at else "-",
+            )
 
         self._half_open_probe_issued = True
+        self._half_open_probe_issued_at = current_time
         logger.info("police_ge circuit half-open probe")
         return True
+
+    def would_allow(self, *, now: datetime | None = None) -> bool:
+        """То же решение, что и allow_request(), но БЕЗ выдачи пробного
+        билета — для проверок "стоит ли вообще начинать" (is_available(),
+        гейты scheduled-джобов). Билет забирает только реальный запрос."""
+        if self._opened_until is None:
+            return True
+        current_time = now if now is not None else datetime.now(timezone.utc)
+        if current_time < self._opened_until:
+            return False
+        return not self._half_open_probe_issued or self._probe_lease_expired(current_time)
+
+    def _probe_lease_expired(self, current_time: datetime) -> bool:
+        issued_at = self._half_open_probe_issued_at
+        return issued_at is None or current_time - issued_at >= self._probe_lease
 
     def record_success(self, *, now: datetime | None = None) -> None:
         """Реальный HTTP round-trip до police.ge завершился успешно (ЛЮБОЙ
@@ -82,6 +120,7 @@ class PoliceGeCircuitBreaker:
         self._current_cooldown = self._initial_cooldown
         self._opened_until = None
         self._half_open_probe_issued = False
+        self._half_open_probe_issued_at = None
         self._last_success_at = now if now is not None else datetime.now(timezone.utc)
         if was_open:
             logger.info("police_ge circuit recovered")
@@ -95,6 +134,7 @@ class PoliceGeCircuitBreaker:
         current_time = now if now is not None else datetime.now(timezone.utc)
         was_half_open_probe = self._half_open_probe_issued
         self._half_open_probe_issued = False
+        self._half_open_probe_issued_at = None
         self._consecutive_failures += 1
 
         if self._consecutive_failures < self._failure_threshold:

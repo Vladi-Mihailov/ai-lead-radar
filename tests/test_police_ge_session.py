@@ -534,3 +534,33 @@ async def test_with_timeout_shares_the_same_circuit_breaker():
         await short_session.search_by_plate("O127PX62")
 
     assert log.calls == []  # rejected before any HTTP call, via the SHARED breaker
+
+
+async def test_is_available_does_not_consume_half_open_probe_incident_2026_12_23():
+    """Прод-инцидент 2026-12-23 19:55 UTC (REDNET-коллектор): is_available()
+    забирал пробный билет, и следующий search_by_plate() падал с
+    PoliceGeUnavailableError без единого HTTP-запроса — навсегда.
+    Теперь после истечения cooldown гейт + запрос реально доходят до police.ge
+    и закрывают breaker."""
+    from datetime import datetime, timedelta, timezone
+
+    breaker = PoliceGeCircuitBreaker(failure_threshold=3, initial_cooldown=timedelta(minutes=15))
+    past = datetime.now(timezone.utc) - timedelta(hours=1)
+    for _ in range(3):
+        breaker.record_transport_failure(now=past)
+    assert breaker.is_open is True
+
+    log = _CallLog()
+    session = _make_session(
+        pages=[_page_html("token-1")],
+        posts=[_json_response({"success": True, "data": {"count": 0, "results": []}})],
+        log=log, circuit_breaker=breaker,
+    )
+
+    assert session.is_available() is True
+    assert session.is_available() is True
+    result = await session.search_by_plate("AA001AA")
+
+    assert result == {"success": True, "data": {"count": 0, "results": []}}
+    assert [c["method"] for c in log.calls] == ["GET", "POST"]
+    assert breaker.is_open is False
