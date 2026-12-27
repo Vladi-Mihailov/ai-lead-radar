@@ -120,7 +120,7 @@ ocr:
   # в этом чате.
   allowed_user_ids:
     - 410811386
-  vision_model: gpt-5-mini
+  vision_model: gpt-5.4-mini
   # Сколько секунд без новых сообщений той же альбомной группы ждать, прежде
   # чем считать альбом (несколько фото одной командой) собранным целиком.
   album_debounce_seconds: 1.5
@@ -174,7 +174,7 @@ lead_ai:
   # оригинальный лид этому получателю не придёт вовсе (AI follow-up — это
   # ДОПОЛНЕНИЕ к обычной пересылке, не замена).
   recipient: "@alena_ogi"
-  model: gpt-5-mini
+  model: gpt-5.4-mini
 
 # Публичный клиентский бот @GEShtrafbot (reader/public_bot/, отдельный
 # процесс от main.py — см. deploy/ai-lead-radar-geshtrafbot.service).

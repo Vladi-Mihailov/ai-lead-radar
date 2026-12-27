@@ -54,7 +54,7 @@ def test_dm_outreach_defaults_without_config_section(tmp_path, monkeypatch):
     assert dm == DmOutreachSettings()
     assert (dm.model, dm.context_wait_seconds, dm.recent_message_retention_hours, dm.fresh_context_hours,
             dm.max_context_messages, dm.max_evidence_messages, dm.draft_processor_interval_seconds,
-            dm.drafting_recovery_seconds) == ("gpt-5-mini", 180, 48, 3, 5, 15, 30, 600)
+            dm.drafting_recovery_seconds) == ("gpt-5.4-mini", 180, 48, 3, 5, 15, 30, 600)
 
 
 def test_dm_outreach_section_parsed(tmp_path, monkeypatch):

@@ -157,7 +157,7 @@ def test_load_settings_parses_fine_monitor_section(tmp_path, monkeypatch):
     # Перевод грузинского place/violation_description (см. reader/fines/
     # translation.py) — default модель, ключ отдельно не хранится
     # (settings.ocr.openai_api_key, тот же общий OPENAI_API_KEY).
-    assert settings.fine_monitor.translation_model == "gpt-5-mini"
+    assert settings.fine_monitor.translation_model == "gpt-5.4-mini"
 
 
 def test_load_settings_parses_explicit_translation_model(tmp_path, monkeypatch):
@@ -726,7 +726,7 @@ def test_load_settings_defaults_ocr_section(tmp_path, monkeypatch):
     assert settings.ocr.openai_api_key is None
     assert settings.ocr.service_chat_id is None
     assert settings.ocr.allowed_user_ids == []
-    assert settings.ocr.vision_model == "gpt-5-mini"
+    assert settings.ocr.vision_model == "gpt-5.4-mini"
     assert settings.ocr.album_debounce_seconds == 1.5
 
 
@@ -1039,7 +1039,7 @@ def test_load_settings_defaults_lead_ai_section(tmp_path, monkeypatch):
 
     assert settings.lead_ai.enabled is False
     assert settings.lead_ai.recipient is None
-    assert settings.lead_ai.model == "gpt-5-mini"
+    assert settings.lead_ai.model == "gpt-5.4-mini"
 
 
 def test_load_settings_parses_explicit_lead_ai_section(tmp_path, monkeypatch):
