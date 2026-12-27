@@ -210,7 +210,7 @@ class ThreadsPanelService:
 
     def _token_text(self, now: datetime) -> str:
         # Ни одного символа токена в Telegram: только срок.
-        record = self._tokens.load(now)
+        record = self._tokens.load(now, bootstrap=False)
         if record is None:
             return "не настроен"
         if record.expired(now):

@@ -93,13 +93,15 @@ async def _ingest(runtime, posts, now=NOW):
 
 # ---------------- конфигурация ----------------
 
-@pytest.mark.parametrize("field", ["username", "permalink", "owner", "shortcode"])
+@pytest.mark.parametrize(
+    "field", ["username", "permalink", "owner", "shortcode", "owner{username}", "quoted_post", "Username"],
+)
 def test_config_forbids_author_and_link_fields(tmp_path, field):
     raw = CONFIG.read_text(encoding="utf-8")
     original = "fields: [id, text, timestamp, media_type]"
     assert original in raw
     bad = tmp_path / "threads.yaml"
-    bad.write_text(raw.replace(original, f"fields: [id, text, timestamp, media_type, {field}]"), encoding="utf-8")
+    bad.write_text(raw.replace(original, f'fields: [id, text, timestamp, media_type, "{field}"]'), encoding="utf-8")
     with pytest.raises(ThreadsConfigError):
         load_threads_config(bad, root=PROJECT_ROOT)
 
@@ -346,7 +348,9 @@ class _FakeClient:
         return SearchResult(posts=list(self.posts), pages=1, http_calls=1)
 
 
-def _collector(runtime, client, notifier, now=NOW):
+def _collector(runtime, client, notifier, now=NOW, *, with_token=True):
+    if with_token and runtime.tokens.load(now) is None:
+        runtime.tokens.save(TokenRecord("TESTTOKEN-1234567890", now - timedelta(days=1), now + timedelta(days=50)))
     return ThreadsCollectorJob(
         runtime.cfg, runtime.repo, runtime.planner, runtime.specs, runtime.processors, client,
         runtime.tokens, notifier, clock=lambda: now,
@@ -525,3 +529,176 @@ def test_oauth_read_code_from_redirect_url_and_state_check(tmp_path):
         read_code(f, expected_state="other")
     f.write_text("AQB999#_\n", encoding="utf-8")
     assert read_code(f, expected_state="good") == "AQB999"
+
+
+# ---------------- регрессии по независимому ревью ----------------
+
+def test_config_rejects_direction_ids_unsafe_for_callbacks(tmp_path):
+    raw = CONFIG.read_text(encoding="utf-8")
+    bad = tmp_path / "threads.yaml"
+    bad.write_text(raw.replace("id: medicine_tbilisi", "id: Medicine_Tbilisi", 1), encoding="utf-8")
+    with pytest.raises(ThreadsConfigError):
+        load_threads_config(bad, root=PROJECT_ROOT)
+
+
+async def test_names_and_diagnoses_never_stored_as_new_terms(runtime):
+    posts = [
+        ThreadsPost(id="n1", text="Где купить лекарство в Тбилиси? Посоветовала Тамара, пишите Нино", timestamp=NOW),
+        ThreadsPost(id="n2", text="Где в Тбилиси купить таблетки Иванову Сергею? Срочно", timestamp=NOW),
+        ThreadsPost(id="n3", text="Где найти лекарство в Тбилиси для мамы, у неё Гипотиреоз", timestamp=NOW),
+        ThreadsPost(id="n4", text="Меня зовут Тамара, где купить в Тбилиси препарат? Все аптеки обошла", timestamp=NOW),
+    ]
+    await _ingest(runtime, posts)
+    dump = runtime.repo.dump_all_text().casefold()
+    for word in ("тамара", "нино", "иванов", "сергею", "гипотиреоз"):
+        assert word not in dump
+    # кандидаты из одной публикации хранятся только хешем
+    stored = runtime.repo._conn.execute("SELECT term FROM thr_unknown_terms WHERE term IS NOT NULL").fetchall()
+    assert stored == []
+
+
+def test_diagnosis_is_not_an_unknown_term_candidate(cfg):
+    from reader.threads_monitor.factory import build_classifier
+    classifier = build_classifier(cfg, cfg.direction("medicine_tbilisi"))
+    for text in (
+        "Где найти лекарство в Тбилиси для мамы, у неё Гипотиреоз",
+        "Нужно лекарство, шизофрения, Тбилиси, где купить?",
+        "Меня зовут Нино, где купить в Тбилиси Креон?",
+    ):
+        terms = classifier.classify_rules(text).unknown_terms
+        assert not {"гипотиреоз", "шизофрения", "нино"} & set(terms), (text, terms)
+
+
+async def test_unknown_term_revealed_only_after_threshold_and_forgotten_on_reject(runtime):
+    texts = [
+        "Где в Тбилиси купить Трулисити? Обзвонила аптеки",
+        "Где в Тбилиси найти препарат Трулисити? Нигде нет",
+        "Нужен препарат Трулисити в Тбилиси, где купить?",
+    ]
+    for i, text in enumerate(texts):
+        await _ingest(runtime, [ThreadsPost(id=f"t{i}", text=text, timestamp=NOW)])
+        shown = runtime.repo.unknown_terms("medicine_tbilisi", min_occurrences=1)
+        if i < 2:
+            assert shown == []
+    assert [t.term for t in runtime.repo.unknown_terms("medicine_tbilisi", min_occurrences=1)] == ["трулисити"]
+    runtime.repo.set_unknown_term_status("medicine_tbilisi", "трулисити", "rejected")
+    assert "трулисити" not in runtime.repo.dump_all_text()
+    await _ingest(runtime, [ThreadsPost(id="t9", text="Срочно нужен Трулисити, где в Тбилиси купить препарат?", timestamp=NOW)])
+    assert "трулисити" not in runtime.repo.dump_all_text()
+
+
+def test_purge_removes_stale_undecided_terms(runtime):
+    runtime.repo.add_unknown_terms("medicine_tbilisi", [("k1", "старое")], "2026-10-01", reveal_at=1)
+    runtime.repo.add_unknown_terms("medicine_tbilisi", [("k2", "свежее")], "2026-12-19", reveal_at=1)
+    removed = runtime.repo.purge(NOW, text_hash_window=timedelta(hours=72))
+    assert removed["unknown_terms"] == 1
+    assert [t.term for t in runtime.repo.unknown_terms("medicine_tbilisi", min_occurrences=1)] == ["свежее"]
+
+
+async def test_failed_record_does_not_lose_the_post(runtime, monkeypatch):
+    post = ThreadsPost(id="r1", text="Где в Тбилиси купить оземпик?", timestamp=NOW)
+    original = runtime.repo.record_event
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(runtime.repo, "record_event", broken)
+    with pytest.raises(RuntimeError):
+        await _ingest(runtime, [post])
+    monkeypatch.setattr(runtime.repo, "record_event", original)
+    stats = await _ingest(runtime, [post])
+    assert stats.processed == 1 and stats.duplicates == 0
+
+
+def test_token_bootstrap_requires_expiry(tmp_path, monkeypatch):
+    monkeypatch.setenv("THREADS_TEST_TOKEN", "ENVTOKEN-1234567890abcd")
+    monkeypatch.delenv("THREADS_TEST_EXPIRES", raising=False)
+    store = TokenStore(tmp_path / "t.json", env_var="THREADS_TEST_TOKEN", expires_env_var="THREADS_TEST_EXPIRES")
+    assert store.load(NOW) is None
+    assert not (tmp_path / "t.json").exists()
+
+
+def test_token_record_repr_hides_token():
+    record = TokenRecord("SECRET-TOKEN-1234567890", NOW, NOW + timedelta(days=1))
+    assert "SECRET" not in repr(record)
+
+
+async def test_collector_waits_for_token_then_starts_without_restart(runtime):
+    posts = [ThreadsPost(id="w1", text="Где в Тбилиси купить оземпик?", timestamp=NOW - timedelta(minutes=1))]
+    job = _collector(runtime, _FakeClient(posts=posts), LogNotifier(), with_token=False)
+    assert not await job.should_run(NOW)
+    runtime.tokens.save(TokenRecord("NEWTOKEN-1234567890", NOW, NOW + timedelta(days=60)))
+    assert await job.should_run(NOW)
+    await job.run()
+    assert job.last_stats.counted == 1
+
+
+async def test_token_warning_does_not_fake_collection_resumed(runtime):
+    notifier = LogNotifier()
+    runtime.tokens.save(TokenRecord("TOKEN-1234567890abcdef", NOW - timedelta(days=55), NOW + timedelta(days=5)))
+    token_job = ThreadsTokenJob(runtime.cfg, runtime.repo, runtime.tokens, None, notifier, clock=lambda: NOW)
+    posts = [ThreadsPost(id="a1", text="Где в Тбилиси купить оземпик?", timestamp=NOW - timedelta(minutes=1))]
+    collector = _collector(runtime, _FakeClient(posts=posts), notifier)
+    await token_job.run()
+    assert await collector.should_run(NOW)
+    await collector.run()
+    texts = [text for _, text in notifier.sent]
+    assert len(texts) == 1 and "истекает" in texts[0]
+    assert not any("возобновлён" in t for t in texts)
+
+
+async def test_rate_limit_pause_is_capped(runtime):
+    job = _collector(runtime, _FakeClient(exc=ThreadsRateLimited("x", retry_after=10 * 24 * 3600, status=429)), LogNotifier())
+    assert await job.should_run(NOW)
+    await job.run()
+    assert runtime.planner.paused_until() <= NOW + timedelta(hours=24)
+
+
+# ---------------- этап 2 (AI) без сети ----------------
+
+class _FakeResponses:
+    def __init__(self, parsed, usage):
+        self.calls = []
+        self._parsed = parsed
+        self._usage = usage
+
+    async def parse(self, **kwargs):
+        from types import SimpleNamespace
+        self.calls.append(kwargs)
+        return SimpleNamespace(output_parsed=self._parsed, usage=self._usage)
+
+
+async def test_ai_stage_minimal_reasoning_cost_and_daily_cap(runtime):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from reader.threads_monitor.ai_stage import AiDemandOutput, OpenAiDemandStage
+    ai_cfg = replace(runtime.cfg.ai, enabled=True, max_calls_per_day=2)
+    stage = OpenAiDemandStage(ai_cfg, "sk-test-not-used", runtime.repo, direction="medicine_tbilisi")
+    parsed = AiDemandOutput(category="AVAILABILITY_REQUEST", relevance_score=88, products=["Оземпик"])
+    fake = _FakeResponses(parsed, SimpleNamespace(input_tokens=800, output_tokens=80))
+    stage._client = SimpleNamespace(responses=fake)
+    verdict = await stage("Ищу оземпик [СОСТОЯНИЕ]", {"rules_category": "UNCERTAIN"})
+    assert verdict.category == "AVAILABILITY_REQUEST"
+    assert fake.calls[0]["reasoning"] == {"effort": "minimal"}
+    assert abs(verdict.cost_usd - (800 * 0.25 + 80 * 2.0) / 1_000_000) < 1e-12
+    await stage("x", {})
+    assert await stage("y", {}) is None  # дневной лимит 2
+    assert len(fake.calls) == 2
+
+
+async def test_classifier_sends_only_scrubbed_snippet_to_ai(cfg):
+    from reader.threads_monitor.classifier import AiVerdict
+    from reader.threads_monitor.factory import build_classifier
+    seen = []
+
+    async def fake_ai(snippet, hints):
+        seen.append(snippet)
+        return AiVerdict(category="AVAILABILITY_REQUEST", relevance_score=80, products=(), cost_usd=0.0)
+
+    classifier = build_classifier(cfg, cfg.direction("medicine_tbilisi"), ai_classify=fake_ai)
+    text = "Меня зовут Анна, у меня диабет, ищу Трулисити в Тбилиси, кто знает где есть? +995 555 12 34 56 @anna_tbs"
+    await classifier.classify(text)
+    assert seen, "ожидался вызов этапа 2 для неуверенного случая"
+    assert not contains_identifiers(seen[0])
+    for word in ("Анна", "диабет", "@anna_tbs", "555"):
+        assert word not in seen[0]

@@ -78,11 +78,13 @@ class OpenAiDemandStage:
         for attempt in (1, 2):
             try:
                 self._repo.incr(day, self._direction, "ai_requests", 1)
+                extra = {"reasoning": {"effort": self._cfg.reasoning_effort}} if self._cfg.reasoning_effort else {}
                 response = await self._client.responses.parse(
                     model=self._cfg.model,
                     instructions=SYSTEM_PROMPT,
                     input=[{"role": "user", "content": user}],
                     text_format=AiDemandOutput,
+                    **extra,
                 )
                 parsed = response.output_parsed
                 if parsed is None:

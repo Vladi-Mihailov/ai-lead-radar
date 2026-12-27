@@ -62,7 +62,9 @@ class _Fixture:
         # токен — во временной папке, не data/threads/token.json
         from dataclasses import replace
         token_cfg = replace(self.cfg.api.token, file=tmp_path / "token.json", env_var="THREADS_TEST_UNSET")
-        self.cfg = replace(self.cfg, api=replace(self.cfg.api, token=token_cfg))
+        # admin_panel по умолчанию выключен в YAML (деплой не меняет бота сам) —
+        # в тестах раздела включаем явно.
+        self.cfg = replace(self.cfg, api=replace(self.cfg.api, token=token_cfg), admin_panel_enabled=True)
         self.panel = ThreadsPanelService(self.cfg, self.repo, clock=lambda: NOW)
         self.threads = ThreadsController(self.panel, self.states, is_trusted=self.service.is_trusted)
         self.controller = AdminBotController(
@@ -118,6 +120,20 @@ def test_steps_duplicated_consistently():
 
 def test_menu_label_from_config(fx):
     assert fx.controller.main_menu_extra_labels() == [TITLE]
+
+
+def test_admin_panel_disabled_in_committed_config(monkeypatch):
+    """Деплой ветки не должен сам добавлять раздел в production-бот."""
+    from reader.inviter_admin_bot import main as bot_main
+    assert bot_main._build_threads_panel(None, lambda uid: True) == (None, None)
+
+
+def test_settings_screen_does_not_write_token_file(fx, tmp_path, monkeypatch):
+    monkeypatch.setenv("THREADS_TEST_UNSET", "ENV-TOKEN-1234567890")
+    monkeypatch.setenv(fx.cfg.api.token.expires_at_env_var, "2027-02-01T00:00:00+00:00")
+    reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_SETTINGS))
+    assert "не настроен" in reply.text
+    assert not (tmp_path / "token.json").exists()
 
 
 def test_main_menu_keyboard_default_unchanged_and_extended():
@@ -233,9 +249,12 @@ def test_settings_shows_stop_reason(fx):
 
 
 async def test_new_terms_approve_and_reject(fx):
-    fx.repo.add_unknown_terms("medicine_tbilisi", ["трулисити"], "2026-12-20")
-    fx.repo.add_unknown_terms("medicine_tbilisi", ["трулисити", "креон"], "2026-12-20")
-    fx.repo.add_unknown_terms("medicine_tbilisi", ["креон"], "2026-12-20")
+    def add(*terms):
+        fx.repo.add_unknown_terms("medicine_tbilisi", [(f"k-{t}", t) for t in terms], "2026-12-20", reveal_at=2)
+
+    add("трулисити")
+    add("трулисити", "креон")
+    add("креон")
     reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_NEW_TERMS))
     assert "трулисити — 2 публ." in reply.text
     reply = fx.click(_data_for(reply, "✅ трулисити"))

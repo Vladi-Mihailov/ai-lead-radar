@@ -19,7 +19,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
 
-from reader.threads_monitor.anonymize import scrub_for_ai
+from reader.threads_monitor.anonymize import scrub_for_ai, sensitive_words
 from reader.threads_monitor.geo import GEO_OTHER, GeoClassifier, GeoResult
 from reader.threads_monitor.lexicon import Lexicon
 from reader.threads_monitor.normalize import (
@@ -166,7 +166,9 @@ class DemandClassifier:
            кириллическом тексте («Саксенда есть у кого?» — заглавная в
            начале тоже, если это не служебное слово из стоп-списка).
         В статистику термин попадает только после min_occurrences
-        независимых публикаций и проверки администратором."""
+        независимых публикаций и проверки администратором. Состояния
+        здоровья и имя после «меня зовут…» кандидатами не бывают."""
+        geo_skip = set(geo_skip) | sensitive_words(text)
         capitalized = _mid_sentence_capitalized(text)
         script_cyr = sum(1 for t in norm_tokens if re.search(r"[а-я]", t))
         out: list[str] = []

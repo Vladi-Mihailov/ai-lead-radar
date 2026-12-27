@@ -73,6 +73,7 @@ class Runtime:
                 dedup_retention=timedelta(days=cfg.storage.dedup_retention_days),
                 near_duplicate_window=NEAR_DUPLICATE_WINDOW,
                 near_duplicate_max_distance=cfg.storage.near_duplicate_max_distance,
+                unknown_reveal_at=lexicon.unknown_min_occurrences,
             )
         self.specs = build_query_specs(cfg.enabled_directions(), self.lexicons)
         self.planner = QueryPlanner(self.repo, cfg.api.budget)
@@ -101,11 +102,12 @@ class Runtime:
         return LogNotifier()
 
     def jobs(self, notifier) -> list:
-        client = None
-        if self.http is not None and self.tokens.load() is not None:
-            client = ThreadsApiClient(self.http, self.cfg.api, self.tokens.current_token)
-        elif self.tokens.load() is None:
-            logger.warning("threads: токен не настроен (%s) — сбор простаивает", self.cfg.api.token.env_var)
+        # Клиент строится всегда: токен читается при каждом запросе, поэтому
+        # токен, полученный через oauth_cli при работающем сервисе,
+        # подхватывается без перезапуска (сбор ждёт его появления).
+        client = ThreadsApiClient(self.http, self.cfg.api, self.tokens.current_token) if self.http is not None else None
+        if self.tokens.load() is None:
+            logger.warning("threads: токен не настроен — сбор ждёт oauth_cli exchange")
         min_terms = {d: lex.unknown_min_occurrences for d, lex in self.lexicons.items()}
         return [
             ThreadsCollectorJob(self.cfg, self.repo, self.planner, self.specs, self.processors, client, self.tokens, notifier),

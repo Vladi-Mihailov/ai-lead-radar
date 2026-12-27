@@ -5,6 +5,7 @@
 ботов (и наоборот).
 """
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +15,9 @@ from reader.threads_monitor.geo import GEO_CLASSES
 
 VALID_MODES = ("demand_analytics",)
 VALID_SEARCH_TYPES = ("RECENT", "TOP")
+ALLOWED_FIELDS = ("id", "text", "timestamp", "media_type")
+# id попадает в callback_data кнопок админки (≤ 64 байт) — только [a-z0-9_].
+DIRECTION_ID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 
 
 class ThreadsConfigError(Exception):
@@ -78,6 +82,9 @@ class AiConfig:
     price_per_1m_input_usd: float = 0.25
     price_per_1m_output_usd: float = 2.0
     confidence_cutoff: int = 70
+    # gpt-5*: рассуждения тарифицируются как выходные токены; для короткой
+    # классификации достаточно minimal. Пусто — параметр не передаётся.
+    reasoning_effort: str = "minimal"
 
 
 @dataclass(frozen=True)
@@ -156,8 +163,8 @@ def _ids(values) -> tuple[int, ...]:
 
 def _direction(raw: dict, allowed: tuple[int, ...]) -> DirectionConfig:
     did = str(raw.get("id") or "").strip()
-    if not did or not did.replace("_", "").isalnum():
-        raise ThreadsConfigError(f"Некорректный id направления: {raw.get('id')!r}")
+    if not DIRECTION_ID_RE.match(did):
+        raise ThreadsConfigError(f"Некорректный id направления (нужно [a-z0-9_], до 40): {raw.get('id')!r}")
     mode = str(raw.get("mode") or "demand_analytics")
     if mode not in VALID_MODES:
         raise ThreadsConfigError(f"{did}: неизвестный mode {mode!r}")
@@ -239,11 +246,12 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
     )
     if budget.max_queries <= 0 or budget.window_hours <= 0 or not 0 <= budget.reserve_fraction < 1:
         raise ThreadsConfigError("api.keyword_search_budget: некорректные значения")
-    fields = tuple(api_raw.get("fields") or ("id", "text", "timestamp", "media_type"))
-    forbidden = {"username", "permalink", "owner", "shortcode"} & set(fields)
-    if forbidden:
+    fields = tuple(str(f) for f in (api_raw.get("fields") or ALLOWED_FIELDS))
+    extra = sorted(set(fields) - set(ALLOWED_FIELDS))
+    if extra:
+        # Белый список: автор, ссылки, цитаты и репосты не запрашиваются вовсе.
         raise ThreadsConfigError(
-            f"api.fields не должен содержать идентифицирующие поля: {sorted(forbidden)}"
+            f"api.fields: допустимы только {list(ALLOWED_FIELDS)}, лишние: {extra}"
         )
     if "id" not in fields or "text" not in fields:
         raise ThreadsConfigError("api.fields должен содержать id и text")
@@ -293,6 +301,7 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
         price_per_1m_input_usd=float(ai_raw.get("price_per_1m_input_usd", 0.25)),
         price_per_1m_output_usd=float(ai_raw.get("price_per_1m_output_usd", 2.0)),
         confidence_cutoff=int(ai_raw.get("confidence_cutoff", 70)),
+        reasoning_effort=str(ai_raw.get("reasoning_effort", "minimal") or ""),
     )
     if ai.provider != "openai":
         raise ThreadsConfigError("ai.provider: поддерживается только openai (как в lead_ai)")

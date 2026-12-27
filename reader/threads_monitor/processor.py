@@ -50,6 +50,7 @@ class DirectionProcessor:
         dedup_retention: timedelta = timedelta(days=30),
         near_duplicate_window: timedelta = timedelta(hours=72),
         near_duplicate_max_distance: int = 3,
+        unknown_reveal_at: int = 3,
     ):
         self.direction_id = direction_id
         self._classifier = classifier
@@ -58,6 +59,7 @@ class DirectionProcessor:
         self._retention = dedup_retention
         self._window = near_duplicate_window
         self._max_distance = near_duplicate_max_distance
+        self._reveal_at = max(1, unknown_reveal_at)
 
     async def process(self, posts: list[ThreadsPost], *, query_key: str | None, now: datetime | None = None) -> ProcessStats:
         now = now or datetime.now(timezone.utc)
@@ -71,17 +73,20 @@ class DirectionProcessor:
             if self._repo.is_seen_post(self.direction_id, fp):
                 stats.duplicates += 1
                 continue
-            self._repo.mark_seen_post(self.direction_id, fp, now + self._retention)
             text_hash = simhash(post.text)
             if self._repo.has_near_duplicate(
                 self.direction_id, text_hash, since=now - self._window, max_distance=self._max_distance,
             ):
+                self._repo.mark_seen_post(self.direction_id, fp, now + self._retention)
                 stats.duplicates += 1
                 continue
-            self._repo.add_text_hash(self.direction_id, text_hash, now)
 
             result = await self._classifier.classify(post.text)
             self._repo.record_event(self.direction_id, result, posted_at=post.timestamp, query_key=query_key)
+            # Отметки «увидено» — только после записи события: если запись
+            # не удалась (например, БД занята), публикация придёт снова.
+            self._repo.mark_seen_post(self.direction_id, fp, now + self._retention)
+            self._repo.add_text_hash(self.direction_id, text_hash, now)
             stats.processed += 1
             if result.is_demand:
                 stats.demand += 1
@@ -100,8 +105,9 @@ class DirectionProcessor:
                 )
             )
             if result.unknown_terms and demand_intent:
+                keyed = [(post_fingerprint(self._salt, "term:" + t), t) for t in result.unknown_terms]
                 self._repo.add_unknown_terms(
-                    self.direction_id, result.unknown_terms, self._repo.local_day(post.timestamp),
+                    self.direction_id, keyed, self._repo.local_day(post.timestamp), reveal_at=self._reveal_at,
                 )
 
         self._repo.incr(today, self.direction_id, "posts_received", stats.received)

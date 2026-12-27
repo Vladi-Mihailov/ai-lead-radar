@@ -60,12 +60,13 @@ _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS thr_unknown_terms (
         direction   TEXT NOT NULL,
-        term        TEXT NOT NULL,
+        term_key    TEXT NOT NULL,          -- HMAC(соль, слово)
+        term        TEXT,                   -- NULL, пока слово не встретилось в reveal_at публикациях
         occurrences INTEGER NOT NULL DEFAULT 0,
         first_day   TEXT NOT NULL,
         last_day    TEXT NOT NULL,
         status      TEXT NOT NULL DEFAULT 'new',
-        PRIMARY KEY (direction, term)
+        PRIMARY KEY (direction, term_key)
     )
     """,
     """
@@ -275,23 +276,39 @@ class ThreadsRepository:
         self._conn.commit()
         return event_id
 
-    def add_unknown_terms(self, direction: str, terms: Iterable[str], day: str) -> None:
-        for term in terms:
-            self._conn.execute(
-                """
-                INSERT INTO thr_unknown_terms (direction, term, occurrences, first_day, last_day)
-                VALUES (?, ?, 1, ?, ?)
-                ON CONFLICT(direction, term) DO UPDATE SET
-                    occurrences = occurrences + 1, last_day = excluded.last_day
-                """,
-                (direction, term, day, day),
-            )
+    def add_unknown_terms(self, direction: str, terms: Iterable[tuple[str, str]], day: str, *, reveal_at: int) -> None:
+        """terms — [(HMAC-ключ, слово)]. Само слово сохраняется только когда
+        оно встретилось в reveal_at независимых публикациях (имя или
+        случайное слово из одной публикации остаётся только хешем);
+        отклонённые администратором слова больше не раскрываются."""
+        for key, term in terms:
+            row = self._conn.execute(
+                "SELECT occurrences, term, status FROM thr_unknown_terms WHERE direction = ? AND term_key = ?",
+                (direction, key),
+            ).fetchone()
+            occurrences = (row[0] if row else 0) + 1
+            stored = row[1] if row else None
+            status = row[2] if row else "new"
+            if stored is None and status != "rejected" and occurrences >= reveal_at:
+                stored = term
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO thr_unknown_terms (direction, term_key, term, occurrences, first_day, last_day) "
+                    "VALUES (?, ?, ?, 1, ?, ?)",
+                    (direction, key, stored, day, day),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE thr_unknown_terms SET occurrences = ?, term = ?, last_day = ? "
+                    "WHERE direction = ? AND term_key = ?",
+                    (occurrences, stored, day, direction, key),
+                )
         self._conn.commit()
 
     def unknown_terms(self, direction: str, *, min_occurrences: int, status: str | None = "new", limit: int = 30) -> list[UnknownTerm]:
         sql = (
             "SELECT direction, term, occurrences, first_day, last_day, status FROM thr_unknown_terms "
-            "WHERE direction = ? AND occurrences >= ?"
+            "WHERE direction = ? AND occurrences >= ? AND term IS NOT NULL"
         )
         params: list = [direction, min_occurrences]
         if status:
@@ -304,9 +321,11 @@ class ThreadsRepository:
     def set_unknown_term_status(self, direction: str, term: str, status: str) -> bool:
         if status not in ("new", "approved", "rejected"):
             raise ValueError(status)
+        # Отклонённое слово забываем (остаётся только ключ — чтобы не всплывало снова).
         cur = self._conn.execute(
-            "UPDATE thr_unknown_terms SET status = ? WHERE direction = ? AND term = ?",
-            (status, direction, term),
+            "UPDATE thr_unknown_terms SET status = ?, term = CASE WHEN ? = 'rejected' THEN NULL ELSE term END "
+            "WHERE direction = ? AND term = ?",
+            (status, status, direction, term),
         )
         self._conn.commit()
         return cur.rowcount > 0
@@ -475,6 +494,7 @@ class ThreadsRepository:
         rows = self._conn.execute(
             "SELECT direction, term, occurrences, first_day, last_day, status FROM thr_unknown_terms "
             "WHERE direction = ? AND first_day BETWEEN ? AND ? AND occurrences >= ? AND status != 'rejected' "
+            "AND term IS NOT NULL "
             "ORDER BY occurrences DESC",
             (direction, start_day, end_day, min_occurrences),
         )
@@ -531,7 +551,10 @@ class ThreadsRepository:
 
     # ---------------- обслуживание ----------------
 
-    def purge(self, now: datetime, *, text_hash_window: timedelta, api_log_window: timedelta = timedelta(hours=48)) -> dict[str, int]:
+    def purge(
+        self, now: datetime, *, text_hash_window: timedelta, api_log_window: timedelta = timedelta(hours=48),
+        unknown_term_window: timedelta = timedelta(days=30),
+    ) -> dict[str, int]:
         stamp = format_time(now)
         out = {}
         out["seen_posts"] = self._conn.execute("DELETE FROM thr_seen_posts WHERE expires_at < ?", (stamp,)).rowcount
@@ -542,6 +565,11 @@ class ThreadsRepository:
             "DELETE FROM thr_api_calls WHERE at < ?", (format_time(now - api_log_window),)
         ).rowcount
         out["intake"] = self._conn.execute("DELETE FROM thr_intake WHERE delete_after < ?", (stamp,)).rowcount
+        # Нерешённые кандидаты, которые давно не встречались.
+        out["unknown_terms"] = self._conn.execute(
+            "DELETE FROM thr_unknown_terms WHERE status = 'new' AND last_day < ?",
+            (self.local_day(now - unknown_term_window),),
+        ).rowcount
         self._conn.commit()
         return out
 

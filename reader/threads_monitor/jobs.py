@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 STATE_STOP_REASON = "collector_stop_reason"
 STATE_STOP_TOKEN_MTIME = "collector_stop_token_mtime"
 STATE_ALERTED = "collector_alerted_state"
+STATE_TOKEN_ALERTED = "token_alerted_state"
+# Retry-After больше суток — не ждём вслепую, а пробуем через сутки.
+MAX_RATE_LIMIT_PAUSE_SECONDS = 24 * 3600
 
 
 def direction_enabled(repo: ThreadsRepository, d: DirectionConfig) -> bool:
@@ -53,15 +56,19 @@ def direction_enabled(repo: ThreadsRepository, d: DirectionConfig) -> bool:
 class _Alerts:
     """Уведомление один раз на смену состояния сбора."""
 
-    def __init__(self, repo: ThreadsRepository, notifier: Notifier, recipients: tuple[int, ...]):
+    def __init__(self, repo: ThreadsRepository, notifier: Notifier, recipients: tuple[int, ...], *, state_key: str = STATE_ALERTED):
         self._repo = repo
         self._notifier = notifier
         self._recipients = recipients
+        self._key = state_key
+
+    def current(self) -> str | None:
+        return self._repo.get_state(self._key)
 
     async def state(self, key: str, text: str) -> None:
-        if self._repo.get_state(STATE_ALERTED) == key:
+        if self._repo.get_state(self._key) == key:
             return
-        self._repo.set_state(STATE_ALERTED, key)
+        self._repo.set_state(self._key, key)
         await notify_all(self._notifier, self._recipients, text)
 
 
@@ -114,6 +121,8 @@ class ThreadsCollectorJob(Job):
     async def should_run(self, now: datetime) -> bool:
         if self._client is None or self.stopped_reason():
             return False
+        if self._tokens.load(now) is None:
+            return False  # токена ещё нет — ждём oauth_cli exchange
         enabled = self._enabled()
         if not enabled:
             return False
@@ -136,7 +145,7 @@ class ThreadsCollectorJob(Job):
             result = await self._client.keyword_search(spec.text, search_type=spec.search_type, since=since)
         except ThreadsRateLimited as exc:
             pause = exc.retry_after if exc.retry_after is not None else self._cfg.api.default_rate_limit_pause_seconds
-            until = now + timedelta(seconds=max(60.0, pause))
+            until = now + timedelta(seconds=min(MAX_RATE_LIMIT_PAUSE_SECONDS, max(60.0, pause)))
             self._planner.pause(until)
             self._repo.log_api_call(now, spec.key, exc.status or 429, 0)
             self._repo.incr(day, "", "api_requests", 1)
@@ -185,7 +194,7 @@ class ThreadsCollectorJob(Job):
         self._repo.incr(day, "", "api_requests", result.http_calls)
         if result.posts:
             self._repo.incr(day, "", "api_nonempty", 1)
-        if self._repo.get_state(STATE_ALERTED) not in (None, "ok"):
+        if self._alerts.current() not in (None, "ok"):
             await self._alerts.state("ok", "▶️ Threads: сбор возобновлён.")
 
         total = ProcessStats()
@@ -221,7 +230,8 @@ class ThreadsTokenJob(Job):
         self._interval = interval
         self._clock = clock
         recipients = sorted({r for d in cfg.enabled_directions() for r in d.alert_recipients})
-        self._alerts = _Alerts(repo, notifier, tuple(recipients))
+        # Свой ключ: предупреждения о токене не должны «возобновлять» сбор.
+        self._alerts = _Alerts(repo, notifier, tuple(recipients), state_key=STATE_TOKEN_ALERTED)
 
     async def should_run(self, now: datetime) -> bool:
         raw = self._repo.get_state("token_checked_at")

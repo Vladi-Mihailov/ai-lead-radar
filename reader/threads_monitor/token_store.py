@@ -11,8 +11,9 @@
 """
 
 import json
+import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,9 +21,12 @@ LONG_LIVED_LIFETIME = timedelta(days=60)
 MIN_AGE_FOR_REFRESH = timedelta(hours=24)
 
 
+logger = logging.getLogger(__name__)
+
+
 @dataclass(frozen=True)
 class TokenRecord:
-    access_token: str
+    access_token: str = field(repr=False)
     obtained_at: datetime
     expires_at: datetime
 
@@ -53,7 +57,8 @@ class TokenStore:
         self._cached: TokenRecord | None = None
         self._mtime: float | None = None
 
-    def load(self, now: datetime | None = None) -> TokenRecord | None:
+    def load(self, now: datetime | None = None, *, bootstrap: bool = True) -> TokenRecord | None:
+        """bootstrap=False — только читать файл (админ-бот), ничего не писать."""
         now = now or datetime.now(timezone.utc)
         if self.path.exists():
             mtime = self.path.stat().st_mtime
@@ -68,13 +73,19 @@ class TokenStore:
             self._cached, self._mtime = record, mtime
             return record
         token = os.getenv(self._env_var)
-        if not token:
+        if not token or not bootstrap:
             return None
         expires_raw = os.getenv(self._expires_env_var)
-        expires_at = _parse(expires_raw) if expires_raw else now + LONG_LIVED_LIFETIME
-        # Возраст неизвестен — считаем, что токен получен 24 ч назад
-        # (refresh разрешён), срок — из окружения или консервативно 60 дней.
-        record = TokenRecord(token, now - MIN_AGE_FOR_REFRESH, expires_at)
+        if not expires_raw:
+            # Без срока нельзя планировать refresh: предполагать «свежие
+            # 60 дней» опасно (токен истечёт раньше, чем мы начнём обновлять).
+            logger.warning(
+                "threads: %s задан без %s — токен не используется; получите его через oauth_cli exchange",
+                self._env_var, self._expires_env_var,
+            )
+            return None
+        # Возраст неизвестен — считаем, что токен получен 24 ч назад (refresh разрешён).
+        record = TokenRecord(token, now - MIN_AGE_FOR_REFRESH, _parse(expires_raw))
         self.save(record)
         return record
 

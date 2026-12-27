@@ -80,6 +80,8 @@ ai:
   # провайдера перед включением.
   price_per_1m_input_usd: 0.25
   price_per_1m_output_usd: 2.00
+  # Рассуждения gpt-5* оплачиваются как выходные токены; minimal — дёшево.
+  reasoning_effort: minimal
   # Случаи этапа 1 с уверенностью ниже этой отправляются на этап 2.
   confidence_cutoff: 70
 
@@ -94,8 +96,10 @@ notifications:
     - 410811386
 
 admin_panel:
-  # Раздел в reader/inviter_admin_bot (кнопка с title направления).
-  enabled: true
+  # Раздел в reader/inviter_admin_bot (кнопка с title направления). Выключен,
+  # чтобы деплой ветки не менял production-бот сам по себе: включить
+  # отдельным решением (docs/threads/META_APP_SETUP.md, шаг 7).
+  enabled: false
 
 geo_file: config/threads/geo.yaml
 
