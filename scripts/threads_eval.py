@@ -22,13 +22,14 @@ from reader.threads_monitor.factory import build_classifier  # noqa: E402
 SETS = {
     "dev": ROOT / "tests" / "fixtures" / "threads" / "medicine_dev.jsonl",
     "holdout": ROOT / "tests" / "fixtures" / "threads" / "medicine_holdout.jsonl",
+    "holdout2": ROOT / "tests" / "fixtures" / "threads" / "medicine_holdout2.jsonl",
 }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--direction", default="medicine_tbilisi")
-    parser.add_argument("--set", default="dev", choices=["dev", "holdout", "all"])
+    parser.add_argument("--set", default="dev", choices=["dev", "holdout", "holdout2", "all"])
     parser.add_argument("--errors", action="store_true")
     args = parser.parse_args()
 
@@ -38,7 +39,7 @@ def main() -> int:
         print(f"Нет направления {args.direction}", file=sys.stderr)
         return 2
     classifier = build_classifier(cfg, direction)
-    names = ["dev", "holdout"] if args.set == "all" else [args.set]
+    names = ["dev", "holdout", "holdout2"] if args.set == "all" else [args.set]
     for name in names:
         report = evaluate(classifier, load_cases(SETS[name]))
         print(format_report(report, title=name, show_errors=args.errors))

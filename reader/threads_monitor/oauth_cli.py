@@ -55,11 +55,37 @@ def build_auth_url(app_id: str, redirect_uri: str, state: str) -> str:
     })
 
 
-def read_code(path: Path) -> str:
+def read_code(path: Path, *, expected_state: str | None = None) -> str:
+    """Файл с redirect-URL целиком (или только с кодом). Если в URL есть
+    state, он должен совпасть с сохранённым при auth-url (защита от
+    подмены ответа авторизации)."""
     raw = path.read_text(encoding="utf-8").strip()
+    if "state=" in raw and expected_state is not None:
+        state = raw.split("state=", 1)[1].split("&", 1)[0].split("#", 1)[0]
+        if state != expected_state:
+            raise SystemExit("state в redirect-URL не совпадает с выданным auth-url — получите ссылку заново")
     if "code=" in raw:
         raw = raw.split("code=", 1)[1].split("&", 1)[0]
     return raw.removesuffix("#_").strip()
+
+
+def _state_path(store: TokenStore) -> Path:
+    return store.path.parent / "oauth_state"
+
+
+def save_state(store: TokenStore, state: str) -> None:
+    path = _state_path(store)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(state, encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def load_state(store: TokenStore) -> str | None:
+    path = _state_path(store)
+    return path.read_text(encoding="utf-8").strip() if path.exists() else None
 
 
 async def exchange(cfg, store: TokenStore, code: str) -> TokenRecord:
@@ -119,10 +145,15 @@ def main() -> None:
                        expires_env_var=cfg.api.token.expires_at_env_var)
     now = datetime.now(timezone.utc)
     if args.cmd == "auth-url":
-        print(build_auth_url(_env("THREADS_APP_ID"), _env("THREADS_REDIRECT_URI"), secrets.token_urlsafe(16)))
+        state = secrets.token_urlsafe(16)
+        save_state(store, state)
+        print(build_auth_url(_env("THREADS_APP_ID"), _env("THREADS_REDIRECT_URI"), state))
     elif args.cmd == "exchange":
-        record = asyncio.run(exchange(cfg, store, read_code(Path(args.code_file))))
+        code = read_code(Path(args.code_file), expected_state=load_state(store))
+        record = asyncio.run(exchange(cfg, store, code))
+        _state_path(store).unlink(missing_ok=True)
         print("Токен сохранён:", record.describe(now))
+        print(f"Код одноразовый и больше не нужен — удалите файл {args.code_file}.")
     elif args.cmd == "status":
         record = store.load(now)
         print("Токен не настроен" if record is None else record.describe(now))

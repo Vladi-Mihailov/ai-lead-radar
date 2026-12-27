@@ -50,6 +50,8 @@ from reader.logging_setup import setup_logging
 from reader.settings import ConfigError, Settings, load_settings
 
 CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
+# Раздел Threads-аналитики (reader/threads_monitor/) — необязательный.
+THREADS_CONFIG_PATH = PROJECT_ROOT / "config" / "threads_directions.yaml"
 # Своя, отдельная сессия — не .session ни одного из аккаунтов инвайтера
 # (те лежат в data/sessions/<slug>, см. reader/inviter/) и не сессия
 # другого bot-процесса (тот же принцип, что и у protocolgebot/turkeybot).
@@ -86,6 +88,40 @@ def _build_account_client_factory(settings: Settings):
         )
 
     return factory
+
+
+def _build_threads_panel(state_repository, is_trusted):
+    """(ThreadsController, ThreadsRepository) или (None, None).
+
+    Подключается, только если есть config/threads_directions.yaml с
+    admin_panel.enabled и хотя бы одним включённым направлением. Ошибка
+    конфигурации/БД Threads не мешает запуску бота — раздела просто нет."""
+    if not THREADS_CONFIG_PATH.exists():
+        return None, None
+    try:
+        from reader.inviter_admin_bot.threads_controller import ThreadsController
+        from reader.threads_monitor.config import ThreadsConfigError, load_threads_config
+        from reader.threads_monitor.factory import build_lexicon
+        from reader.threads_monitor.panel import ThreadsPanelService
+        from reader.threads_monitor.storage import ThreadsRepository
+    except Exception as exc:
+        logger.warning("Раздел Threads-аналитики не подключён: %s", type(exc).__name__)
+        return None, None
+    try:
+        cfg = load_threads_config(THREADS_CONFIG_PATH, root=PROJECT_ROOT)
+        if not cfg.admin_panel_enabled or not cfg.enabled_directions():
+            return None, None
+        min_terms = {d.id: build_lexicon(cfg, d).unknown_min_occurrences for d in cfg.enabled_directions()}
+        repository = ThreadsRepository(cfg.resolve(cfg.storage.db_file), timezone_name=cfg.timezone)
+    except ThreadsConfigError as exc:
+        logger.warning("Раздел Threads-аналитики не подключён: %s", exc)
+        return None, None
+    except Exception as exc:
+        logger.warning("Раздел Threads-аналитики не подключён: %s", type(exc).__name__)
+        return None, None
+    panel = ThreadsPanelService(cfg, repository, min_term_occurrences=min_terms)
+    logger.info("✔ Раздел Threads-аналитики подключён: %s", ", ".join(d.id for d in panel.directions()))
+    return ThreadsController(panel, state_repository, is_trusted=is_trusted), repository
 
 
 async def run() -> None:
@@ -162,10 +198,14 @@ async def run() -> None:
         groups_provider=lambda: load_groups(settings.app.groups_file),
         drafts=dm_drafts,
     )
+    threads_controller, threads_repository = _build_threads_panel(
+        conversation_state_repository, service.is_trusted,
+    )
     controller = AdminBotController(
         service, auth_coordinator, conversation_state_repository,
         sync_client_factory=lambda account: account_client_factory(account.session_path),
         dm_campaigns=dm_campaigns,
+        threads=threads_controller,
     )
 
     client = TelegramClient(str(_SESSION_PATH), settings.telegram.api_id, settings.telegram.api_hash)
@@ -199,6 +239,8 @@ async def run() -> None:
         conversation_state_repository.close()
         lead_repository.close()
         dm_campaign_repository.close()
+        if threads_repository is not None:
+            threads_repository.close()
 
 
 def main() -> None:

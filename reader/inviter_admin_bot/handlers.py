@@ -5,6 +5,7 @@ AdminBotController (см. conversation.py). Сам ничего не решае�
 
 Identity — ВСЕГДА event.sender_id (numeric), никогда не username."""
 
+import io
 import logging
 
 from telethon import Button, TelegramClient, events
@@ -48,6 +49,11 @@ logger = logging.getLogger(__name__)
 
 
 def register(client: TelegramClient, controller: AdminBotController) -> None:
+    global _MAIN_MENU_EXTRA
+    # Кнопки разделов Threads-аналитики в главном меню (пусто, если раздел
+    # не подключён — меню прежнее).
+    _MAIN_MENU_EXTRA = tuple(controller.main_menu_extra_labels())
+
     @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
     async def _on_message(event: events.NewMessage.Event) -> None:
         text = event.raw_text
@@ -75,6 +81,14 @@ def register(client: TelegramClient, controller: AdminBotController) -> None:
         dm_reply = controller.handle_dm_callback(data, chat_id=event.chat_id, telegram_user_id=event.sender_id)
         if dm_reply is not None:
             await _answer_and_send(event, dm_reply)
+            return
+
+        # Раздел Threads-аналитики — namespace thr_ (threads_callbacks.py).
+        threads_reply = controller.handle_threads_callback(
+            data, chat_id=event.chat_id, telegram_user_id=event.sender_id,
+        )
+        if threads_reply is not None:
+            await _answer_and_send(event, threads_reply)
             return
 
         if data == ACCOUNTS_BACK:
@@ -212,6 +226,9 @@ def register(client: TelegramClient, controller: AdminBotController) -> None:
     logger.info("✔ Inviter admin bot handlers зарегистрированы")
 
 
+_MAIN_MENU_EXTRA: tuple[str, ...] = ()
+
+
 async def _answer_and_send(event, reply) -> None:
     await event.answer()
     await _send_reply(event, reply, prefer_edit=True)
@@ -221,7 +238,7 @@ async def _send_reply(event, reply, *, prefer_edit: bool = False) -> None:
     buttons = None
     inline_rows = getattr(reply, "inline_rows", None)
     if reply.show_main_menu:
-        buttons = main_menu_keyboard()
+        buttons = main_menu_keyboard(_MAIN_MENU_EXTRA)
     elif inline_rows is not None:
         buttons = [[Button.inline(label, data) for label, data in row] for row in inline_rows]
     elif reply.show_cancel_button:
@@ -249,6 +266,15 @@ async def _send_reply(event, reply, *, prefer_edit: bool = False) -> None:
 
     if reply.text == ACCESS_DENIED_TEXT:
         buttons = None
+
+    document = getattr(reply, "document", None)
+    if document is not None:
+        # Файл нельзя «отредактировать» в текстовое сообщение — всегда новое.
+        filename, content = document
+        stream = io.BytesIO(content)
+        stream.name = filename
+        await event.respond(reply.text, file=stream, buttons=buttons, force_document=True)
+        return
 
     if prefer_edit:
         try:
