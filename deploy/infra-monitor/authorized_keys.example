@@ -1,0 +1,3 @@
+# /home/infraprobe/.ssh/authorized_keys on DE and on GE (one line). <MONITOR_IP> = the monitor host.
+# restrict = no pty, no forwarding; the forced command ignores whatever the client asks to run.
+restrict,from="<MONITOR_IP>",command="sudo -n /usr/bin/python3 -I /opt/infra-probe/probe.py" ssh-ed25519 AAAA... infra-monitor

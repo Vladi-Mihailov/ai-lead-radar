@@ -1,0 +1,25 @@
+[Unit]
+Description=Infrastructure monitor (Telegram alerts)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=infra-monitor
+Group=infra-monitor
+WorkingDirectory=/opt/infra-monitor
+EnvironmentFile=/etc/infra-monitor/env
+# -E -s (not -I): -I implies -P, and then -m does not see the package in WorkingDirectory.
+# WorkingDirectory is root-owned, so putting it on sys.path is safe.
+ExecStart=/usr/bin/python3 -E -s -m infra_monitor serve --config /etc/infra-monitor/monitor.toml
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/infra-monitor
+StateDirectory=infra-monitor
+
+[Install]
+WantedBy=multi-user.target

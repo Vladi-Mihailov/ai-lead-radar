@@ -1,0 +1,508 @@
+# Probe config for DE prod. Copy to /etc/infra-probe/probe.toml (root:root 0600).
+# Every query is read-only. SQLite runs as the DB owner (leadradar). Secrets are read locally, never printed.
+
+host = "de"
+title = "DE prod"
+stamp_file = "/var/lib/infra-probe/last_call"
+cache_file = "/var/lib/infra-probe/cache.json"
+
+[resources]
+disk = [{ path = "/", warn_pct = 80, crit_pct = 90 }]
+mem_warn_pct = 88
+mem_crit_pct = 95
+load_warn_per_cpu = 2.0
+load_crit_per_cpu = 4.0
+failed_units_ignore = ["cloud-init-hotplugd.service"]
+reboot_required = true
+
+# ------------------------------------------------------------------ systemd services
+[[unit]]
+id = "reader"
+unit = "ai-lead-radar.service"
+title = "ai-lead-radar (чтение групп, лиды)"
+group = "ai-lead-radar"
+
+[[unit]]
+id = "geshtrafbot"
+unit = "ai-lead-radar-geshtrafbot.service"
+title = "ProtocolGEbot (штрафы Грузии)"
+group = "Штрафы GE"
+kind = "bot"
+
+[[unit]]
+id = "turkeybot"
+unit = "ai-lead-radar-turkeybot.service"
+title = "ProtocolTRbot (штрафы Турции)"
+group = "Штрафы TR"
+kind = "bot"
+
+[[unit]]
+id = "inviter"
+unit = "ai-lead-radar-inviter.service"
+title = "Инвайтер"
+group = "ai-lead-radar"
+
+[[unit]]
+id = "inviter-admin"
+unit = "ai-lead-radar-inviter-admin-bot.service"
+title = "Админ-бот инвайтера"
+group = "ai-lead-radar"
+kind = "bot"
+
+[[unit]]
+id = "auto-insurance"
+unit = "auto-insurance.service"
+title = "osagogo24.ru (backend)"
+group = "Страхование"
+
+[[unit]]
+id = "osago-ge-bot"
+unit = "auto-insurance-telegram-bot.service"
+title = "OSAGO24GEbot"
+group = "Страхование"
+kind = "bot"
+
+[[unit]]
+id = "osago-tr-bot"
+unit = "auto-insurance-telegram-bot-tr.service"
+title = "OSAGOTRbot"
+group = "Страхование"
+kind = "bot"
+
+[[unit]]
+id = "caddy"
+unit = "caddy.service"
+title = "Caddy (HTTPS)"
+group = "DE"
+affects = ["osagogo24.ru", "страница токенов MAX"]
+
+[[unit]]
+id = "docker"
+unit = "docker.service"
+title = "Docker"
+group = "DE"
+affects = ["рент-бот", "football-bot"]
+
+[[unit]]
+id = "wg"
+unit = "wg-quick@wg0.service"
+title = "WireGuard wg0 (служба)"
+group = "DE"
+ok_substates = ["exited"]
+
+# ------------------------------------------------------------------ timers (last run must be recent and successful)
+[[timer]]
+id = "rent-guard"
+service = "rent-agency-guard.service"
+title = "Рент-бот: guard"
+group = "Рент-бот"
+max_age = "10m"
+
+[[timer]]
+id = "rent-watch"
+service = "rent-agency-watch.service"
+title = "Рент-бот: watch"
+group = "Рент-бот"
+max_age = "20m"
+
+[[timer]]
+id = "rent-backup"
+service = "rent-agency-backup.service"
+title = "Рент-бот: резервная копия (→ GE)"
+group = "Рент-бот"
+kind = "backup"
+max_age = "7h"
+depends_on = ["server.ge"]
+
+# ------------------------------------------------------------------ containers
+[[container]]
+id = "rent-collector"
+name = "rent-agency-collector-1"
+title = "Рент-бот: сборщик объявлений"
+group = "Рент-бот"
+
+[[container]]
+id = "rent-bot"
+name = "rent-agency-bot-1"
+title = "Рент-бот: @RentalTbilisiBot"
+group = "Рент-бот"
+kind = "bot"
+
+[[container]]
+id = "rent-analyzer"
+name = "rent-agency-analyzer-1"
+title = "Рент-бот: анализатор"
+group = "Рент-бот"
+
+[[container]]
+id = "rent-notifier"
+name = "rent-agency-notifier-1"
+title = "Рент-бот: уведомления"
+group = "Рент-бот"
+
+[[container]]
+id = "rent-backup"
+name = "rent-agency-backup-1"
+title = "Рент-бот: контейнер бэкапа"
+group = "Рент-бот"
+
+[[container]]
+id = "rent-db"
+name = "rent-agency-db-1"
+title = "Рент-бот: PostgreSQL"
+group = "Рент-бот"
+kind = "database"
+
+[[container]]
+id = "football"
+name = "football-bot-bot-1"
+title = "football-bot"
+group = "Прочее"
+kind = "bot"
+
+[[wireguard]]
+id = "wg0"
+interface = "wg0"
+title = "Туннель DE ↔ GE"
+group = "DE"
+max_handshake_age = "5m"
+affects = ["KGM (резервный relay на GE)", "SS.ge (relay на GE)", "коллектор police.ge → прод"]
+depends_on = ["server.ge"]
+
+# Uncomment after the DE side of the TR tunnel is installed (deploy/tr-vps/SETUP.md, step 4); until then these two
+# would alert about something that does not exist yet.
+# [[wireguard]]
+# id = "wg-tr"
+# interface = "wg-tr"
+# title = "Туннель DE ↔ TR (Netlen)"
+# group = "Штрафы TR"
+# max_handshake_age = "5m"
+# affects = ["ProtocolTRbot: KGM и Otoyol (прокси на TR)"]
+#
+# TCP connect from DE (no data). Every 15 min: each connect without a request makes tinyproxy log one
+# "closed socket before read" error line, so not every 2 min.
+# [[tcp]]
+# id = "kgm-proxy-tr"
+# host = "10.60.0.2"
+# port = 3128
+# every = "15m"
+# title = "KGM: прокси на TR доступен с DE"
+# group = "Штрафы TR"
+# affects = ["ProtocolTRbot: KGM и Otoyol"]
+# depends_on = ["de.net.wg-tr"]
+
+# TCP connect from DE (no data): the backup KGM egress path.
+[[tcp]]
+id = "kgm-relay-ge"
+host = "10.50.0.2"
+port = 8767
+title = "KGM: резервный relay на GE доступен с DE"
+group = "Штрафы TR"
+severity = 1                            # backup path: a warning, not a critical
+depends_on = ["server.ge"]
+
+# ------------------------------------------------------------------ fresh data actually arriving
+[[freshness]]
+id = "ge-recheck"
+title = "GE: ежедневная перепроверка police.ge"
+group = "Штрафы GE"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT MAX(finished_at) FROM georgia_daily_recheck_runs WHERE status = 'completed'"
+label = "последняя полная перепроверка"
+warn_after = "26h"
+crit_after = "50h"
+
+[[freshness]]
+id = "police-source"
+title = "GE: данные police.ge"
+group = "Штрафы GE"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT observed_at FROM georgia_police_source_state WHERE id = 1"
+label = "последний ответ police.ge"
+warn_after = "26h"
+crit_after = "50h"
+
+[[freshness]]
+id = "ge-payable"
+title = "GE: суммы к оплате (mpi.gc.ge)"
+group = "Штрафы GE"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT MAX(finished_at) FROM georgia_payable_amount_runs WHERE status = 'completed'"
+label = "последний прогон"
+warn_after = "26h"
+crit_after = "50h"
+
+[[freshness]]
+id = "tr-kgm"
+title = "TR: KGM (включая Otoyol)"
+group = "Штрафы TR"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT MAX(checked_at) FROM turkey_provider_results WHERE provider = 'kgm' AND status IN ('no_debt', 'has_debt')"
+label = "последний полный ответ KGM"
+warn_after = "26h"
+crit_after = "50h"
+affects = ["ProtocolTRbot: клиенты видят KGM как «последняя известная … проверка ДД.ММ»"]
+
+[[freshness]]
+id = "tr-pass"
+title = "TR: ежедневный проход мониторинга (21:00 Стамбул)"
+group = "Штрафы TR"
+kind = "job"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT MAX(started_at) FROM turkey_check_runs WHERE initiator LIKE 'monitoring%'"
+label = "последний проход"
+warn_after = "26h"
+crit_after = "50h"
+
+# "The source stopped answering": transport errors of KGM over the last 26 h (one daily pass = ~100 checks).
+# checked_at is ISO 'YYYY-MM-DDTHH:MM:SS…', so the bound is built in the same format.
+[[metric]]
+id = "tr-kgm-transport"
+title = "TR: KGM не отвечает (ошибки соединения за 26 ч)"
+group = "Штрафы TR"
+kind = "source"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT COUNT(*) FROM turkey_provider_results WHERE provider = 'kgm' AND status = 'error' AND error_type = 'transport_error' AND checked_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-26 hours')"
+label = "ошибок соединения KGM"
+warn_above = 10
+crit_above = 40
+hint = "KGM недоступен через текущий маршрут (TR-прокси или relay на GE)"
+
+[[metric]]
+id = "tr-gib-failed"
+title = "TR: GİB — неуспешные проверки за 26 ч"
+group = "Штрафы TR"
+kind = "source"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+# Deferred results (daily quota, 429 back-off, not requested) are not failures: 429 has its own check (gib-429).
+query = "SELECT COUNT(*) FROM turkey_provider_results WHERE provider = 'gib' AND status = 'error' AND COALESCE(error_type, '') NOT IN ('daily_quota', 'disabled', 'rate_limited', 'not_requested') AND checked_at >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-26 hours')"
+label = "ошибок GİB"
+warn_above = 10
+crit_above = 40
+
+[[freshness]]
+id = "tr-gib"
+title = "TR: GİB"
+group = "Штрафы TR"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT MAX(checked_at) FROM turkey_provider_results WHERE provider = 'gib' AND status IN ('no_debt', 'has_debt')"
+label = "последний ответ GİB"
+warn_after = "26h"
+crit_after = "50h"
+
+# Avrasya is intentionally OFF until ATAŞ permission: not monitored.
+
+[[freshness]]
+id = "inviter-tick"
+title = "Инвайтер: рабочий цикл"
+group = "ai-lead-radar"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT last_tick_at FROM inviter_runtime_state WHERE id = 1 AND inviter_enabled = 1"
+label = "последний цикл"
+kind = "job"
+warn_after = "3h"
+crit_after = "12h"
+none_severity = 0                       # inviter switched off on purpose -> no alert
+
+[[freshness]]
+id = "group-messages"
+title = "ai-lead-radar: сообщения из групп"
+group = "ai-lead-radar"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT MAX(date) FROM group_messages_recent"
+label = "последнее сообщение"
+warn_after = "6h"
+crit_after = "24h"
+
+[[freshness]]
+id = "rent-ss-ge"
+title = "Рент-бот: новые объявления SS.ge"
+group = "Рент-бот"
+engine = "postgres"
+container = "rent-agency-db-1"
+db = "rent"
+db_user = "rent"
+query = "SELECT extract(epoch FROM max(first_seen_at)) FROM listings WHERE source = 'ss_ge'"
+label = "последнее новое объявление"
+warn_after = "26h"
+crit_after = "50h"
+depends_on = ["server.ge"]
+
+[[freshness]]
+id = "rent-home-ge"
+title = "Рент-бот: новые объявления Home.ge"
+group = "Рент-бот"
+engine = "postgres"
+container = "rent-agency-db-1"
+db = "rent"
+db_user = "rent"
+query = "SELECT extract(epoch FROM max(first_seen_at)) FROM listings WHERE source = 'home_ge'"
+label = "последнее новое объявление"
+warn_after = "26h"
+crit_after = "50h"
+
+[[freshness]]
+id = "rent-rentown"
+title = "Рент-бот: новые объявления Rentown"
+group = "Рент-бот"
+engine = "postgres"
+container = "rent-agency-db-1"
+db = "rent"
+db_user = "rent"
+query = "SELECT extract(epoch FROM max(first_seen_at)) FROM listings WHERE source = 'rentown_ge'"
+label = "последнее новое объявление"
+warn_after = "36h"
+crit_after = "72h"
+
+[[freshness]]
+id = "rent-heartbeat"
+title = "Рент-бот: пульс сервисов (самый старый)"
+group = "Рент-бот"
+engine = "postgres"
+container = "rent-agency-db-1"
+db = "rent"
+db_user = "rent"
+query = "SELECT extract(epoch FROM min(last_beat_at)) FROM service_heartbeats"
+label = "самый старый пульс"
+kind = "job"
+warn_after = "15m"
+crit_after = "1h"
+
+# ------------------------------------------------------------------ backlog / queues
+[[metric]]
+id = "ge-bootstrap-pending"
+title = "GE: номера без первичной проверки > 1 суток"
+group = "Штрафы GE"
+engine = "sqlite"
+db = "/home/leadradar/ai-lead-radar/data/users.db"
+run_as = "leadradar"
+query = "SELECT COUNT(*) FROM georgia_plate_bootstrap_state WHERE bootstrap_status = 'pending' AND created_at < datetime('now', '-1 day')"
+label = "номеров"
+warn_above = 0
+crit_above = 20
+
+# ------------------------------------------------------------------ error rates (counts only)
+[[journal_errors]]
+id = "turkeybot-critical"
+unit = "ai-lead-radar-turkeybot"
+title = "ProtocolTRbot: критические ошибки"
+group = "Штрафы TR"
+pattern = '\[ERROR\]|\[CRITICAL\]|Traceback'
+label = "ошибок"
+window = "1h"
+warn_at = 1
+crit_at = 10
+
+[[journal_errors]]
+id = "geshtrafbot-critical"
+unit = "ai-lead-radar-geshtrafbot"
+title = "ProtocolGEbot: критические ошибки"
+group = "Штрафы GE"
+pattern = '\[ERROR\]|\[CRITICAL\]|Traceback'
+label = "ошибок"
+window = "1h"
+warn_at = 3
+crit_at = 20
+
+[[journal_errors]]
+id = "gib-429"
+unit = "ai-lead-radar-turkeybot"
+title = "GİB: ограничение частоты (429)"
+group = "Штрафы TR"
+kind = "source"
+pattern = "GIB rate limit:"
+label = "пауз лимитера"
+window = "24h"
+warn_at = 1
+crit_at = 5
+hint = "GİB ответил 429: лимиты не повышать, разобрать время и заголовки"
+
+[[journal_errors]]
+id = "openai-model"
+unit = ["ai-lead-radar-geshtrafbot", "ai-lead-radar-turkeybot", "ai-lead-radar"]
+title = "Переводчик / ИИ: ошибки модели OpenAI"
+group = "Внешние API"
+kind = "translator"
+# what the OpenAI client really logs on a retired model (seen 27.12: 257 times a day)
+pattern = '/v1/responses "HTTP/1.1 404'
+label = "ошибок модели"
+window = "1h"
+warn_at = 1
+crit_at = 20
+hint = "модель OpenAI недоступна — переводы и Lead AI не работают"
+
+# ------------------------------------------------------------------ Telegram bots (token read locally)
+[[telegram_bot]]
+id = "geshtrafbot"
+title = "ProtocolGEbot: Telegram API"
+group = "Штрафы GE"
+env_file = "/home/leadradar/ai-lead-radar/.env"
+env_key = "GESHTRAFBOT_TOKEN"
+
+[[telegram_bot]]
+id = "turkeybot"
+title = "ProtocolTRbot: Telegram API"
+group = "Штрафы TR"
+env_file = "/home/leadradar/ai-lead-radar/.env"
+env_key = "TURKEYBOT_TOKEN"
+
+[[telegram_bot]]
+id = "inviter-admin"
+title = "Админ-бот инвайтера: Telegram API"
+group = "ai-lead-radar"
+env_file = "/home/leadradar/ai-lead-radar/.env"
+env_key = "INVITER_ADMIN_BOT_TOKEN"
+
+[[telegram_bot]]
+id = "osago-ge"
+title = "OSAGO24GEbot: Telegram API"
+group = "Страхование"
+env_file = "/home/autoinsurance/auto-insurance/.env"
+env_key = "TELEGRAM_BOT_TOKEN"
+
+[[telegram_bot]]
+id = "osago-tr"
+title = "OSAGOTRbot: Telegram API"
+group = "Страхование"
+env_file = "/home/autoinsurance/auto-insurance/.env.osago24rt"
+env_key = "TELEGRAM_BOT_TOKEN"
+
+[[telegram_bot]]
+id = "rent"
+title = "@RentalTbilisiBot: Telegram API"
+group = "Рент-бот"
+env_file = "/opt/rent-agency/.env"
+env_key = "TELEGRAM_BOT_TOKEN"
+
+# ------------------------------------------------------------------ OpenAI model availability and retirement date
+[[openai_model]]
+id = "openai"
+title = "OpenAI"
+group = "Внешние API"
+kind = "translator"
+env_file = "/home/leadradar/ai-lead-radar/.env"
+env_key = "OPENAI_API_KEY"
+models = ["gpt-5.4-mini"]               # exactly the models in config/config.yaml
+every = "30m"
+warn_days = 30
+crit_days = 7
