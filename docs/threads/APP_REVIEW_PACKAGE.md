@@ -9,6 +9,39 @@
 Технические детали (OAuth, обратные вызовы, проверенные факты):
 [APP_REVIEW.md](APP_REVIEW.md). Размещение: [HOSTING.md](HOSTING.md).
 
+## 0. Что фактически требует кабинет Meta (просмотр 28.12, ничего не отправлялось)
+
+Приложение «Lead Radar», ID 3658528027653868, режим разработки.
+
+| Раздел кабинета | Что показано | Что нужно сделать |
+|---|---|---|
+| Проверка → Заявки | «Не отправлено», заявок нет. Новое правило Meta: проверяется приложение целиком — значок, название, URL политики, удаление данных. Отправленную заявку изменить нельзя | подавать только после заполнения всех полей ниже |
+| Варианты использования → «Доступ к Threads API» | `threads_basic` и `threads_keyword_search` — «Готово к тестированию»; счётчик вызовов API — **0** | нужен хотя бы один успешный вызов по каждому разрешению. Кабинет обновляет счётчик с задержкой до 24 ч; ночные вызовы монитора и `oauth_cli access-check` уже были |
+| Действия → «Добавить в запрос на проверку приложения» | Диалог: «необходимо стать поставщиком технологий… это решение нельзя будет отменить. Подтверждение компании… ответьте на все вопросы об использовании, обработке и защите данных» | **решение владельца** — необратимо. Я диалог закрыл, не продолжая |
+| Настройки → Основное | название «Lead Radar», контактный email задан. **Пусто:** URL политики конфиденциальности, URL условий, URL удаления данных, значок, категория, домены приложения, данные ответственного за защиту данных (страна по умолчанию — США) | после размещения: вставить адреса из `deploy/threads/Caddyfile.threads`; значок — `docs/threads/assets/app_icon_1024.png`; категория — «Business and pages» (или ближайшая к «Бизнес») |
+| Threads API → Настройки | Redirect: `https://localhost/threads/oauth/callback`. **Пусто:** Uninstall callback URL, Delete callback URL. Тестировщик — pharmmosttbilisi | после размещения: `…/threads/oauth/callback`, `…/threads/deauthorize`, `…/threads/data-deletion` |
+| Опубликовать | требует URL политики конфиденциальности | публикация **не нужна** для подачи и не выполнялась |
+
+### Минимальный путь до отправки заявки
+
+Шаги владельца выделены. Остальное подготовлено или выполняется мной по GO.
+
+1. GO на размещение страниц (вариант A — бесплатно, rDNS-хост; вариант B —
+   свой домен, платно). Я разворачиваю по [HOSTING.md](HOSTING.md) §5,
+   шаги 3–6. Около 30 минут, действующие сервисы не меняются.
+2. Я заполняю в кабинете URL политики, условий и удаления данных, Uninstall
+   и Delete callback, Redirect URI, значок и категорию. Поля обычные, не
+   юридические. Если кабинет попросит пароль, его вводит **владелец**.
+3. **Владелец**: реквизиты в политике и условиях (`[BUSINESS NAME]`,
+   адрес, email) — только реальные данные.
+4. **Владелец**: решение «Стать поставщиком технологий» (необратимо) и
+   подтверждение компании (Business Verification, до 14 рабочих дней,
+   нужен реальный зарегистрированный бизнес).
+5. Скринкаст (§5): я записываю по GO после шага 1. Синтетические
+   Telegram-кадры — из демо-бота ([OPERATOR_QUEUE.md](OPERATOR_QUEUE.md)).
+6. **Владелец**: ответы на вопросы об обработке данных (черновики — §8) и
+   нажатие «Отправить».
+
 ## 1. Требования Meta (официальная документация, проверено 28.12)
 
 | Требование | Источник | Наш статус |
@@ -21,9 +54,9 @@
 | Допустимое использование: «help the user manage their social media presence»; «in a consumer app is strictly prohibited»; аналитика — «aggregated and de-identified … cannot be re-identified» | /docs/permissions | см. §3: режим операторов — это управление присутствием бренда |
 | Скринкаст: (1) привязка аккаунта и запрашиваемые разрешения; (2) поиск по ключевому слову с показом публичного контента; (3) «results of the post creation in your app and in the native Threads App» | /docs/permissions | (1) и (2) — да (`/threads/review`); (3) — ручной ответ в приложении Threads + отметка в нашем инструменте, через API ничего не публикуем (§5) |
 | Видео 1080p+, интерфейс на английском, субтитры, без звука; доступ к приложению или инструкция | Submission guide | §5–6 |
-| Иконка 512–1024 px (рекомендуется 1024×1024), < 5 МБ, без товарных знаков Meta; категория | Threads use case; Submission guide | владелец |
+| Иконка 512–1024 px (рекомендуется 1024×1024), < 5 МБ, без товарных знаков Meta; категория | Threads use case; Submission guide | иконка готова: `docs/threads/assets/app_icon_1024.png` (1024×1024, PNG); категория — при заполнении |
 | Privacy Policy URL (публичный, доступный краулерам), Data deletion URL или callback, Deauthorize URL | Platform Terms 4; Threads create-an-app | реализованы, нужен публичный HTTPS-адрес ([HOSTING.md](HOSTING.md)) |
-| Data Handling Questions (ежегодно) | App Review | черновые ответы — APP_REVIEW.md §7 |
+| Data Handling Questions (ежегодно) | App Review | черновые ответы — §8 |
 | Лимиты заявок: не более 3 одновременно; за 30 дней — 15 для разработчика, 30 для portfolio | App Review | — |
 | С 22.03.2027 только публичные профили 18+ смогут использовать Threads API | developers.facebook.com/documentation/threads/overview | @pharmmosttbilisi публичный; возраст владельца аккаунта — его данные |
 
@@ -174,13 +207,29 @@
 |---|---|---|---|
 | 1 | Юрлицо для Business Verification. Российское ИП не подтверждено и рискованно. Грузинское — только если существует. Нужна юридическая проверка | владелец + юрист | — |
 | 2 | Business portfolio, привязка приложения, BV (до 14 рабочих дней) | владелец | бесплатно |
-| 3 | Публичный HTTPS-адрес: домен или rDNS-хост; Caddy + юнит на DE | владелец (домен), GO на production | домен — платно (решение) |
+| 3 | Публичный HTTPS-адрес: rDNS-хост (бесплатно) или свой домен; конфигурации готовы — `deploy/threads/` | GO владельца на размещение | rDNS — 0; домен — платно (решение) |
 | 4 | Реквизиты в политике, условиях и landing ([BRACKETED]); вычитка юристом | владелец + юрист | — |
-| 5 | Иконка 1024×1024 и категория приложения | владелец | — |
-| 6 | Нажать «Стать поставщиком технологий» (Access Verification отменена 09.10.2026); App Purpose — «own business» | владелец | — |
+| 5 | Иконка готова; категорию и иконку загружаю в кабинет после размещения | я по GO | — |
+| 6 | «Стать поставщиком технологий» — кабинет требует это для добавления разрешений в заявку (проверено 28.12); решение необратимое. App Purpose — «own business» | **владелец** | — |
 | 7 | Видео (§5) и код доступа для `/threads/review` | владелец / я по разрешению | — |
 | 8 | Пункт «post creation» в скринкасте: публикаций через API не делаем. Показ ручного ответа в приложении может не устроить ревьюера; тогда — отдельное решение о `threads_content_publish` / `threads_manage_replies` (не рекомендуется) | владелец | — |
 | 9 | Ревьюер может не счесть «спрос на лекарства» управлением присутствием бренда — риск отказа | — | — |
 | 10 | Названия препаратов могут быть «sensitive keywords»: тогда пусто даже после одобрения | Meta | — |
-| 11 | Data Handling Questions — подтверждение ответов | владелец | — |
+| 11 | Data Handling Questions — сверить черновики §8 | владелец | — |
+| 11a | Счётчик вызовов API в кабинете = 0 на 28.12. После размещения и работы монитора проверить, что по обоим разрешениям есть вызовы | я | — |
 | 12 | Отправка заявки | **владелец** | — |
+
+## 8. Вопросы об обработке данных — черновики ответов (EN)
+
+Формулировки вопросов в кабинете откроются только после шага «поставщик
+технологий». Ниже — ответы по стандартному набору Meta Data Handling.
+Владелец сверяет их и подтверждает.
+
+| Тема | Ответ (EN) |
+|---|---|
+| Data processors / service providers with access to Platform Data | "None. Platform Data is processed only on our own server (Hetzner, Germany) by our own software. It is not sent to AI services or other third parties." |
+| Responsible entity | "[BUSINESS NAME], the owner of the app and of the Threads account @pharmmosttbilisi." — только реальные реквизиты |
+| Requests from public authorities in the last 12 months | "No." |
+| Policies for public authority requests | "We review every request for legality, challenge overbroad requests, and disclose the minimum data required. We hold no post texts, usernames or user profiles; only aggregated counts and, for at most 72 hours, links to public posts." |
+| Data retention and deletion | "Post texts and usernames are never stored. Links to public posts are kept only while a task is open (max 72 hours) and are deleted on closing. Keyed hashes of post IDs and non-reversible text fingerprints are kept for 30 days for de-duplication only. Task records without links (status and timestamps, for staff statistics) are kept for 180 days. Aggregated, de-identified daily counts are kept for analytics. Users can request deletion at /threads/data-deletion-instructions; the deletion callback removes our access token immediately." |
+| Security | "TLS for all endpoints; the access token is stored with owner-only file permissions outside the code repository; administrative access to the server is limited to the owner; backups exclude the token and post links." |
