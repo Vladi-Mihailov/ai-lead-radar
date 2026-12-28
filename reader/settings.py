@@ -17,6 +17,12 @@ class ConfigError(Exception):
 _VALID_PAYMENT_BANKS = {"bank_of_georgia"}
 _POLICY_PERIOD_RE = re.compile(r"^\d+-[DY]$")
 
+# Модель OpenAI по умолчанию для всех AI-функций (перевод штрафов GE/TR, OCR,
+# Lead AI, черновики ЛС). gpt-5-mini отключена OpenAI 2026-12-11 (shutdown_date
+# в /v1/models) — с 11.12 17:10 UTC все вызовы получали 404. При следующем
+# отключении меняется одна строка здесь (и явные значения в config.yaml, если есть).
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+
 
 _LEGACY_SESSION_NAME = "reader_session"
 _DEFAULT_SESSION_NAME_LIVE = "reader_live"
@@ -142,7 +148,7 @@ class FineMonitorSettings(BaseModel):
     # (см. reader/main.py/reader/public_bot/main.py — тот же приём, что и
     # "insurance ocr": отсутствие ключа не ошибка запуска, просто клиенты
     # видят оригинальный грузинский текст вместо перевода).
-    translation_model: str = "gpt-5-mini"
+    translation_model: str = DEFAULT_OPENAI_MODEL
 
     # GeorgiaPublicFineFeedJob (см. задачу "Georgia fines incremental
     # public-feed monitoring") — ОТДЕЛЬНЫЙ от per-car check_times/
@@ -460,7 +466,7 @@ class OcrSettings(BaseModel):
     всего Reader."""
 
     openai_api_key: str | None = None
-    vision_model: str = "gpt-5-mini"
+    vision_model: str = DEFAULT_OPENAI_MODEL
     service_chat_id: int | str | None = None
     allowed_user_ids: list[int] = Field(default_factory=list)
     # Сколько ждать без новых сообщений той же альбомной группы, прежде
@@ -488,7 +494,7 @@ class LeadAiSettings(BaseModel):
 
     enabled: bool = False
     recipient: int | str | None = None
-    model: str = "gpt-5-mini"
+    model: str = DEFAULT_OPENAI_MODEL
 
 
 class PublicBotSettings(BaseModel):
@@ -566,7 +572,7 @@ class DmOutreachSettings(BaseModel):
     конкретной кампании — только через admin-бот (dm_campaigns.enabled).
     OPENAI_API_KEY — общий (settings.ocr.openai_api_key), второй не заводится."""
 
-    model: str = "gpt-5-mini"
+    model: str = DEFAULT_OPENAI_MODEL
     # Сколько ждать после вопроса, чтобы собрать ответы других участников.
     context_wait_seconds: int = Field(default=180, ge=0)
     recent_message_retention_hours: float = Field(default=48, gt=0)
@@ -862,7 +868,7 @@ def load_settings(config_path: Path) -> Settings:
                 archive_check_hour=int(fine_monitor_raw.get("archive_check_hour", 4)),
                 archive_interval_days=int(fine_monitor_raw.get("archive_interval_days", 30)),
                 archive_daily_limit=int(fine_monitor_raw.get("archive_daily_limit", 200)),
-                translation_model=fine_monitor_raw.get("translation_model", "gpt-5-mini"),
+                translation_model=fine_monitor_raw.get("translation_model", DEFAULT_OPENAI_MODEL),
                 public_feed_enabled=bool(fine_monitor_raw.get("public_feed_enabled", False)),
                 public_feed_times=[
                     _parse_check_time(value)
@@ -992,7 +998,7 @@ def load_settings(config_path: Path) -> Settings:
             ),
             ocr=OcrSettings(
                 openai_api_key=os.getenv("OPENAI_API_KEY") or None,
-                vision_model=ocr_raw.get("vision_model", "gpt-5-mini"),
+                vision_model=ocr_raw.get("vision_model", DEFAULT_OPENAI_MODEL),
                 service_chat_id=(
                     _normalize_chat_id(ocr_raw["service_chat_id"])
                     if ocr_raw.get("service_chat_id") else None
@@ -1012,7 +1018,7 @@ def load_settings(config_path: Path) -> Settings:
                     _normalize_chat_id(lead_ai_raw["recipient"])
                     if lead_ai_raw.get("recipient") else None
                 ),
-                model=lead_ai_raw.get("model", "gpt-5-mini"),
+                model=lead_ai_raw.get("model", DEFAULT_OPENAI_MODEL),
             ),
             public_bot=PublicBotSettings(
                 trusted_operator_user_ids=list(
