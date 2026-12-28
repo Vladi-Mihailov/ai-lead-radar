@@ -157,6 +157,7 @@ class Bot:
         register(self.client, controller, known_users_repository=known, esim=self.shop)
         self.last: dict[int, list] = {}
         self.outbox_log: list = []
+        self.shown_upto: dict[int, int] = {}   # per chat: outbox entries already shown in the document
         self.telegram = FakeTelegram(self.outbox_log)
 
     async def text(self, user: int, text: str) -> list:
@@ -181,8 +182,9 @@ class Bot:
         raise LookupError(f"{self.code}: no button «{label}» for {user}")
 
     async def deliveries(self, user: int, *, until_kind: str | None = None, timeout: float = 90.0) -> list:
-        """Run the bot's outbox poller until something arrives for this chat (install QR if asked)."""
-        start = len(self.outbox_log)
+        """Run the bot's outbox poller until something arrives for this chat (install QR if asked). Returns every
+        message for this chat not shown yet, including ones the poller sent while waiting for another chat."""
+        start = self.shown_upto.get(user, 0)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             await self.shop.deliver_pending(self.telegram)
@@ -190,9 +192,16 @@ class Bot:
             if mine and (until_kind is None or any(e[0] == until_kind for e in mine)):
                 await asyncio.sleep(1.5)
                 await self.shop.deliver_pending(self.telegram)
-                return [e for e in self.outbox_log[start:] if e[3] == user]
+                return self._seen(user, start)
             await asyncio.sleep(1.0)
-        return [e for e in self.outbox_log[start:] if e[3] == user]
+        return self._seen(user, start)
+
+    def _seen(self, user: int, start: int) -> list:
+        """Delivered messages are on the customer's screen too: their buttons can be pressed next."""
+        delivered = [e for e in self.outbox_log[start:] if e[3] == user]
+        self.shown_upto[user] = len(self.outbox_log)
+        self.last[user] = [*self.last.get(user, []), *delivered]
+        return delivered
 
     async def close(self) -> None:
         await self.shop.aclose()
