@@ -174,5 +174,53 @@ def test_cli_external_exit_code(env, tmp_path, monkeypatch, capsys):
     """CLI без --notify ничего не отправляет; код возврата = худший уровень."""
     monkeypatch.setattr(health, "evaluate", lambda *a, **k: [health.Check("monitor", health.CRITICAL, "x")])
     monkeypatch.setattr("reader.threads_monitor.config.load_threads_config", lambda *a, **k: env.cfg)
+    monkeypatch.setattr(health, "ThreadsRepository", lambda *a, **k: _KeepOpen(env.repo))  # не рабочая БД
     assert health.main(["--external", "--json"]) == 2
     assert '"monitor"' in capsys.readouterr().out
+
+
+class _KeepOpen:
+    def __init__(self, repo):
+        self._repo = repo
+
+    def __getattr__(self, name):
+        return getattr(self._repo, name)
+
+    def close(self):
+        pass
+
+
+class _FailingNotifier:
+    def __init__(self):
+        self.calls = 0
+
+    async def send(self, recipient_id, text):
+        self.calls += 1
+        return False
+
+
+async def test_failed_alert_is_retried_next_time(env):
+    """Сообщение не дошло ни до кого — состояние не запоминается, следующая
+    проверка пробует снова."""
+    checks = [health.Check("monitor", health.CRITICAL, "процесс монитора не работает")]
+    failing = _FailingNotifier()
+    assert not await health.notify_change(env.repo, failing, tuple(ADMINS), checks, state_key=health.STATE_HEALTH_EXTERNAL)
+    assert env.repo.get_state(health.STATE_HEALTH_EXTERNAL) is None and failing.calls == 2
+    ok = LogNotifier()
+    assert await health.notify_change(env.repo, ok, tuple(ADMINS), checks, state_key=health.STATE_HEALTH_EXTERNAL)
+
+
+def test_cli_external_notify_sends_only_monitor_and_exit_zero(env, monkeypatch, capsys):
+    sent = {}
+
+    async def fake_notify(cfg, repo, checks):
+        sent["keys"] = [c.key for c in checks]
+
+    monkeypatch.setattr(health, "evaluate", lambda *a, **k: [
+        health.Check("monitor", health.CRITICAL, "x"), health.Check("token", health.WARN, "y")])
+    monkeypatch.setattr(health, "_notify", fake_notify)
+    monkeypatch.setattr("reader.threads_monitor.config.load_threads_config", lambda *a, **k: env.cfg)
+    monkeypatch.setattr(health, "ThreadsRepository", lambda *a, **k: _KeepOpen(env.repo))  # не рабочая БД
+    assert health.main(["--external", "--notify", "--exit-zero"]) == 0
+    assert sent["keys"] == ["monitor"]  # о токене сообщает самопроверка монитора — без дублей
+    capsys.readouterr()

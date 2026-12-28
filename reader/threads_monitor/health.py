@@ -159,13 +159,18 @@ def problem_key(checks: list[Check]) -> str:
 
 async def notify_change(repo: ThreadsRepository, notifier: Notifier, recipients: tuple[int, ...],
                         checks: list[Check], *, state_key: str) -> bool:
-    """Сообщить получателям, если набор проблем изменился (и о восстановлении)."""
+    """Сообщить получателям, если набор проблем изменился (и о восстановлении).
+
+    Состояние запоминается, только если сообщение дошло хотя бы до одного
+    получателя: при сбое сети / Telegram попытка повторится в следующий раз."""
     key = problem_key(checks)
     previous = repo.get_state(state_key)
     if previous == key or (previous is None and key == OK):
         return False
+    delivered = await notify_all(notifier, recipients, format_alert(checks))
+    if recipients and delivered == 0:
+        return False
     repo.set_state(state_key, key)
-    await notify_all(notifier, recipients, format_alert(checks))
     return True
 
 
@@ -208,7 +213,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--external", action="store_true",
                         help="запуск снаружи монитора (таймер): проверить и сам процесс монитора")
     parser.add_argument("--notify", action="store_true",
-                        help="при смене состояния написать администраторам (Bot API, THREADS_NOTIFY_BOT_TOKEN)")
+                        help="при смене состояния написать администраторам (бот из notifications.bot_token_env_var)")
+    parser.add_argument("--exit-zero", action="store_true",
+                        help="код 0 при любом результате проверки (для таймера: сбой самой проверки — код 1)")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent.parent
     cfg = load_threads_config(root / args.config, root=root)
@@ -219,7 +226,10 @@ def main(argv: list[str] | None = None) -> int:
         checks = evaluate(cfg, repo, tokens, datetime.now(timezone.utc), external=args.external)
         if args.notify:
             import asyncio
-            asyncio.run(_notify(cfg, repo, checks))
+            # Снаружи сообщаем только о том, чего не видит самопроверка
+            # монитора (жив ли сам процесс), иначе каждое сообщение пришло бы дважды.
+            to_send = [c for c in checks if c.key == "monitor"] if args.external else checks
+            asyncio.run(_notify(cfg, repo, to_send))
     finally:
         repo.close()
     level = overall(checks)
@@ -229,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Состояние: {level}")
         for c in checks:
             print(f"[{c.level}] {c.key}: {c.text}")
-    return _RANK[level]
+    return 0 if args.exit_zero else _RANK[level]
 
 
 async def _notify(cfg: ThreadsMonitorConfig, repo: ThreadsRepository, checks: list[Check]) -> None:
@@ -242,8 +252,10 @@ async def _notify(cfg: ThreadsMonitorConfig, repo: ThreadsRepository, checks: li
     load_dotenv(cfg.root / ".env")
     recipients = tuple(sorted({r for d in cfg.enabled_directions() for r in d.alert_recipients}))
     token = os.getenv(cfg.notifications.bot_token_env_var)
+    use_bot = cfg.notifications.transport == "bot_api" and token
     async with httpx.AsyncClient(timeout=20) as http:
-        notifier = (BotApiNotifier(http, token, cfg.notifications.allowed_recipient_ids) if token else LogNotifier())
+        notifier = (BotApiNotifier(http, token, cfg.notifications.allowed_recipient_ids) if use_bot
+                    else LogNotifier())
         await notify_change(repo, notifier, recipients, checks, state_key=STATE_HEALTH_EXTERNAL)
 
 
