@@ -50,8 +50,10 @@ reader/inviter_admin_bot (существующая админка)
 | `stats.py`, `texts.py`, `excel_export.py` | периоды, сводки, тексты Telegram, xlsx (без openpyxl) |
 | `panel.py` | экраны раздела админки (без Telethon) |
 | `intake.py` | добровольная заявка клиента с согласием (отдельно от мониторинга) |
-| `oauth_cli.py` | авторизация, обмен кода, refresh, пробный поиск |
-| `reader/pharmbridge/` | «ФармМост»: анонимный опрос и отдельная заявка на связь — своя БД, с Threads не связан |
+| `oauth_cli.py` | авторизация, обмен кода, refresh, пробный поиск, `access-check` (свои / чужие публикации в выдаче — права по факту, не по HTTP 200) |
+| `meta_callbacks.py` | для App Review: Deauthorize и Data Deletion callbacks (signed_request), статус удаления, страницы `docs/threads/legal/`, OAuth redirect (код принимается только при совпавшем `state`) |
+| `reader/pharmbridge/` | «ФармМост»: анонимный опрос, отдельная заявка на связь, ручные наблюдения, аналитика трёх источников — своя БД; Threads читается только на чтение и только при подтверждённых правах ([PHARMBRIDGE.md](PHARMBRIDGE.md)) |
+| `reader/pharmbridge_bot/` | отдельный клиентский Telegram-бот «ФармМост» (свой токен и сессия, выключен в конфиге) |
 
 ## Данные и приватность
 
