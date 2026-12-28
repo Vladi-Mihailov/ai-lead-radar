@@ -13,6 +13,13 @@
 - Пагинация для keyword_search не задокументирована: если в ответе есть
   paging.cursors.after, читаем следующую страницу (не больше
   max_pages_per_query); иначе одна страница.
+- Ответ размером ровно limit (at_limit) значит: в окне since…until могли
+  остаться более старые публикации. Сборщик тогда дозапрашивает окно с
+  until = самая старая полученная публикация (см. jobs.py), а не считает
+  окно прочитанным.
+- own_post_ids(): GET /me/threads?fields=id (разрешение threads_basic) —
+  только id собственных публикаций для проверки прав (coverage.py); в БД
+  не пишутся.
 
 Сырые ответы и тексты ошибок не логируются (могут содержать текст
 публикаций); в лог — только статус и код.
@@ -81,6 +88,8 @@ class SearchResult:
     paging_seen: bool = False
     skipped: int = 0
     errors: list[str] = field(default_factory=list)
+    limit: int = 0
+    at_limit: bool = False
 
 
 def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
@@ -229,17 +238,21 @@ class ThreadsApiClient:
 
     async def keyword_search(
         self, query: str, *, search_type: str = "RECENT", since: int | None = None, limit: int | None = None,
+        until: int | None = None,
     ) -> SearchResult:
+        page_limit = min(100, limit or self._cfg.results_per_query)
         params = {
             "q": query,
             "search_type": search_type,
             "search_mode": "KEYWORD",
             "fields": ",".join(self._cfg.fields),
-            "limit": str(min(100, limit or self._cfg.results_per_query)),
+            "limit": str(page_limit),
         }
         if since is not None:
             params["since"] = str(max(MIN_SINCE, int(since)))
-        result = SearchResult(posts=[], pages=0, http_calls=0)
+        if until is not None:
+            params["until"] = str(max(MIN_SINCE, int(until)))
+        result = SearchResult(posts=[], pages=0, http_calls=0, limit=page_limit)
         url = f"{self.base}/keyword_search"
         while True:
             response = await self._get(url, params)
@@ -274,8 +287,29 @@ class ThreadsApiClient:
                 cursors = paging.get("cursors") or {}
                 after = cursors.get("after") if isinstance(cursors, dict) else None
             if not after or result.pages >= self._cfg.max_pages_per_query or not items:
+                # Последняя прочитанная страница полная — в окне могли остаться
+                # публикации старше (курсора нет или страниц больше не читаем).
+                result.at_limit = len(items or []) >= page_limit
                 return result
             params = dict(params, after=str(after))
+
+    async def own_post_ids(self, *, max_pages: int = 3) -> set[str]:
+        """id собственных публикаций владельца токена (только поле id)."""
+        url = f"{self.base}/me/threads"
+        params = {"fields": "id", "limit": "100"}
+        out: set[str] = set()
+        for _ in range(max_pages):
+            response = await self._get(url, params)
+            payload = response.json() if response.content else {}
+            for item in (payload.get("data") if isinstance(payload, dict) else None) or []:
+                if isinstance(item, dict) and item.get("id"):
+                    out.add(str(item["id"]))
+            paging = payload.get("paging") if isinstance(payload, dict) else None
+            after = ((paging or {}).get("cursors") or {}).get("after") if isinstance(paging, dict) else None
+            if not after:
+                break
+            params = dict(params, after=str(after))
+        return out
 
     async def refresh_long_lived_token(self, token: str) -> tuple[str, int]:
         """GET /refresh_access_token?grant_type=th_refresh_token — токену

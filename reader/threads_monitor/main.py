@@ -112,7 +112,9 @@ class Runtime:
         return [
             ThreadsCollectorJob(self.cfg, self.repo, self.planner, self.specs, self.processors, client, self.tokens, notifier),
             ThreadsTokenJob(self.cfg, self.repo, self.tokens, client, notifier),
-            ThreadsDailyReportJob(self.cfg, self.repo, notifier, min_term_occurrences=min_terms),
+            ThreadsDailyReportJob(
+                self.cfg, self.repo, notifier, min_term_occurrences=min_terms, token_store=self.tokens, specs=self.specs,
+            ),
             ThreadsMaintenanceJob(self.cfg, self.repo, text_window=NEAR_DUPLICATE_WINDOW),
         ]
 

@@ -13,7 +13,8 @@
 # в .env / data/threads/ (chmod 600), никогда в этом файле.
 
 api:
-  base_url: https://graph.threads.net
+  # Документация Meta допускает graph.threads.com и graph.threads.net; примеры — .com.
+  base_url: https://graph.threads.com
   api_version: v1.0
   request_timeout_seconds: 20
   # Повторы только для временных ошибок (сеть, 5xx); 429 — по Retry-After.
@@ -27,6 +28,10 @@ api:
   # страница — отдельный HTTP-запрос и, по документации Meta, отдельный
   # запрос в счёт лимита keyword search, поэтому по умолчанию 1.
   max_pages_per_query: 1
+  # Ответ ровно в results_per_query публикаций: окно дочитывается запросами
+  # с until (не больше стольких; каждый — в счёт лимита). Если и тогда ответ
+  # полный — окно помечается обрезанным, режим источника «частичные данные».
+  max_window_splits: 3
   # Только эти поля запрашиваются у API: username/permalink НЕ запрашиваются
   # вовсе (минимизация данных, см. docs/threads/ARCHITECTURE.md).
   fields: [id, text, timestamp, media_type]

@@ -32,6 +32,7 @@ from reader.threads_monitor.factory import build_classifier
 from reader.threads_monitor.panel import ThreadsPanelService
 from reader.threads_monitor.processor import DirectionProcessor, ThreadsPost
 from reader.threads_monitor.storage import ThreadsRepository
+from reader.threads_monitor import texts as texts_mod
 
 _TRUSTED = 111222333
 _OTHER = 999888777
@@ -78,6 +79,26 @@ class _Fixture:
         )
         posts = [ThreadsPost(id=i, text=t, timestamp=NOW - timedelta(minutes=5)) for i, t in texts_and_ids]
         await processor.process(posts, query_key="q", now=NOW)
+
+    def grant_public_access(self, tmp_path, *, ok_checks=None):
+        """Источник «публичный поиск подтверждён»: действующий токен, чужие
+        публикации в выдаче, наблюдение с начала суток и выполненные проверки."""
+        from reader.threads_monitor import coverage as cov
+        from reader.threads_monitor.storage import format_time
+        from reader.threads_monitor.token_store import TokenRecord, TokenStore
+        TokenStore(tmp_path / "token.json").save(TokenRecord("TEST-TOKEN-000000000", NOW, NOW + timedelta(days=40)))
+        self.repo.set_state(cov.STATE_RIGHTS, cov.RIGHTS_PUBLIC)
+        self.repo.set_state(cov.STATE_PUBLIC_SEEN_AT, format_time(NOW - timedelta(hours=1)))
+        self.repo.set_state(cov.STATE_OBSERVATION_START, format_time(NOW - timedelta(days=60)))
+        self.repo.set_state(cov.STATE_LAST_SUCCESS, format_time(NOW - timedelta(minutes=10)))
+        today = self.panel.period("today")
+        for i in range(61):
+            day = today.start - timedelta(days=60 - i)
+            if ok_checks is None:  # выполнены все плановые проверки дня (сегодня — к NOW)
+                n = cov.coverage(self.repo, day, day, per_day=self.panel._per_day, now=NOW).planned
+            else:
+                n = ok_checks
+            self.repo.incr(day.isoformat(), "", cov.C_OK, n)
 
     def click(self, data, user=_TRUSTED):
         return self.controller.handle_threads_callback(data, chat_id=_CHAT, telegram_user_id=user)
@@ -151,7 +172,8 @@ async def test_section_button_opens_menu_with_all_items(fx):
     assert reply.text.startswith(TITLE)
     assert _labels(reply) == [
         "📊 Спрос сегодня", "📈 Динамика спроса", "💊 Популярные препараты", "🆕 Новые препараты",
-        "🚚 Спрос на доставку", "📥 Входящие заявки", "📋 Статистика", "📤 Выгрузить Excel", "⚙️ Настройки",
+        "🚚 Спрос на доставку", "📥 Входящие заявки", "📋 Статистика", "📤 Выгрузить Excel",
+        "📡 Источник данных", "⚙️ Настройки",
     ]
 
 
@@ -186,7 +208,8 @@ def test_all_callback_data_fit_telegram_limit():
 
 # ---------------- экраны ----------------
 
-async def test_today_products_stats_show_aggregates_only(fx):
+async def test_today_products_stats_show_aggregates_only(fx, tmp_path):
+    fx.grant_public_access(tmp_path)
     secret = "Пишите @buyer_handle, ищу в Тбилиси Оземпик и Мунджаро, где есть?"
     await fx.ingest([("1", secret), ("2", "Сколько стоит Оземпик в Тбилиси?"), ("3", "Продаю Оземпик, Тбилиси, пишите в лс")])
     today = fx.click(cb.view("medicine_tbilisi", cb.VIEW_TODAY))
@@ -197,6 +220,53 @@ async def test_today_products_stats_show_aggregates_only(fx):
     assert "Реклама продавцов — 1" in stats.text
     for reply in (today, products, stats):
         assert "@buyer_handle" not in reply.text and "где есть" not in reply.text
+        assert "🟢 публичный поиск подтверждён" in reply.text
+
+
+async def test_market_screens_blocked_without_confirmed_access(fx):
+    """Нет токена / права не подтверждены — статистики рынка нет, есть статус."""
+    await fx.ingest([("2", "Сколько стоит Оземпик в Тбилиси?")])
+    for view in (cb.VIEW_TODAY, cb.VIEW_PRODUCTS, cb.VIEW_STATS, cb.VIEW_TREND, cb.VIEW_DELIVERY):
+        reply = fx.click(cb.view("medicine_tbilisi", view, "7d"))
+        assert "⛔ нет доступа" in reply.text, view
+        assert "Оземпик" not in reply.text and "Всего запросов" not in reply.text, view
+
+
+async def test_token_alone_does_not_unlock_market(fx, tmp_path):
+    """HTTP 200 и токен ничего не доказывают: без чужих публикаций в выдаче
+    права неизвестны, а при выдаче только своих — «только свои посты»."""
+    from reader.threads_monitor import coverage as cov
+    from reader.threads_monitor.token_store import TokenRecord, TokenStore
+    TokenStore(tmp_path / "token.json").save(TokenRecord("TEST-TOKEN-000000000", NOW, NOW + timedelta(days=40)))
+    await fx.ingest([("2", "Сколько стоит Оземпик в Тбилиси?")])
+    reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_TODAY))
+    assert "⛔ нет доступа" in reply.text and "Оземпик" not in reply.text
+    fx.repo.set_state(cov.STATE_RIGHTS, cov.RIGHTS_OWN)
+    reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_TODAY))
+    assert "🟡 только свои посты" in reply.text and "Всего запросов" not in reply.text
+
+
+async def test_partial_coverage_marks_numbers_and_hides_dynamics(fx, tmp_path):
+    fx.grant_public_access(tmp_path, ok_checks=1)
+    await fx.ingest([("2", "Сколько стоит Оземпик в Тбилиси?")])
+    reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_STATS, "7d"))
+    assert "🟠 частичные данные" in reply.text
+    assert "Релевантных запросов (Тбилиси) — 1" in reply.text
+    assert texts_mod.NOT_COMPARABLE in reply.text
+    assert "Релевантных запросов (Тбилиси) — 1 (" not in reply.text
+
+
+def test_source_screen_shows_status_without_secrets(fx, tmp_path):
+    fx.grant_public_access(tmp_path)
+    reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_SOURCE))
+    assert "📡" in reply.text and "🟢 публичный поиск подтверждён" in reply.text
+    assert "TEST-TOKEN" not in reply.text and "0000" not in reply.text
+    assert "🔄 Обновить" in _labels(reply)
+
+
+def test_source_screen_no_access_by_default(fx):
+    reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_SOURCE))
+    assert "⛔ нет доступа" in reply.text
 
 
 def test_period_buttons_mark_current_and_switch(fx):
@@ -206,11 +276,28 @@ def test_period_buttons_mark_current_and_switch(fx):
     assert "• 7 дн" in _labels(reply) and "7 дней" in reply.text
 
 
-def test_excel_reply_carries_xlsx_document(fx):
+def _sheet_names(content):
+    import io
+    import re
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        return re.findall(r'<sheet name="([^"]+)"', z.read("xl/workbook.xml").decode("utf-8"))
+
+
+def test_excel_reply_carries_xlsx_document(fx, tmp_path):
+    fx.grant_public_access(tmp_path)
     reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_EXCEL, "30d"))
     filename, content = reply.document
     assert filename.startswith("threads_medicine_tbilisi_") and filename.endswith(".xlsx")
     assert content[:2] == b"PK"
+    names = _sheet_names(content)
+    assert "Источник" in names and len(names) > 1
+
+
+def test_excel_without_access_has_only_source_sheet(fx):
+    reply = fx.click(cb.view("medicine_tbilisi", cb.VIEW_EXCEL, "30d"))
+    _, content = reply.document
+    assert _sheet_names(content) == ["Источник"]
 
 
 async def test_custom_period_flow(fx):

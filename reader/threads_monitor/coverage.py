@@ -1,0 +1,309 @@
+"""Статус источника Threads и полнота наблюдения.
+
+Три разных вопроса, которые нельзя смешивать:
+
+1. Права доступа — видит ли поиск ЧУЖИЕ публикации. HTTP 200 и наличие
+   токена этого не доказывают: без одобренного threads_keyword_search Meta
+   ищет только по публикациям самого владельца токена. Поэтому права
+   определяются по факту выдачи: id из выдачи сравниваются с id
+   собственных публикаций (GET /me/threads?fields=id). id своих
+   публикаций держатся только в памяти процесса, в БД не пишутся.
+   - unknown — сравнить ещё не с чем (не было выдачи или своих id);
+   - own_only — вся непустая выдача состоит из своих публикаций;
+   - public — в выдаче была чужая публикация (действует PUBLIC_EVIDENCE_DAYS).
+2. Здоровье API — последняя успешная проверка, ошибки, 429, остановка.
+3. Полнота наблюдения — сколько плановых проверок выполнено, сколько
+   пропущено и почему, сколько ответов пусты, сколько упёрлись в limit.
+
+Режим источника (что показывать владельцу):
+- demo — локальное демо на синтетических данных (отдельная БД);
+- no_access — нет токена, токен недействителен, нет разрешения или права
+  не подтверждены: статистику рынка НЕ показываем;
+- own_only — поиск видит только свои публикации: статистику рынка НЕ
+  показываем;
+- public_confirmed — чужие публикации видны и за период выполнено не
+  меньше COMPLETE_RATIO плановых проверок без обрезанных окон;
+- partial — чужие публикации видны, но наблюдение неполное (пропуски,
+  ошибки, 429, обрезанные окна): цифры показываются с пометкой, динамика —
+  только при сопоставимом покрытии.
+
+Пропуск проверки или ошибка — не «нулевой спрос»: «Ничего не найдено в
+доступной выдаче» пишется только после успешных проверок.
+"""
+
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+
+from reader.threads_monitor.storage import ThreadsRepository, day_range, format_time, parse_time
+
+MODE_DEMO = "demo"
+MODE_NO_ACCESS = "no_access"
+MODE_OWN_ONLY = "own_only"
+MODE_PUBLIC = "public_confirmed"
+MODE_PARTIAL = "partial"
+MODE_LABELS = {
+    MODE_DEMO: "🧪 демо (синтетические данные)",
+    MODE_NO_ACCESS: "⛔ нет доступа",
+    MODE_OWN_ONLY: "🟡 только свои посты",
+    MODE_PUBLIC: "🟢 публичный поиск подтверждён",
+    MODE_PARTIAL: "🟠 частичные данные",
+}
+MARKET_MODES = frozenset({MODE_DEMO, MODE_PUBLIC, MODE_PARTIAL})
+
+RIGHTS_UNKNOWN = "unknown"
+RIGHTS_OWN = "own_only"
+RIGHTS_PUBLIC = "public"
+RIGHTS_LABELS = {
+    RIGHTS_UNKNOWN: "не подтверждены (чужих публикаций в выдаче ещё не было)",
+    RIGHTS_OWN: "выдача содержит только собственные публикации (threads_keyword_search не одобрен?)",
+    RIGHTS_PUBLIC: "в выдаче есть чужие публикации — публичный поиск работает",
+}
+
+STATE_RIGHTS = "access_rights"
+STATE_RIGHTS_AT = "access_rights_at"
+STATE_PUBLIC_SEEN_AT = "access_public_seen_at"
+STATE_LAST_SUCCESS = "last_success_at"
+STATE_DEMO = "demo_mode"
+STATE_OBSERVATION_START = "observation_started_at"
+
+PUBLIC_EVIDENCE_DAYS = 7
+COMPLETE_RATIO = 0.9
+COMPARABLE_DIFF = 0.1
+
+# Счётчики thr_counters (direction = "": поисковые запросы общие).
+C_OK = "query_ok"
+C_EMPTY = "query_empty"
+C_FAILED = "query_failed"
+C_AT_LIMIT = "query_at_limit"
+C_SPLITS = "query_splits"
+C_TRUNCATED = "query_truncated"
+C_MISSED_RATE_LIMIT = "slots_missed_rate_limit"
+C_MISSED_ERROR = "slots_missed_error"
+C_RATE_LIMITED = "api_rate_limited"
+
+
+# ---------------- права доступа ----------------
+
+class AccessTracker:
+    """Права на чужие публикации — по факту выдачи (см. модуль)."""
+
+    def __init__(self, repo: ThreadsRepository, *, refresh: timedelta = timedelta(hours=24)):
+        self._repo = repo
+        self._refresh = refresh
+        self._own: frozenset[str] | None = None
+        self._own_at: datetime | None = None
+
+    async def refresh_own(self, fetch: Callable[[], Awaitable[Iterable[str]]] | None, now: datetime) -> None:
+        if fetch is None:
+            return
+        if self._own_at is not None and now - self._own_at < self._refresh:
+            return
+        self._own_at = now
+        try:
+            self._own = frozenset(str(x) for x in await fetch())
+        except Exception:  # noqa: BLE001 — без своих id права просто остаются неизвестными
+            self._own = None
+
+    @property
+    def has_own_ids(self) -> bool:
+        return self._own is not None
+
+    def observe(self, post_ids: Iterable[str], now: datetime) -> str:
+        ids = [str(i) for i in post_ids]
+        current = rights(self._repo, now)
+        if not ids or self._own is None:
+            return current
+        if any(i not in self._own for i in ids):
+            self._repo.set_state(STATE_RIGHTS, RIGHTS_PUBLIC)
+            self._repo.set_state(STATE_PUBLIC_SEEN_AT, format_time(now))
+            self._repo.set_state(STATE_RIGHTS_AT, format_time(now))
+            return RIGHTS_PUBLIC
+        if current != RIGHTS_PUBLIC:
+            self._repo.set_state(STATE_RIGHTS, RIGHTS_OWN)
+            self._repo.set_state(STATE_RIGHTS_AT, format_time(now))
+            return RIGHTS_OWN
+        return current
+
+    def revoke(self, now: datetime) -> None:
+        """Разрешение отозвано / токен недействителен: права снова неизвестны."""
+        self._repo.set_state(STATE_RIGHTS, RIGHTS_UNKNOWN)
+        self._repo.set_state(STATE_PUBLIC_SEEN_AT, None)
+        self._repo.set_state(STATE_RIGHTS_AT, format_time(now))
+
+
+def rights(repo: ThreadsRepository, now: datetime) -> str:
+    value = repo.get_state(STATE_RIGHTS) or RIGHTS_UNKNOWN
+    if value == RIGHTS_PUBLIC:
+        seen = repo.get_state(STATE_PUBLIC_SEEN_AT)
+        if not seen or now - parse_time(seen) > timedelta(days=PUBLIC_EVIDENCE_DAYS):
+            return RIGHTS_UNKNOWN
+    return value
+
+
+# ---------------- полнота наблюдения ----------------
+
+def planned_per_day(intervals_minutes: Iterable[int], usable_per_window: int, window_hours: int) -> int:
+    """Плановых проверок в сутки: каждый запрос — раз в свой интервал, но не
+    больше бюджета (usable за window_hours, пересчитанного на сутки)."""
+    wanted = sum(max(1, 1440 // max(1, int(m))) for m in intervals_minutes)
+    cap = int(usable_per_window * 24 / max(1, window_hours))
+    return min(wanted, cap)
+
+
+@dataclass(frozen=True)
+class Coverage:
+    start: date
+    end: date
+    planned: int = 0
+    ok: int = 0
+    empty: int = 0
+    failed: int = 0
+    at_limit: int = 0
+    splits: int = 0
+    truncated: int = 0
+    missed_rate_limit: int = 0
+    missed_error: int = 0
+    rate_limited: int = 0
+    started: bool = False
+
+    @property
+    def ratio(self) -> float:
+        return min(1.0, self.ok / self.planned) if self.planned else 0.0
+
+    @property
+    def observed(self) -> bool:
+        return self.ok > 0
+
+    @property
+    def missed(self) -> int:
+        return max(0, self.planned - self.ok)
+
+    @property
+    def complete(self) -> bool:
+        return self.planned > 0 and self.ratio >= COMPLETE_RATIO and self.truncated == 0
+
+
+def _observation_start(repo: ThreadsRepository) -> datetime | None:
+    raw = repo.get_state(STATE_OBSERVATION_START)
+    return parse_time(raw) if raw else None
+
+
+def _planned_for_day(day: date, obs_start: datetime | None, per_day: int, now: datetime, tz) -> float:
+    """Плановых проверок за сутки по Тбилиси — пропорционально времени
+    наблюдения (с начала наблюдения и до «сейчас»)."""
+    if obs_start is None:
+        return 0.0
+    day_begin = datetime.combine(day, time(0, 0), tzinfo=tz).astimezone(timezone.utc)
+    begin = max(day_begin, obs_start)
+    finish = min(day_begin + timedelta(days=1), now)
+    return per_day * (finish - begin).total_seconds() / 86400 if finish > begin else 0.0
+
+
+def coverage_by_day(
+    repo: ThreadsRepository, start: date, end: date, *, per_day: int, now: datetime,
+) -> dict[str, tuple[int, int]]:
+    """{день: (выполнено, плановых)} — для пометок в динамике по дням."""
+    obs_start = _observation_start(repo)
+    counters = repo.counters_by_day("", start.isoformat(), end.isoformat())
+    out = {}
+    for day in day_range(start, end):
+        planned = int(round(_planned_for_day(date.fromisoformat(day), obs_start, per_day, now, repo.tz)))
+        out[day] = (int(counters.get(day, {}).get(C_OK, 0)), planned)
+    return out
+
+
+def coverage(
+    repo: ThreadsRepository, start: date, end: date, *, per_day: int, now: datetime,
+) -> Coverage:
+    obs_start = _observation_start(repo)
+    planned = sum(
+        _planned_for_day(date.fromisoformat(day), obs_start, per_day, now, repo.tz) for day in day_range(start, end)
+    )
+    c = repo.counters("", start.isoformat(), end.isoformat())
+    return Coverage(
+        start=start, end=end, planned=int(round(planned)),
+        ok=int(c.get(C_OK, 0)), empty=int(c.get(C_EMPTY, 0)), failed=int(c.get(C_FAILED, 0)),
+        at_limit=int(c.get(C_AT_LIMIT, 0)), splits=int(c.get(C_SPLITS, 0)), truncated=int(c.get(C_TRUNCATED, 0)),
+        missed_rate_limit=int(c.get(C_MISSED_RATE_LIMIT, 0)), missed_error=int(c.get(C_MISSED_ERROR, 0)),
+        rate_limited=int(c.get(C_RATE_LIMITED, 0)), started=obs_start is not None,
+    )
+
+
+def _volume_gap(a: Coverage, b: Coverage) -> float:
+    big = max(a.planned, b.planned)
+    return abs(a.planned - b.planned) / big if big else 1.0
+
+
+def comparable(a: Coverage | None, b: Coverage | None) -> bool:
+    """Динамика показывается, только если оба периода наблюдались почти
+    полностью, с близкой полнотой и сравнимым объёмом наблюдения (иначе,
+    например, половина сегодняшнего дня сравнивалась бы с целыми вчерашними
+    сутками)."""
+    if a is None or b is None:
+        return False
+    return (
+        a.complete and b.complete and abs(a.ratio - b.ratio) <= COMPARABLE_DIFF
+        and _volume_gap(a, b) <= COMPARABLE_DIFF
+    )
+
+
+def not_comparable_reason(a: Coverage | None, b: Coverage | None) -> str:
+    if b is None or b.planned == 0:
+        return "за предыдущий период наблюдения не было"
+    if a is None or a.planned == 0:
+        return "за текущий период наблюдения не было"
+    if _volume_gap(a, b) > COMPARABLE_DIFF:
+        return "период ещё идёт или наблюдение начато позже — объём проверок несравним"
+    return f"наблюдение неполное ({a.ratio:.0%} и {b.ratio:.0%} плановых проверок)"
+
+
+# ---------------- режим источника ----------------
+
+@dataclass(frozen=True)
+class SourceStatus:
+    mode: str
+    rights: str
+    token: str                      # none | expired | ok
+    stopped_reason: str | None
+    paused_until: datetime | None
+    last_success_at: datetime | None
+    day: Coverage | None = None     # сегодня (по Тбилиси)
+
+    @property
+    def label(self) -> str:
+        return MODE_LABELS[self.mode]
+
+    @property
+    def market_allowed(self) -> bool:
+        return self.mode in MARKET_MODES
+
+
+def source_mode(
+    *, demo: bool, token: str, stopped_reason: str | None, access: str, period: Coverage | None,
+) -> str:
+    if demo:
+        return MODE_DEMO
+    if token != "ok" or stopped_reason in ("token_invalid", "permission_missing"):
+        return MODE_NO_ACCESS
+    if access == RIGHTS_OWN:
+        return MODE_OWN_ONLY
+    if access != RIGHTS_PUBLIC:
+        return MODE_NO_ACCESS
+    if period is not None and period.complete:
+        return MODE_PUBLIC
+    return MODE_PARTIAL
+
+
+def is_demo(repo: ThreadsRepository) -> bool:
+    return repo.get_state(STATE_DEMO) == "1"
+
+
+def last_success(repo: ThreadsRepository) -> datetime | None:
+    raw = repo.get_state(STATE_LAST_SUCCESS)
+    return parse_time(raw) if raw else None
+
+
+def mark_observation_started(repo: ThreadsRepository, now: datetime) -> None:
+    if repo.get_state(STATE_OBSERVATION_START) is None:
+        repo.set_state(STATE_OBSERVATION_START, format_time(now))

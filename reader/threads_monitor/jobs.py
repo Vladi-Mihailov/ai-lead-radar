@@ -3,7 +3,10 @@
 - ThreadsCollectorJob — один поисковый запрос за раз по планировщику;
   429/Retry-After → пауза в БД + уведомление; недействительный токен или
   нет разрешения → сбор остановлен + уведомление (один раз на состояние);
-  возобновление → уведомление.
+  возобновление → уведомление. Полнота наблюдения (coverage.py): успешные,
+  пустые и неудачные проверки, пропуски по 429/ошибкам, ответы ровно в
+  limit (окно дочитывается запросами с until, иначе — «обрезано»); права на
+  чужие публикации — по сравнению id выдачи с id своих публикаций.
 - ThreadsTokenJob — раз в 6 ч: refresh долгоживущего токена, когда до
   истечения ≤ refresh_when_days_left; предупреждение при ≤ warn_when_days_left.
 - ThreadsDailyReportJob — ежедневный отчёт в daily_report.time по
@@ -26,6 +29,7 @@ from reader.threads_monitor.api_client import (
     ThreadsTokenInvalid,
     ThreadsTransientError,
 )
+from reader.threads_monitor import coverage as cov
 from reader.threads_monitor.config import DirectionConfig, ThreadsMonitorConfig
 from reader.threads_monitor.notifier import Notifier, notify_all
 from reader.threads_monitor.planner import QueryPlanner, QuerySpec
@@ -100,6 +104,7 @@ class ThreadsCollectorJob(Job):
         self._alerts = _Alerts(repo, notifier, tuple(recipients))
         self._next: QuerySpec | None = None
         self.last_stats = ProcessStats()
+        self.access = cov.AccessTracker(repo)
 
     def _enabled(self) -> set[str]:
         return {d.id for d in self._cfg.directions if direction_enabled(self._repo, d) and d.id in self._processors}
@@ -134,15 +139,49 @@ class ThreadsCollectorJob(Job):
         self._repo.set_state(STATE_STOP_TOKEN_MTIME, self._token_mtime())
         await self._alerts.state(f"stopped:{reason}", text)
 
+    async def _search(self, spec: QuerySpec, since: int | None, now: datetime, day: str):
+        """Поиск с дочитыванием окна: ответ ровно в limit → запрос с until =
+        самая старая полученная публикация (не больше max_window_splits раз).
+        Окно, оставшееся полным и после этого, помечается обрезанным."""
+        result = await self._client.keyword_search(spec.text, search_type=spec.search_type, since=since)
+        if not getattr(result, "at_limit", False):
+            return result
+        self._repo.incr(day, "", cov.C_AT_LIMIT, 1)
+        seen = {p.id for p in result.posts}
+        splits = 0
+        current = result
+        while getattr(current, "at_limit", False) and current.posts and splits < self._cfg.api.max_window_splits:
+            oldest = min(int(p.timestamp.timestamp()) for p in current.posts)
+            if since is not None and oldest <= since:
+                break
+            splits += 1
+            current = await self._client.keyword_search(
+                spec.text, search_type=spec.search_type, since=since, until=oldest,
+            )
+            fresh = [p for p in current.posts if p.id not in seen]
+            seen.update(p.id for p in fresh)
+            result.posts.extend(fresh)
+            result.http_calls += current.http_calls
+            result.pages += current.pages
+            if not fresh:
+                break   # API не сдвинул окно — дальше не продвинуться
+        self._repo.incr(day, "", cov.C_SPLITS, splits)
+        if getattr(current, "at_limit", False) and current.posts:
+            self._repo.incr(day, "", cov.C_TRUNCATED, 1)
+            logger.warning("threads: окно запроса %s обрезано (ответ = limit после %d дозапросов)", spec.key, splits)
+        return result
+
     async def run(self) -> None:
         spec, self._next = self._next, None
         if spec is None or self._client is None:
             return
         now = self._clock()
         day = self._repo.local_day(now)
+        cov.mark_observation_started(self._repo, now)
+        await self.access.refresh_own(getattr(self._client, "own_post_ids", None), now)
         since = self._planner.since_for(spec)
         try:
-            result = await self._client.keyword_search(spec.text, search_type=spec.search_type, since=since)
+            result = await self._search(spec, since, now, day)
         except ThreadsRateLimited as exc:
             pause = exc.retry_after if exc.retry_after is not None else self._cfg.api.default_rate_limit_pause_seconds
             until = now + timedelta(seconds=min(MAX_RATE_LIMIT_PAUSE_SECONDS, max(60.0, pause)))
@@ -150,6 +189,7 @@ class ThreadsCollectorJob(Job):
             self._repo.log_api_call(now, spec.key, exc.status or 429, 0)
             self._repo.incr(day, "", "api_requests", 1)
             self._repo.incr(day, "", "api_rate_limited", 1)
+            self._repo.incr(day, "", cov.C_MISSED_RATE_LIMIT, 1)
             logger.warning("threads: лимит API (status=%s code=%s), пауза до %s", exc.status, exc.code, format_time(until))
             local = until.astimezone(self._repo.tz)
             await self._alerts.state(
@@ -159,6 +199,8 @@ class ThreadsCollectorJob(Job):
             return
         except ThreadsTokenInvalid as exc:
             self._repo.incr(day, "", "api_errors", 1)
+            self._repo.incr(day, "", cov.C_FAILED, 1)
+            self.access.revoke(now)
             logger.error("threads: токен недействителен (status=%s code=%s) — сбор остановлен", exc.status, exc.code)
             await self._stop(
                 "token_invalid",
@@ -168,6 +210,8 @@ class ThreadsCollectorJob(Job):
             return
         except ThreadsPermissionMissing as exc:
             self._repo.incr(day, "", "api_errors", 1)
+            self._repo.incr(day, "", cov.C_FAILED, 1)
+            self.access.revoke(now)
             logger.error("threads: нет разрешения (status=%s code=%s) — сбор остановлен", exc.status, exc.code)
             await self._stop(
                 "permission_missing",
@@ -177,6 +221,8 @@ class ThreadsCollectorJob(Job):
             return
         except ThreadsTransientError as exc:
             self._repo.incr(day, "", "api_errors", 1)
+            self._repo.incr(day, "", cov.C_FAILED, 1)
+            self._repo.incr(day, "", cov.C_MISSED_ERROR, 1)
             self._repo.log_api_call(now, spec.key, exc.status or 0, 0)
             backoff = now + timedelta(seconds=self._cfg.api.backoff_max_seconds)
             self._planner.pause(backoff)
@@ -184,6 +230,8 @@ class ThreadsCollectorJob(Job):
             return
         except ThreadsApiError as exc:
             self._repo.incr(day, "", "api_errors", 1)
+            self._repo.incr(day, "", cov.C_FAILED, 1)
+            self._repo.incr(day, "", cov.C_MISSED_ERROR, 1)
             self._repo.log_api_call(now, spec.key, exc.status or 0, 0)
             logger.warning("threads: ошибка API (status=%s code=%s) для запроса %s", exc.status, exc.code, spec.key)
             self._repo.record_query_run(spec.key, at=now, results=0, relevant=0, last_post_ts=None)
@@ -192,8 +240,13 @@ class ThreadsCollectorJob(Job):
         for i in range(result.http_calls):
             self._repo.log_api_call(now, spec.key, 200, len(result.posts) if i == 0 else 0)
         self._repo.incr(day, "", "api_requests", result.http_calls)
+        self._repo.incr(day, "", cov.C_OK, 1)
+        self._repo.set_state(cov.STATE_LAST_SUCCESS, format_time(now))
         if result.posts:
             self._repo.incr(day, "", "api_nonempty", 1)
+        else:
+            self._repo.incr(day, "", cov.C_EMPTY, 1)
+        self.access.observe([p.id for p in result.posts], now)
         if self._alerts.current() not in (None, "ok"):
             await self._alerts.state("ok", "▶️ Threads: сбор возобновлён.")
 
@@ -273,6 +326,7 @@ class ThreadsDailyReportJob(Job):
         self, cfg: ThreadsMonitorConfig, repo: ThreadsRepository, notifier: Notifier, *,
         min_term_occurrences: dict[str, int] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        token_store: TokenStore | None = None, specs: list[QuerySpec] | None = None,
     ):
         self._cfg = cfg
         self._repo = repo
@@ -280,6 +334,30 @@ class ThreadsDailyReportJob(Job):
         self._min_terms = min_term_occurrences or {}
         self._clock = clock
         self._due: list[DirectionConfig] = []
+        # С token_store отчёт показывает режим источника и полноту наблюдения.
+        self._tokens = token_store
+        self._per_day = cov.planned_per_day(
+            [s.min_interval_minutes for s in specs or []], cfg.api.budget.usable, cfg.api.budget.window_hours,
+        ) if specs else 0
+
+    def _source(self, now: datetime, period) -> tuple:
+        if self._tokens is None:
+            return None, None, None
+        record = self._tokens.load(now, bootstrap=False)
+        token = "none" if record is None else ("expired" if record.expired(now) else "ok")
+        demo = cov.is_demo(self._repo)
+        current = cov.coverage(self._repo, period.start, period.end, per_day=self._per_day, now=now)
+        previous = period.previous()
+        prev_cov = cov.coverage(self._repo, previous.start, previous.end, per_day=self._per_day, now=now)
+        access = cov.rights(self._repo, now)
+        stopped = self._repo.get_state(STATE_STOP_REASON)
+        status = cov.SourceStatus(
+            mode=cov.source_mode(demo=demo, token="ok" if demo else token, stopped_reason=stopped,
+                                 access=access, period=current),
+            rights=access, token=token, stopped_reason=stopped, paused_until=None,
+            last_success_at=cov.last_success(self._repo), day=current,
+        )
+        return status, current, prev_cov
 
     def _report_time(self, d: DirectionConfig) -> time:
         hh, mm = (int(x) for x in d.daily_report_time.split(":"))
@@ -307,7 +385,10 @@ class ThreadsDailyReportJob(Job):
             period = resolve_period("yesterday", today)
             summary = summarize(self._repo, d.id, period, min_term_occurrences=self._min_terms.get(d.id, 2))
             previous = summarize(self._repo, d.id, period.previous(), min_term_occurrences=self._min_terms.get(d.id, 2))
-            text = format_daily_report(d.title, summary, previous)
+            status, current_cov, prev_cov = self._source(now, period)
+            text = format_daily_report(
+                d.title, summary, previous, source=status, cov=current_cov, prev_cov=prev_cov, tz=self._repo.tz,
+            )
             await notify_all(self._notifier, d.daily_report_recipients, text)
             self._repo.set_state(f"daily_report:{d.id}", local_day.isoformat())
         self._due = []

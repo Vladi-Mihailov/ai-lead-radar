@@ -22,3 +22,5 @@ georgia_collector_state.db*
 
 # Threads-монитор (reader/threads_monitor): токен, соль дедупликации — секреты.
 data/threads/
+# Локальное демо Threads (scripts/threads_demo.py): синтетическая БД и Excel.
+data/threads_demo/

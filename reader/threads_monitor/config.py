@@ -46,7 +46,7 @@ class TokenConfig:
 
 @dataclass(frozen=True)
 class ApiConfig:
-    base_url: str = "https://graph.threads.net"
+    base_url: str = "https://graph.threads.com"
     api_version: str = "v1.0"
     request_timeout_seconds: float = 20.0
     max_retries: int = 3
@@ -55,6 +55,10 @@ class ApiConfig:
     default_rate_limit_pause_seconds: int = 900
     results_per_query: int = 50
     max_pages_per_query: int = 1
+    # Ответ ровно в limit публикаций — окно дочитывается запросами с until
+    # (каждый — запрос в счёт лимита); если и после стольких дозапросов ответ
+    # полный, окно помечается обрезанным (coverage: query_truncated).
+    max_window_splits: int = 3
     fields: tuple[str, ...] = ("id", "text", "timestamp", "media_type")
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     token: TokenConfig = field(default_factory=TokenConfig)
@@ -259,7 +263,7 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
     if not 1 <= limit <= 100:
         raise ThreadsConfigError("api.results_per_query: 1..100 (максимум API — 100)")
     api = ApiConfig(
-        base_url=str(api_raw.get("base_url") or "https://graph.threads.net").rstrip("/"),
+        base_url=str(api_raw.get("base_url") or "https://graph.threads.com").rstrip("/"),
         api_version=str(api_raw.get("api_version") or "v1.0"),
         request_timeout_seconds=float(api_raw.get("request_timeout_seconds", 20)),
         max_retries=int(api_raw.get("max_retries", 3)),
@@ -268,6 +272,7 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
         default_rate_limit_pause_seconds=int(api_raw.get("default_rate_limit_pause_seconds", 900)),
         results_per_query=limit,
         max_pages_per_query=max(1, int(api_raw.get("max_pages_per_query", 1))),
+        max_window_splits=max(0, int(api_raw.get("max_window_splits", 3))),
         fields=fields,
         budget=budget,
         token=TokenConfig(

@@ -35,7 +35,7 @@ MENU_ITEMS = (
     (("💊 Популярные препараты", cb.VIEW_PRODUCTS), ("🆕 Новые препараты", cb.VIEW_NEW_TERMS)),
     (("🚚 Спрос на доставку", cb.VIEW_DELIVERY), ("📥 Входящие заявки", cb.VIEW_INTAKE)),
     (("📋 Статистика", cb.VIEW_STATS), ("📤 Выгрузить Excel", cb.VIEW_EXCEL)),
-    (("⚙️ Настройки", cb.VIEW_SETTINGS),),
+    (("📡 Источник данных", cb.VIEW_SOURCE), ("⚙️ Настройки", cb.VIEW_SETTINGS)),
 )
 PERIOD_BUTTONS = (("today", "Сегодня"), ("yesterday", "Вчера"), ("7d", "7 дн"), ("30d", "30 дн"), ("90d", "90 дн"))
 CUSTOM_LABEL = "📅 Свой период"
@@ -226,6 +226,9 @@ class ThreadsController:
             hint = "🔄 в работе · ✅ обработана · ✖ отклонена · 🗑 удалить" if requests else None
             body = text + (f"\n\n{hint}" if hint else "")
             return BotReply(text=_with_prefix(prefix, body), inline_rows=rows + back)
+        if view_code == cb.VIEW_SOURCE:
+            rows = [[("🔄 Обновить", cb.view(d.id, cb.VIEW_SOURCE))]] + back
+            return BotReply(text=_with_prefix(prefix, panel.source_text(d)), inline_rows=rows)
         if view_code == cb.VIEW_SETTINGS:
             enabled = panel.is_enabled(d)
             toggle_label = "⚪ Выключить сбор" if enabled else "🟢 Включить сбор"

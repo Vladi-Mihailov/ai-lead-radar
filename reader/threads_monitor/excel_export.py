@@ -133,8 +133,11 @@ def build_xlsx(sheets: list[tuple[str, list[list[Cell]]]]) -> bytes:
 
 def build_demand_workbook(
     title: str, summary: PeriodSummary, previous: PeriodSummary, trend_rows: list[dict],
-    *, generated_at: datetime | None = None,
+    *, generated_at: datetime | None = None, source_rows: list[list[Cell]] | None = None,
+    compare_note: str | None = None,
 ) -> bytes:
+    """compare_note — периоды несопоставимы по полноте наблюдения: колонки
+    «Предыдущий период» не выводятся, вместо них — строка с причиной."""
     generated_at = generated_at or datetime.now(timezone.utc)
     s, p = summary, previous
     overview: list[list[Cell]] = [
@@ -160,12 +163,21 @@ def build_demand_workbook(
         ["Стоимость AI, USD", round(s.ai_cost_usd, 4), round(p.ai_cost_usd, 4)],
         ["Сформировано (UTC)", generated_at.strftime("%Y-%m-%d %H:%M"), ""],
     ]
-    by_day: list[list[Cell]] = [["Дата", "Всего"] + [DEMAND_TYPE_LABELS[t] for t in DEMAND_TYPES]]
+    if compare_note:
+        overview = [row[:2] for row in overview]
+        overview.append(["Сравнение с предыдущим периодом", f"не выводится: {compare_note}"])
+    with_checks = any("checks_planned" in r for r in trend_rows)
+    by_day: list[list[Cell]] = [["Дата", "Всего"] + [DEMAND_TYPE_LABELS[t] for t in DEMAND_TYPES]
+                                + (["Проверок выполнено", "Плановых", "Полнота"] if with_checks else [])]
     for row in trend_rows:
-        by_day.append([row["day"], row["total"]] + [row[t] for t in DEMAND_TYPES])
-    products: list[list[Cell]] = [["Препарат", "Упоминаний", "Доля запросов", "Предыдущий период"]]
+        line: list[Cell] = [row["day"], row["total"]] + [row[t] for t in DEMAND_TYPES]
+        if with_checks:
+            ok, planned = row.get("checks_ok", 0), row.get("checks_planned", 0)
+            line += [ok, planned, round(min(1.0, ok / planned), 4) if planned else ""]
+        by_day.append(line)
+    products: list[list[Cell]] = [["Препарат", "Упоминаний", "Доля запросов"] + ([] if compare_note else ["Предыдущий период"])]
     for name, count in s.products.most_common():
-        products.append([name, count, round(s.product_share(name), 4), p.products[name]])
+        products.append([name, count, round(s.product_share(name), 4)] + ([] if compare_note else [p.products[name]]))
     categories: list[list[Cell]] = [["Категория", "Публикаций"]]
     for name, count in s.categories.most_common():
         categories.append([name, count])
@@ -187,7 +199,10 @@ def build_demand_workbook(
         ["Данные обезличены: тексты, авторы, ссылки и контакты не хранятся."],
         ["Названия из листа «Новые термины» не проверены и не сопоставлены с веществами."],
     ]
-    return build_xlsx([
+    sheets = [
         ("Сводка", overview), ("По дням", by_day), ("Препараты", products), ("Категории", categories),
         ("География", geo), ("Языки", langs), ("Новые термины", terms), ("Методика", method),
-    ])
+    ]
+    if source_rows:
+        sheets.insert(1, ("Источник", source_rows))
+    return build_xlsx(sheets)

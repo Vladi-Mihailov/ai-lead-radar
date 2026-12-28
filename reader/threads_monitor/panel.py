@@ -14,10 +14,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from collections.abc import Callable
 
+from reader.threads_monitor import coverage as cov
 from reader.threads_monitor.config import DirectionConfig, ThreadsMonitorConfig
-from reader.threads_monitor.excel_export import build_demand_workbook
+from reader.threads_monitor.excel_export import build_demand_workbook, build_xlsx
+from reader.threads_monitor.factory import build_lexicon
 from reader.threads_monitor.jobs import STATE_STOP_REASON, direction_enabled
-from reader.threads_monitor.planner import QueryPlanner
+from reader.threads_monitor.planner import QueryPlanner, build_query_specs
 from reader.threads_monitor.stats import (
     Period,
     resolve_period,
@@ -27,14 +29,20 @@ from reader.threads_monitor.stats import (
 )
 from reader.threads_monitor.storage import ThreadsRepository, UnknownTerm
 from reader.threads_monitor.texts import (
+    MODE_EXPLAIN,
+    NO_CHECKS,
     format_delivery,
     format_intake,
     format_new_terms,
     format_products,
     format_settings,
+    format_source,
     format_stats,
     format_today,
     format_trend,
+    market_blocked_text,
+    not_comparable,
+    source_banner,
 )
 from reader.threads_monitor.token_store import TokenStore
 
@@ -61,6 +69,21 @@ class ExcelFile:
     caption: str
 
 
+_HEADINGS = {
+    "today": lambda p: f"📊 Спрос — {p.label.lower()} ({p.start:%d.%m.%Y})",
+    "trend": lambda p: f"📈 Динамика спроса — {p.label}",
+    "products": lambda p: f"💊 Популярные препараты — {p.label}",
+    "delivery": lambda p: f"🚚 Спрос на доставку — {p.label}",
+    "stats": lambda p: f"📋 Статистика — {p.label}",
+}
+
+
+def _with_notes(body: str, notes: list[str]) -> str:
+    """Пометки об источнике — сразу под заголовком экрана (2-я строка)."""
+    lines = body.split("\n")
+    return "\n".join(lines[:2] + notes + lines[2:])
+
+
 class ThreadsPanelService:
     def __init__(
         self,
@@ -79,6 +102,14 @@ class ThreadsPanelService:
             cfg.resolve(cfg.api.token.file), env_var=cfg.api.token.env_var,
             expires_env_var=cfg.api.token.expires_at_env_var,
         )
+        try:
+            lexicons = {d.id: build_lexicon(cfg, d) for d in cfg.enabled_directions()}
+            specs = build_query_specs(cfg.enabled_directions(), lexicons)
+        except Exception:  # noqa: BLE001 — без словаря плановая частота неизвестна
+            specs = []
+        self._per_day = cov.planned_per_day(
+            [s.min_interval_minutes for s in specs], cfg.api.budget.usable, cfg.api.budget.window_hours,
+        ) if specs else 0
 
     # ---------------- направления ----------------
 
@@ -126,24 +157,80 @@ class ThreadsPanelService:
         previous = summarize(self._repo, d.id, period.previous(), min_term_occurrences=self._min_terms_for(d))
         return current, previous
 
+    # ---- источник и полнота наблюдения ----
+
+    def coverage(self, period: Period) -> cov.Coverage:
+        return cov.coverage(self._repo, period.start, period.end, per_day=self._per_day, now=self._clock())
+
+    def source_status(self, period: Period | None = None) -> cov.SourceStatus:
+        now = self._clock()
+        record = self._tokens.load(now, bootstrap=False)
+        token = "none" if record is None else ("expired" if record.expired(now) else "ok")
+        demo = cov.is_demo(self._repo)
+        if demo:
+            token = "ok"
+        period_cov = self.coverage(period) if period is not None else None
+        stopped = self._repo.get_state(STATE_STOP_REASON)
+        access = cov.rights(self._repo, now)
+        return cov.SourceStatus(
+            mode=cov.source_mode(demo=demo, token=token, stopped_reason=stopped, access=access, period=period_cov),
+            rights=access, token=token, stopped_reason=stopped, paused_until=self._planner.paused_until(),
+            last_success_at=cov.last_success(self._repo), day=period_cov,
+        )
+
+    def _market(self, d: DirectionConfig, period: Period, render, screen: str) -> str:
+        """Экран рынка: при неподтверждённом доступе — только статус (рыночные
+        цифры даже не считаются); иначе строка источника под заголовком
+        экрана, динамика — только при сопоставимом покрытии."""
+        status = self.source_status(period)
+        if not status.market_allowed:
+            return market_blocked_text(d.title, status, self._repo.tz, heading=_HEADINGS[screen](period))
+        current, previous = self._pair(d, period)
+        period_cov = status.day
+        prev_cov = self.coverage(period.previous())
+        show_delta = cov.comparable(period_cov, prev_cov)
+        body = render(d.title, current, previous if show_delta else None)
+        notes = [source_banner(status, period_cov, self._repo.tz)]
+        if period_cov is not None and period_cov.started and not period_cov.observed:
+            notes.append(NO_CHECKS)
+        elif not show_delta:
+            notes.append(not_comparable(period_cov, prev_cov))
+        return _with_notes(body, notes)
+
     def today_text(self, d: DirectionConfig) -> str:
-        current, previous = self._pair(d, self.period("today"))
-        return format_today(d.title, current, previous)
+        return self._market(d, self.period("today"), format_today, "today")
 
     def trend_text(self, d: DirectionConfig, period: Period) -> str:
-        return format_trend(d.title, trend(self._repo, d.id, period), period.label)
+        status = self.source_status(period)
+        if not status.market_allowed:
+            return market_blocked_text(d.title, status, self._repo.tz, heading=_HEADINGS["trend"](period))
+        by_day = cov.coverage_by_day(self._repo, period.start, period.end, per_day=self._per_day, now=self._clock())
+        text = format_trend(d.title, trend(self._repo, d.id, period), period.label, coverage=by_day)
+        return _with_notes(text, [source_banner(status, status.day, self._repo.tz)])
 
     def products_text(self, d: DirectionConfig, period: Period) -> str:
-        current, previous = self._pair(d, period)
-        return format_products(d.title, current, previous)
+        return self._market(d, period, format_products, "products")
 
     def delivery_text(self, d: DirectionConfig, period: Period) -> str:
-        current, previous = self._pair(d, period)
-        return format_delivery(d.title, current, previous)
+        return self._market(d, period, format_delivery, "delivery")
 
     def stats_text(self, d: DirectionConfig, period: Period) -> str:
-        current, previous = self._pair(d, period)
-        return format_stats(d.title, current, previous)
+        return self._market(d, period, format_stats, "stats")
+
+    def source_text(self, d: DirectionConfig) -> str:
+        now = self._clock()
+        today = self.period("today")
+        status = self.source_status(today)
+        week = self.coverage(self.period("7d"))
+        raw_at = self._repo.get_state(cov.STATE_RIGHTS_AT)
+        from reader.threads_monitor.storage import parse_time
+        demo = status.mode == cov.MODE_DEMO
+        return format_source(
+            d.title, status, status.day, week,
+            collector="не используется (демо)" if demo else self._collector_text(now),
+            token="не нужен (демо)" if demo else self._token_text(now),
+            rights_at=parse_time(raw_at) if raw_at else None, tz=self._repo.tz,
+        )
 
     def new_terms(self, d: DirectionConfig) -> list[UnknownTerm]:
         return self._repo.unknown_terms(
@@ -163,14 +250,51 @@ class ThreadsPanelService:
                 return t.term
         return None
 
+    def _source_rows(self, status: cov.SourceStatus, period_cov: cov.Coverage | None) -> list[list]:
+        tz = self._repo.tz
+        last = status.last_success_at.astimezone(tz).strftime("%Y-%m-%d %H:%M") if status.last_success_at else "не было"
+        rows: list[list] = [
+            ["Показатель", "Значение"],
+            ["Режим источника", status.label],
+            ["Права на чужие публикации", cov.RIGHTS_LABELS[status.rights]],
+            ["Последняя успешная проверка (Тбилиси)", last],
+            ["Что это значит", MODE_EXPLAIN[status.mode]],
+        ]
+        if period_cov is not None:
+            rows += [
+                ["Плановых проверок за период", period_cov.planned],
+                ["Выполнено", period_cov.ok],
+                ["Полнота", round(period_cov.ratio, 4)],
+                ["Пустых ответов", period_cov.empty],
+                ["Неудачных", period_cov.failed],
+                ["Пропущено из-за 429", period_cov.missed_rate_limit],
+                ["Пропущено из-за ошибок", period_cov.missed_error],
+                ["Ответов ровно в limit", period_cov.at_limit],
+                ["Дозапросов окна (until)", period_cov.splits],
+                ["Обрезанных окон", period_cov.truncated],
+            ]
+        return rows
+
     def excel(self, d: DirectionConfig, period: Period) -> ExcelFile:
-        current, previous = self._pair(d, period)
-        content = build_demand_workbook(
-            d.title, current, previous, trend(self._repo, d.id, period), generated_at=self._clock(),
-        )
+        status = self.source_status(period)
         filename = f"threads_{d.id}_{period.start:%Y%m%d}_{period.end:%Y%m%d}.xlsx"
         caption = f"{d.title}\n📤 Выгрузка — {period.label} ({period.start:%d.%m.%Y}–{period.end:%d.%m.%Y})"
-        return ExcelFile(filename, content, caption)
+        source_rows = self._source_rows(status, status.day)
+        if not status.market_allowed:
+            # Без подтверждённого доступа — только лист об источнике.
+            content = build_xlsx([("Источник", source_rows)])
+            return ExcelFile(filename, content, caption + f"\n📡 {status.label}: статистика рынка не выгружается")
+        current, previous = self._pair(d, period)
+        prev_cov = self.coverage(period.previous())
+        compare = cov.comparable(status.day, prev_cov)
+        by_day = cov.coverage_by_day(self._repo, period.start, period.end, per_day=self._per_day, now=self._clock())
+        rows = [dict(r, checks_ok=by_day[r["day"]][0], checks_planned=by_day[r["day"]][1])
+                for r in trend(self._repo, d.id, period)]
+        content = build_demand_workbook(
+            d.title, current, previous, rows, generated_at=self._clock(), source_rows=source_rows,
+            compare_note=None if compare else cov.not_comparable_reason(status.day, prev_cov),
+        )
+        return ExcelFile(filename, content, caption + f"\n📡 {status.label}")
 
     def intake(self, d: DirectionConfig):
         requests = self._repo.list_intake(d.id, limit=INTAKE_LIMIT)

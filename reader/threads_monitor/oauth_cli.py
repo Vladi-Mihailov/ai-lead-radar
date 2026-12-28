@@ -60,6 +60,10 @@ def read_code(path: Path, *, expected_state: str | None = None) -> str:
     state, он должен совпасть с сохранённым при auth-url (защита от
     подмены ответа авторизации)."""
     raw = path.read_text(encoding="utf-8").strip()
+    if "error=" in raw and "code=" not in raw:
+        reason = raw.split("error=", 1)[1].split("&", 1)[0].split("#", 1)[0]
+        raise SystemExit(f"Авторизация не выдана (error={reason}): доступ отклонён в окне Threads — "
+                         "получите ссылку заново (auth-url), если это было случайно")
     if "state=" in raw and expected_state is not None:
         state = raw.split("state=", 1)[1].split("&", 1)[0].split("#", 1)[0]
         if state != expected_state:

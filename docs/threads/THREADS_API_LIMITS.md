@@ -8,7 +8,7 @@ App Review (раздел «Измерено»).
 
 | Что | Значение | Источник |
 |---|---|---|
-| Эндпоинт | `GET graph.threads.net/v1.0/keyword_search` | developers.facebook.com/documentation/threads/keyword-search |
+| Эндпоинт | `GET graph.threads.com/v1.0/keyword_search` (допустим и graph.threads.net) | developers.facebook.com/documentation/threads/keyword-search |
 | Параметры | `q`, `search_type` = `TOP` / `RECENT`, `search_mode` = `KEYWORD` / `TAG`, `media_type`, `since`, `until`, `limit`, `author_username`, `fields` | там же |
 | `limit` | по умолчанию 25, максимум 100 | там же |
 | `since` | не раньше 1688540400 (05.07.2023) | там же |
