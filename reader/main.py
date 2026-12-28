@@ -657,6 +657,49 @@ def build_dm_outreach_components(
     return observer, processor, closables
 
 
+THREADS_CONFIG_PATH = PROJECT_ROOT / "config" / "threads_directions.yaml"
+
+
+def build_threads_feed(settings: Settings, source: TelegramSource, *, config_path: Path | None = None):
+    """(корутина, closable) или (None, None) — единая лента уведомлений
+    Threads (reader/threads_monitor/lead_feed.py).
+
+    Только при operator_queue.enabled и operator_queue.delivery: user_account
+    в config/threads_directions.yaml: обсуждения Threads приходят от этого же
+    пользовательского аккаунта в те же личные диалоги, что и Telegram-лиды
+    (app.lead_forward_to / LEAD_FORWARD_TO), со ссылкой на карточку в
+    админ-боте. Поиск и пересылку Telegram-лидов не затрагивает: отдельная
+    фоновая задача, любая ошибка сборки — ленты просто нет, reader работает."""
+    path = config_path or THREADS_CONFIG_PATH
+    if not settings.app.lead_forward_to or not path.exists():
+        return None, None
+    repository = None
+    try:
+        from reader.threads_monitor.config import DELIVERY_USER_ACCOUNT, load_threads_config
+        from reader.threads_monitor.lead_feed import ThreadsLeadFeed, run_user_account_feed, user_account_sender
+        from reader.threads_monitor.operator_queue import OperatorQueueStore
+        from reader.threads_monitor.storage import ThreadsRepository
+
+        cfg = load_threads_config(path, root=PROJECT_ROOT)
+        queue = cfg.operator_queue
+        if not queue.enabled or queue.delivery != DELIVERY_USER_ACCOUNT:
+            return None, None
+        repository = ThreadsRepository(cfg.resolve(cfg.storage.db_file), timezone_name=cfg.timezone)
+        store = OperatorQueueStore(repository.conn)
+        feed = ThreadsLeadFeed(store, queue, user_account_sender(source.client))
+    except Exception as exc:  # noqa: BLE001 — лента Threads не должна мешать запуску reader
+        logger.warning("Лента уведомлений Threads не подключена: %s", type(exc).__name__)
+        if repository is not None:
+            repository.close()
+        return None, None
+    logger.info("Лента уведомлений Threads включена: те же получатели, что у Telegram-лидов")
+    coroutine = run_user_account_feed(
+        source.client, source.wait_until_ready, feed, settings.app.lead_forward_to,
+        poll_seconds=queue.poll_seconds,
+    )
+    return coroutine, repository
+
+
 def resolve_telegram_sink_recipients(
     forward_to: list[int | str], lead_ai_recipient: int | str | None,
 ) -> list[int | str]:
@@ -881,6 +924,11 @@ async def run() -> None:
     if dm_components is not None:
         # Обработчик черновиков ЛС-кампаний — тот же процесс, без Telegram.
         background.append(dm_components[1].run_forever())
+    # Обсуждения Threads — в ту же ленту, что и Telegram-лиды (выключено,
+    # пока operator_queue не включена с delivery: user_account).
+    threads_feed, threads_feed_repository = build_threads_feed(settings, source)
+    if threads_feed is not None:
+        background.append(threads_feed)
 
     fine_task_repository = None
     detected_fine_repository = None
@@ -925,6 +973,8 @@ async def run() -> None:
         await _run_concurrently(background)
     finally:
         user_repository.close()
+        if threads_feed_repository is not None:
+            threads_feed_repository.close()
         for repository in (dm_components[2] if dm_components else []):
             repository.close()
         if fine_task_repository is not None:

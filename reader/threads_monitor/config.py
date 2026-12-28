@@ -149,6 +149,8 @@ QUEUE_GEO = ("TBILISI_CONFIRMED",)
 _OPERATOR_LABEL_RE = re.compile(r"^[\w .\-№#]{1,32}$")
 ROLE_ADMIN = "admin"
 ROLE_OPERATOR = "operator"
+DELIVERY_BOT = "bot"
+DELIVERY_USER_ACCOUNT = "user_account"
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,18 @@ class OperatorQueueConfig:
     # Демонстрационный режим админ-бота: карточки помечены «🧪 ТЕСТ», кнопки —
     # в отдельном пространстве thd_ (не пересекаются с рабочими thq_).
     test_mode: bool = False
+    # Первичное уведомление о новом обсуждении:
+    # DELIVERY_BOT — админ-бот сам присылает карточку каждому сотруднику;
+    # DELIVERY_USER_ACCOUNT — пользовательский аккаунт ai-lead-radar пишет в те
+    # же личные диалоги, куда приходят Telegram-лиды, со ссылкой на карточку
+    # в админ-боте (reader/threads_monitor/lead_feed.py); бот карточки сам не
+    # рассылает, кнопки, права и статистика — в боте.
+    delivery: str = "bot"
+    # DELIVERY_USER_ACCOUNT: сообщить ещё раз, когда карточка вернулась в очередь.
+    notify_on_return: bool = True
+    # @username админ-бота для ссылки на карточку. Пусто — берётся из базы
+    # очереди: админ-бот записывает свой username при запуске.
+    deep_link_bot: str = ""
 
     def operator_ids(self) -> tuple[int, ...]:
         return tuple(uid for uid, _ in self.operators)
@@ -490,6 +504,16 @@ def _operator_queue(raw: dict, directions: tuple[DirectionConfig, ...]) -> Opera
     reply_account = str(raw.get("reply_account") or "").strip()
     if reply_account and not re.fullmatch(r"@[A-Za-z0-9._]{1,30}", reply_account):
         raise ThreadsConfigError("operator_queue.reply_account: @username аккаунта бренда")
+    delivery = str(raw.get("delivery") or DELIVERY_BOT).strip().lower()
+    if delivery not in (DELIVERY_BOT, DELIVERY_USER_ACCOUNT):
+        raise ThreadsConfigError(f"operator_queue.delivery: {DELIVERY_BOT} или {DELIVERY_USER_ACCOUNT}")
+    deep_link_bot = str(raw.get("deep_link_bot") or "").strip()
+    if deep_link_bot and not re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}", deep_link_bot):
+        raise ThreadsConfigError("operator_queue.deep_link_bot: @username админ-бота")
+    notify_on_return = raw.get("notify_on_return", True)
+    if not isinstance(notify_on_return, bool):
+        # строка "false" в YAML — истина для bool(); требуем настоящий true/false
+        raise ThreadsConfigError("operator_queue.notify_on_return: true или false")
     cfg = OperatorQueueConfig(
         enabled=enabled,
         direction=direction,
@@ -506,6 +530,9 @@ def _operator_queue(raw: dict, directions: tuple[DirectionConfig, ...]) -> Opera
         warn_before_minutes=_int_in(raw, "warn_before_minutes", 15, 0, 120),
         backlog_alert_minutes=_int_in(raw, "backlog_alert_minutes", 30, 0, 24 * 60),
         card_title=str(raw.get("card_title", "💊 Медицина") or "").strip()[:40],
+        delivery=delivery,
+        notify_on_return=notify_on_return,
+        deep_link_bot=deep_link_bot.lstrip("@"),
     )
     if cfg.warn_before_minutes and cfg.warn_before_minutes >= cfg.take_timeout_minutes:
         raise ThreadsConfigError("operator_queue.warn_before_minutes: меньше take_timeout_minutes")

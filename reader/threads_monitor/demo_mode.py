@@ -13,7 +13,13 @@ Threads API и токен не используются. Обсуждения �
 пропускает). Они проходят настоящий классификатор и фильтр очереди; ссылка
 «Открыть публикацию» ведёт на страницу бренда @pharmmosttbilisi (?demo=N),
 а не на чужие аккаунты. Сроки сокращены: автовозврат 10 мин, предупреждение
-за 3 мин."""
+за 3 мин.
+
+При operator_queue.delivery: user_account демо показывает ту же схему, что и
+рабочий режим: сначала уведомление «🧪 ТЕСТ · 💊 Медицина | Обсуждение №…» со
+ссылкой «🔗 Открыть карточку» (в рабочем режиме его присылает пользовательский
+аккаунт ai-lead-radar в диалог с Telegram-лидами; в демо — сам бот, потому что
+рабочий аккаунт для тестов не используется), по ссылке — карточка с кнопками."""
 
 import asyncio
 import json
@@ -26,7 +32,8 @@ from pathlib import Path
 
 from reader.threads_monitor import coverage as cov
 from reader.threads_monitor import operator_queue as oq
-from reader.threads_monitor.config import ROLE_ADMIN, ThreadsMonitorConfig
+from reader.threads_monitor.config import DELIVERY_BOT, DELIVERY_USER_ACCOUNT, ROLE_ADMIN, ThreadsMonitorConfig
+from reader.threads_monitor.lead_feed import ThreadsLeadFeed
 from reader.threads_monitor.factory import build_classifier
 from reader.threads_monitor.processor import DirectionProcessor, ThreadsPost
 from reader.threads_monitor.storage import ThreadsRepository
@@ -70,15 +77,17 @@ STATE_MEMBERS = "demo_members"
 BATCH = 5
 
 
-def demo_config(base: ThreadsMonitorConfig, data_dir: Path, *, operators=()) -> ThreadsMonitorConfig:
+def demo_config(base: ThreadsMonitorConfig, data_dir: Path, *, operators=(), feed: bool = True) -> ThreadsMonitorConfig:
     """Конфигурация демо: своя БД, без токена Threads, очередь включена,
     test_mode (метка «🧪 ТЕСТ», кнопки thd_), короткие сроки.
-    operators — [(id, подпись)] администраторов, включивших демо."""
+    operators — [(id, подпись)] администраторов, включивших демо;
+    feed=False — уведомление-ссылку отправить нечем: карточки присылает бот."""
     ops = tuple(operators)
+    delivery = base.operator_queue.delivery if feed else DELIVERY_BOT
     q = replace(
         base.operator_queue, enabled=True, direction=DIRECTION, take_timeout_minutes=10, warn_before_minutes=3,
         backlog_alert_minutes=15, poll_seconds=5, link_ttl_hours=1, test_mode=True,
-        operators=ops, admins=tuple(uid for uid, _ in ops),
+        operators=ops, admins=tuple(uid for uid, _ in ops), delivery=delivery, deep_link_bot="",
     )
     token = replace(base.api.token, file=data_dir / "no_token.json", env_var="THREADS_DEMO_TOKEN_UNSET",
                     expires_at_env_var="THREADS_DEMO_TOKEN_EXPIRES_UNSET")
@@ -92,17 +101,34 @@ class DemoMode:
     """Демо внутри процесса админ-бота: своя БД и свой диспетчер (test_mode)."""
 
     def __init__(self, base: ThreadsMonitorConfig, data_dir: Path, send, edit, *,
-                 clock: Callable[[], datetime] | None = None, back_row=None):
+                 clock: Callable[[], datetime] | None = None, back_row=None, send_html=None):
+        """send_html(chat_id, html) → message id: уведомление-ссылка (режим
+        user_account); без него карточки присылает бот, как в режиме bot."""
         if Path(data_dir).name != "threads_operator_demo":
             raise ValueError("демо-данные — только в папке data/threads_operator_demo")
         self._base = base
         self.data_dir = Path(data_dir)
         self._send = send
         self._edit = edit
+        self._send_html = send_html
+        # @username админ-бота для ссылки «🔗 Открыть карточку» (main.py
+        # выставляет после запуска бота). Пока его нет — карточки присылает
+        # сам бот, как в режиме bot: демо не молчит.
+        self._bot_username: str | None = None
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._back_row = back_row
         self._lock = asyncio.Lock()
+        self._check_lock = asyncio.Lock()
         self._open()
+
+    @property
+    def bot_username(self) -> str | None:
+        return self._bot_username
+
+    @bot_username.setter
+    def bot_username(self, value: str | None) -> None:
+        self._bot_username = value or None
+        self._rebuild()
 
     # ---- состояние ----
 
@@ -114,15 +140,26 @@ class DemoMode:
         self._rebuild()
 
     def _rebuild(self) -> None:
-        self.cfg = demo_config(self._base, self.data_dir, operators=self.members())
+        members = self.members()
+        self.cfg = demo_config(self._base, self.data_dir, operators=members,
+                               feed=self._send_html is not None and bool(self._bot_username))
         self.dispatcher = oq.OperatorQueueDispatcher(
             self.store, self.cfg.operator_queue, self._send, self._edit, clock=self.clock, back_row=self._back_row,
         )
+        self.feed = None
+        if self.feed_mode:
+            self.feed = ThreadsLeadFeed(self.store, self.cfg.operator_queue, self._send_html, clock=self.clock,
+                                        bot_username=lambda: self._bot_username, gap_seconds=0)
+            self.feed.set_targets({uid: uid for uid, _ in members})
         d = self.cfg.direction(DIRECTION)
         self.processor = DirectionProcessor(
             d.id, build_classifier(self.cfg, d), self.repo, b"threads-demo-salt",
             queue_intake=oq.QueueIntake(self.store, self.cfg.operator_queue),
         )
+
+    @property
+    def feed_mode(self) -> bool:
+        return self.cfg.operator_queue.delivery == DELIVERY_USER_ACCOUNT
 
     def close(self) -> None:
         self.repo.close()
@@ -153,9 +190,12 @@ class DemoMode:
             members = [m for m in self.members() if m[0] != user_id] + [(user_id, label)]
             self._save_members(members)
             queued = await self._seed(BATCH) if self._next() == 0 else 0
-        await self.dispatcher.check_once()
-        return (f"🧪 Демо-режим включён. Тестовые карточки («🧪 ТЕСТ») приходят только вам"
-                f"{' и другим администраторам, включившим демо' if len(members) > 1 else ''}. "
+        await self.check_once()
+        how = ("Сначала приходит уведомление со ссылкой «🔗 Открыть карточку» — в рабочем режиме его присылает "
+               "аккаунт ai-lead-radar в диалог с Telegram-лидами, в демо — бот; по ссылке — карточка с кнопками. "
+               if self.feed_mode else "")
+        return (f"🧪 Демо-режим включён. Тестовые сообщения («🧪 ТЕСТ») приходят только вам"
+                f"{' и другим администраторам, включившим демо' if len(members) > 1 else ''}. {how}"
                 f"Добавлено обсуждений: {queued}, осталось в наборе: {self.remaining()}. "
                 "Возврат в очередь без отметки — через 10 мин, предупреждение — за 3 мин.")
 
@@ -164,7 +204,7 @@ class DemoMode:
             if not self.is_on(user_id):
                 return "Сначала включите демо-режим."
             queued = await self._seed(BATCH)
-        await self.dispatcher.check_once()
+        await self.check_once()
         if not queued and not self.remaining():
             return "🧪 Набор из 20 тестовых обсуждений исчерпан — «🔄 Начать заново»."
         return f"🧪 Добавлено тестовых обсуждений: {queued}, осталось: {self.remaining()}."
@@ -179,7 +219,7 @@ class DemoMode:
             if members:
                 self._save_members(members)
             queued = await self._seed(BATCH) if self.is_on(user_id) else 0
-        await self.dispatcher.check_once()
+        await self.check_once()
         return f"🧪 Демо начато заново: {queued} тестовых обсуждений. Старые тестовые карточки больше не работают."
 
     async def disable(self, user_id: int) -> str:
@@ -194,10 +234,23 @@ class DemoMode:
             return oq.ActionResult(False, "🧪 Демо-режим выключен — включите его в «⚙️ Настройки».")
         return await self.dispatcher.handle_callback(data, user_id, message_id=message_id)
 
+    async def open_card(self, payload: str | None, user_id: int):
+        """Ссылка «🔗 Открыть карточку» из тестового уведомления (/start thd_v_<id>)."""
+        if not self.is_on(user_id):
+            return oq.ActionResult(False, "🧪 Демо-режим выключен — включите его в «⚙️ Настройки».")
+        return await self.dispatcher.open_card(payload, user_id)
+
     async def check_once(self) -> int:
         if not self.members():
             return 0
-        return await self.dispatcher.check_once()
+        # enable/more/reset и run_forever не проверяют одновременно: иначе
+        # тестовое уведомление могло бы уйти дважды.
+        async with self._check_lock:
+            dispatcher, feed = self.dispatcher, self.feed
+            sent = await dispatcher.check_once()
+            if feed is not None:
+                sent += await feed.check_once()
+            return sent
 
     async def run_forever(self) -> None:
         while True:

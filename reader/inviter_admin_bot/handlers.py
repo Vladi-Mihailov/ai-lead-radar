@@ -7,6 +7,7 @@ Identity — ВСЕГДА event.sender_id (numeric), никогда не usernam
 
 import io
 import logging
+import re
 
 from telethon import Button, TelegramClient, events
 
@@ -53,6 +54,13 @@ QUEUE_DISABLED_TEXT = "Очередь обсуждений выключена."
 DEMO_CARD_PREFIX = b"thd_"
 DEMO_SCREEN_PREFIX = b"thr_d:"
 DEMO_DISABLED_TEXT = "🧪 Демо-режим недоступен."
+# «🔗 Открыть карточку» из уведомления (t.me/<бот>?start=thq_v_<id>; в демо thd_v_<id>).
+_CARD_START_RE = re.compile(r"^/start\s+(th[qd]_v_\d{1,12})\s*$")
+
+
+def card_start_payload(text: str | None) -> str | None:
+    match = _CARD_START_RE.match((text or "").strip())
+    return match.group(1) if match else None
 
 
 def register(client: TelegramClient, controller: AdminBotController, *, operator_queue=None,
@@ -70,6 +78,18 @@ def register(client: TelegramClient, controller: AdminBotController, *, operator
         text = event.raw_text
         if not text or not text.strip():
             return
+
+        # Переход по ссылке на карточку — до проверки доверенных
+        # администраторов: операторы раздела ими не являются. Telegram id
+        # берётся из события, роль и состояние карточки проверяет диспетчер.
+        # Без доступа (или при выключенной очереди) — обычный ответ
+        # контроллера, как на любой /start: о разделе ничего не сообщается.
+        payload = card_start_payload(text)
+        if payload is not None and _may_open(payload, event.sender_id, operator_queue, threads_demo):
+            await _open_card(event, payload, operator_queue, threads_demo)
+            return
+        if payload is not None:
+            text = "/start"
 
         reply = await controller.handle_text(text, chat_id=event.chat_id, telegram_user_id=event.sender_id)
         await _send_reply(event, reply)
@@ -281,6 +301,23 @@ def register(client: TelegramClient, controller: AdminBotController, *, operator
 
 
 _MAIN_MENU_EXTRA: tuple[str, ...] = ()
+
+
+def _may_open(payload: str, user_id: int, operator_queue, threads_demo) -> bool:
+    if payload.startswith("thd_"):
+        return threads_demo is not None and threads_demo.allowed(user_id)
+    return operator_queue is not None and operator_queue.is_operator(user_id)
+
+
+async def _open_card(event, payload: str, operator_queue, threads_demo) -> None:
+    """Карточку присылает диспетчер (и запоминает для обновлений); здесь —
+    только «не найдена» / «устарела» / «демо выключено»."""
+    if payload.startswith("thd_"):
+        result = await threads_demo.open_card(payload, event.sender_id)
+    else:
+        result = await operator_queue.open_card(payload, event.sender_id)
+    if not result.ok:
+        await event.respond(result.toast)
 
 
 def inline_buttons(rows):

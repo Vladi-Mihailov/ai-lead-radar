@@ -37,11 +37,14 @@ class ThreadsDemoUI:
 
     def screen(self, direction: str, user_id: int, prefix: str = "") -> BotReply:
         on = self.demo.is_on(user_id)
+        delivery = ("приходят уведомлением со ссылкой «🔗 Открыть карточку» (как от аккаунта ai-lead-radar "
+                    "в рабочем режиме), по ссылке — карточка с кнопками"
+                    if self.demo.feed_mode else "приходят карточками")
         lines = [
             "🧪 Демо-режим (ТЕСТ)",
             "",
             "Синтетические обсуждения на русском, английском и грузинском проходят настоящий фильтр "
-            "и приходят карточками с пометкой «🧪 ТЕСТ» — только администраторам, включившим демо. "
+            f"и {delivery} с пометкой «🧪 ТЕСТ» — только администраторам, включившим демо. "
             "Отдельная база: рабочая очередь, статистика и Threads не затрагиваются.",
             "",
             f"Состояние: {'🟢 включён для вас' if on else '⚪ выключен'} · осталось в наборе: {self.demo.remaining()}",
@@ -81,3 +84,9 @@ class ThreadsDemoUI:
         if not self.allowed(user_id):
             return oq.ActionResult(False, DENIED_TEXT)
         return await self.demo.handle_callback(data, user_id, message_id=message_id)
+
+    async def open_card(self, payload: str | None, user_id: int):
+        """/start thd_v_<id> — ссылка из тестового уведомления."""
+        if not self.allowed(user_id):
+            return oq.ActionResult(False, DENIED_TEXT)
+        return await self.demo.open_card(payload, user_id)

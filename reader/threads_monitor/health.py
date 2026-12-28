@@ -9,7 +9,9 @@
   состояние источника, а не авария — уровень «info»);
 - очередь (если включена): диспетчер админ-бота жив (heartbeat не старше
   dispatcher_stale_minutes), нет карточек, ждущих оператора дольше порога,
-  задержка обнаружения (публикация → карточка) за сутки в норме.
+  задержка обнаружения (публикация → карточка) за сутки в норме;
+  при delivery: user_account — ещё и лента уведомлений пользовательского
+  аккаунта ai-lead-radar (процесс reader/main.py) жива и отправляет.
 
 ThreadsHealthJob раз в 5 минут сообщает администраторам о смене состояния
 (авария → восстановление) — один раз на состояние. CLI для внешнего
@@ -26,7 +28,7 @@ from pathlib import Path
 
 from reader.jobs.base import Job
 from reader.threads_monitor import coverage as cov
-from reader.threads_monitor.config import ThreadsMonitorConfig
+from reader.threads_monitor.config import DELIVERY_USER_ACCOUNT, ThreadsMonitorConfig
 from reader.threads_monitor.notifier import Notifier, notify_all
 from reader.threads_monitor.planner import STATE_PAUSED_UNTIL
 from reader.threads_monitor.storage import ThreadsRepository, format_time, parse_time
@@ -45,6 +47,7 @@ class HealthLimits:
     stale_minutes: int = 45              # без успешных запросов к API
     error_share: float = 0.5             # доля неудачных запросов за час
     dispatcher_stale_minutes: int = 5    # heartbeat диспетчера карточек
+    feed_stale_minutes: int = 10         # лента уведомлений аккаунта ai-lead-radar
     detect_p90_minutes: int = 90         # задержка обнаружения, 90-й процентиль за сутки
     backlog_minutes: int = 60            # свободная карточка ждёт оператора
 
@@ -59,6 +62,51 @@ class Check:
 def _queue_store(repo: ThreadsRepository):
     from reader.threads_monitor.operator_queue import OperatorQueueStore
     return OperatorQueueStore(repo.conn)
+
+
+def _meta_int(store, key: str) -> int:
+    raw = store.meta(key) or "0"
+    return int(raw) if raw.isdigit() else 0
+
+
+def _feed_checks(store, q, now: datetime, limits: HealthLimits) -> list[Check]:
+    """Лента уведомлений (lead_feed.py) пишет время и состояние каждой
+    проверки; диспетчер админ-бота — свой режим доставки."""
+    from reader.threads_monitor import lead_feed as lf
+    checks: list[Check] = []
+    prefix = "уведомления Threads не отправляются: "
+    # Порог — не меньше трёх интервалов опроса (poll_seconds до 600 с).
+    stale_minutes = max(limits.feed_stale_minutes, -(-3 * q.poll_seconds // 60))
+    try:
+        at = lf.oq._parse(store.meta(lf.META_FEED_AT))
+    except ValueError:
+        at = None
+    state = store.meta(lf.META_FEED_STATE) or lf.STATE_OK
+    if at is None:
+        checks.append(Check("feed", CRITICAL, prefix + "лента аккаунта ai-lead-radar не запускалась"))
+    elif now - at > timedelta(minutes=stale_minutes):
+        minutes = int((now - at).total_seconds() // 60)
+        checks.append(Check("feed", CRITICAL, prefix + f"лента аккаунта ai-lead-radar молчит {minutes} мин"))
+    elif state == lf.STATE_OK:
+        checks.append(Check("feed", OK, "уведомления Threads отправляются (аккаунт ai-lead-radar)"))
+    else:
+        level = WARN if state == lf.STATE_PAUSED else CRITICAL
+        checks.append(Check("feed", level, prefix + lf.STATE_LABELS.get(state, state)))
+    failing = _meta_int(store, lf.META_FEED_FAILING)
+    if failing:
+        checks.append(Check("feed_recipients", WARN,
+                            f"уведомления Threads не доходят до части получателей ({failing}) — 3 попытки подряд"))
+    without_role = _meta_int(store, lf.META_FEED_WITHOUT_ROLE)
+    if without_role:
+        checks.append(Check("feed_roles", WARN,
+                            f"получателей LEAD_FORWARD_TO без роли в направлении: {without_role} — им "
+                            "уведомления Threads не приходят (сверьте id в operator_queue.operators)"))
+    published = store.meta(lf.META_BOT_USERNAME)
+    if q.deep_link_bot and published and q.deep_link_bot.lower() != published.lower():
+        checks.append(Check("feed_bot", WARN,
+                            f"ссылки ведут на @{q.deep_link_bot}, а админ-бот очереди — @{published} "
+                            "(operator_queue.deep_link_bot)"))
+    return checks
 
 
 def evaluate(cfg: ThreadsMonitorConfig, repo: ThreadsRepository, tokens: TokenStore, now: datetime,
@@ -122,12 +170,22 @@ def evaluate(cfg: ThreadsMonitorConfig, repo: ThreadsRepository, tokens: TokenSt
     q = cfg.operator_queue
     if q.enabled:
         store = _queue_store(repo)
+        feed_mode = q.delivery == DELIVERY_USER_ACCOUNT
+        from reader.threads_monitor.operator_queue import META_DISPATCHER_DELIVERY
+        running = store.meta(META_DISPATCHER_DELIVERY)
+        if running and running != q.delivery:
+            checks.append(Check("delivery", CRITICAL,
+                                f"админ-бот работает в режиме доставки «{running}», а в конфигурации — "
+                                f"«{q.delivery}»: перезапустите админ-бот и ai-lead-radar"))
         beat = store.heartbeat_at()
         if beat is None or now - beat > timedelta(minutes=limits.dispatcher_stale_minutes):
             ago = "не запускался" if beat is None else f"молчит {int((now - beat).total_seconds() // 60)} мин"
-            checks.append(Check("dispatcher", CRITICAL, f"админ-бот не доставляет карточки (диспетчер {ago})"))
+            what = "не обрабатывает карточки" if feed_mode else "не доставляет карточки"
+            checks.append(Check("dispatcher", CRITICAL, f"админ-бот {what} (диспетчер {ago})"))
         else:
-            checks.append(Check("dispatcher", OK, "карточки доставляются"))
+            checks.append(Check("dispatcher", OK, "карточки обрабатываются" if feed_mode else "карточки доставляются"))
+        if feed_mode:
+            checks.extend(_feed_checks(store, q, now, limits))
         stale = store.stale_count(now, timedelta(minutes=limits.backlog_minutes))
         if stale:
             checks.append(Check("backlog", WARN, f"ждут оператора дольше {limits.backlog_minutes} мин: {stale}"))

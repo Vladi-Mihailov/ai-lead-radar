@@ -37,6 +37,7 @@ take_timeout_minutes даёт взявшему предупреждение (⏳
 """
 
 import asyncio
+import html
 import logging
 import re
 import sqlite3
@@ -45,7 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from statistics import mean, median
 
-from reader.threads_monitor.config import ROLE_ADMIN, OperatorQueueConfig
+from reader.threads_monitor.config import DELIVERY_USER_ACCOUNT, ROLE_ADMIN, OperatorQueueConfig
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +149,8 @@ _SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS thr_opq_log_at ON thr_opq_log (at)",
+    # Лента (feed_round / last_returned_by) ищет возвраты по карточке.
+    "CREATE INDEX IF NOT EXISTS thr_opq_log_item ON thr_opq_log (item_id, action)",
     # Служебные отметки (heartbeat диспетчера админ-бота для контроля здоровья).
     """
     CREATE TABLE IF NOT EXISTS thr_opq_meta (
@@ -173,6 +176,20 @@ _SCHEMA = (
         operator_id INTEGER PRIMARY KEY,
         notify      INTEGER NOT NULL DEFAULT 1,
         updated_at  TEXT NOT NULL
+    )
+    """,
+    # Первичные уведомления пользовательского аккаунта ai-lead-radar
+    # (delivery: user_account): кому и в каком круге (1 — новое обсуждение,
+    # 2+ — после возврата в очередь) ушло сообщение со ссылкой на карточку.
+    # Только номера: ни текста, ни ссылок на публикации.
+    """
+    CREATE TABLE IF NOT EXISTS thr_opq_feed (
+        item_id     INTEGER NOT NULL,
+        operator_id INTEGER NOT NULL,
+        feed_round  INTEGER NOT NULL,
+        message_id  INTEGER,
+        sent_at     TEXT NOT NULL,
+        PRIMARY KEY (item_id, operator_id, feed_round)
     )
     """,
 )
@@ -218,7 +235,7 @@ def valid_permalink(value, *, demo: bool = False) -> str | None:
 
 
 def card_number(item_id: int) -> str:
-    return f"№{int(item_id):06d}"
+    return f"№{int(item_id)}"
 
 
 @dataclass(frozen=True)
@@ -372,9 +389,12 @@ class OperatorQueueStore:
         ).fetchall()
         for row in rows:
             item = _item(row)
+            # thr_opq_feed — переход с режима user_account: уведомление со
+            # ссылкой уже ушло, карточку ботом не дублировать.
             have = {r[0] for r in self._conn.execute(
                 "SELECT operator_id FROM thr_opq_cards WHERE item_id = ? UNION "
-                "SELECT operator_id FROM thr_opq_skips WHERE item_id = ?", (item.id, item.id),
+                "SELECT operator_id FROM thr_opq_skips WHERE item_id = ? UNION "
+                "SELECT operator_id FROM thr_opq_feed WHERE item_id = ?", (item.id, item.id, item.id),
             )}
             for oid in operator_ids:
                 if oid not in have:
@@ -416,6 +436,16 @@ class OperatorQueueStore:
 
     def drop_views(self, item_id: int) -> None:
         self._conn.execute("DELETE FROM thr_opq_views WHERE item_id = ?", (item_id,))
+        self._conn.commit()
+
+    def views_of(self, item_id: int, operator_id: int) -> list[int]:
+        return [int(r[0]) for r in self._conn.execute(
+            "SELECT message_id FROM thr_opq_views WHERE item_id = ? AND operator_id = ? ORDER BY message_id",
+            (item_id, operator_id),
+        )]
+
+    def drop_views_of(self, item_id: int, operator_id: int) -> None:
+        self._conn.execute("DELETE FROM thr_opq_views WHERE item_id = ? AND operator_id = ?", (item_id, operator_id))
         self._conn.commit()
 
     def skipped_by(self, item_id: int) -> set[int]:
@@ -636,15 +666,57 @@ class OperatorQueueStore:
         ).fetchone()[0])
 
     def heartbeat(self, now: datetime) -> None:
+        self.set_meta("dispatcher_at", _fmt(now))
+
+    def set_meta(self, key: str, value: str) -> None:
         self._conn.execute(
-            "INSERT INTO thr_opq_meta (key, value) VALUES ('dispatcher_at', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (_fmt(now),),
+            "INSERT INTO thr_opq_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)),
+        )
+        self._conn.commit()
+
+    def meta(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM thr_opq_meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    # ---- уведомления пользовательского аккаунта (delivery: user_account) ----
+
+    def open_new(self, *, limit: int = 200) -> list[QueueItem]:
+        rows = self._conn.execute(
+            f"SELECT {_ITEM_COLUMNS} FROM thr_opq_items WHERE status = 'new' ORDER BY id LIMIT ?", (int(limit),),
+        ).fetchall()
+        return [_item(r) for r in rows]
+
+    def feed_round(self, item_id: int) -> int:
+        """1 — новое обсуждение; +1 за каждый возврат в очередь."""
+        returns = self._conn.execute(
+            "SELECT COUNT(*) FROM thr_opq_log WHERE item_id = ? AND action IN ('return', 'auto_return')", (item_id,),
+        ).fetchone()[0]
+        return 1 + int(returns)
+
+    def last_returned_by(self, item_id: int) -> int | None:
+        row = self._conn.execute(
+            "SELECT operator_id FROM thr_opq_log WHERE item_id = ? AND action IN ('return', 'auto_return') "
+            "ORDER BY id DESC LIMIT 1", (item_id,),
+        ).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
+    def feed_sent(self, item_id: int, feed_round: int) -> set[int]:
+        return {int(r[0]) for r in self._conn.execute(
+            "SELECT operator_id FROM thr_opq_feed WHERE item_id = ? AND feed_round = ?", (item_id, feed_round),
+        )}
+
+    def record_feed(self, item_id: int, operator_id: int, feed_round: int, message_id: int | None,
+                    now: datetime) -> None:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO thr_opq_feed (item_id, operator_id, feed_round, message_id, sent_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (item_id, operator_id, feed_round, None if message_id is None else int(message_id), _fmt(now)),
         )
         self._conn.commit()
 
     def heartbeat_at(self) -> datetime | None:
-        row = self._conn.execute("SELECT value FROM thr_opq_meta WHERE key = 'dispatcher_at'").fetchone()
-        return _parse(row[0]) if row else None
+        return _parse(self.meta("dispatcher_at"))
 
     def mark_alerted(self, item_ids: list[int], now: datetime) -> None:
         for item_id in item_ids:
@@ -665,7 +737,7 @@ class OperatorQueueStore:
             "SELECT id FROM thr_opq_items WHERE status NOT IN ('new', 'taken') AND closed_at < ?", (cutoff,),
         )]
         for item_id in ids:
-            for table in ("thr_opq_cards", "thr_opq_skips", "thr_opq_log", "thr_opq_views"):
+            for table in ("thr_opq_cards", "thr_opq_skips", "thr_opq_log", "thr_opq_views", "thr_opq_feed"):
                 self._conn.execute(f"DELETE FROM {table} WHERE item_id = ?", (item_id,))
             self._conn.execute("DELETE FROM thr_opq_items WHERE id = ?", (item_id,))
         self._conn.execute("DELETE FROM thr_opq_log WHERE item_id = 0 AND at < ?", (cutoff,))
@@ -833,6 +905,26 @@ def parse_callback(data: bytes | None, *, test: bool = False) -> tuple[str, int]
     return match.group(2), int(match.group(3))
 
 
+# Ссылка на карточку в админ-боте: https://t.me/<бот>?start=thq_v_<id>
+# (в демо — thd_v_<id>). Нажатие присылает боту «/start thq_v_<id>»; бот
+# проверяет Telegram id, роль в направлении и состояние карточки.
+def start_payload(item_id: int, *, test: bool = False) -> str:
+    return callback(ACTION_VIEW, item_id, test=test).decode("ascii")
+
+
+def parse_start_payload(payload: str | None, *, test: bool = False) -> int | None:
+    if not payload or len(payload) > 64:
+        return None
+    parsed = parse_callback(payload.strip().encode("ascii", "ignore"), test=test)
+    if parsed is None or parsed[0] != ACTION_VIEW:
+        return None
+    return parsed[1]
+
+
+def deep_link(bot_username: str, item_id: int, *, test: bool = False) -> str:
+    return f"https://t.me/{bot_username.lstrip('@')}?start={start_payload(item_id, test=test)}"
+
+
 def _plural(n: int, one: str, few: str, many: str) -> str:
     if n % 10 == 1 and n % 100 != 11:
         return one
@@ -947,6 +1039,29 @@ def render_warning(item: QueueItem, cfg: OperatorQueueConfig, now: datetime) -> 
     return text, rows
 
 
+FEED_LINK_LABEL = "🔗 Открыть карточку"
+FEED_RETURNED = "↩️ Снова свободно: вернулось в очередь"
+
+
+def render_feed(item: QueueItem, cfg: OperatorQueueConfig, now: datetime, *, bot_username: str,
+                feed_round: int = 1) -> str:
+    """Первичное уведомление пользовательского аккаунта ai-lead-radar (HTML).
+
+    Только номер, источник, география и давность: ни текста публикации, ни
+    препарата, ни ссылки на публикацию — она есть только в карточке у взявшего."""
+    lines = [
+        _title(cfg, f"Обсуждение {item.number}"),
+        SOURCE_LINES.get(item.source, f"Источник — {item.source}"),
+        f"📍 {GEO_LABELS.get(item.geo, item.geo)}",
+        f"🕐 {ago(item.posted_at, now)}",
+    ]
+    if feed_round > 1:
+        lines.append(FEED_RETURNED)
+    url = deep_link(bot_username, item.id, test=cfg.test_mode)
+    body = "\n".join(html.escape(line, quote=False) for line in lines)
+    return f'{body}\n\n<a href="{html.escape(url)}">{FEED_LINK_LABEL}</a>'
+
+
 # ---------------- диспетчер (процесс админ-бота) ----------------
 
 SendCard = Callable[[int, str, Rows], Awaitable[int]]
@@ -954,6 +1069,14 @@ EditCard = Callable[[int, int, str, Rows], Awaitable[None]]
 
 DENIED = "⛔ Очередь обсуждений доступна только операторам."
 STALE = "Кнопка устарела."
+LINK_STALE = "Ссылка устарела."
+NOT_FOUND = "Карточка не найдена: срок её хранения истёк."
+REOPENED = "↪️ {number}: карточка открыта заново — актуальная ниже."
+# thr_opq_meta: режим доставки работающего диспетчера (админ-бот) и
+# получатели ленты с ролью (процесс reader/main.py) — для сверки режимов и
+# «пропущено всеми» в режиме user_account.
+META_DISPATCHER_DELIVERY = "dispatcher_delivery"
+META_FEED_RECIPIENTS = "feed_recipients"
 MOVED = "↩️ {number} вернулось в очередь — актуальная карточка ниже."
 UNREACHABLE = ("⚠️ {label}: карточки обсуждений не доставляются. Пусть откроет бота и нажмёт /start "
                "(или разблокирует его).")
@@ -979,10 +1102,19 @@ class OperatorQueueDispatcher:
         self._backoff: dict[int, tuple[datetime, int]] = {}
         self.last_check_at: datetime | None = None
         self.last_error: str | None = None
+        # delivery: user_account — первичное уведомление шлёт пользовательский
+        # аккаунт ai-lead-radar (lead_feed.py), бот только показывает карточку
+        # по ссылке и обновляет уже открытые.
+        self._feed_mode = cfg.delivery == DELIVERY_USER_ACCOUNT
+        self._published_delivery: str | None = None
 
     @property
     def store(self) -> OperatorQueueStore:
         return self._store
+
+    @property
+    def feed_mode(self) -> bool:
+        return self._feed_mode
 
     def is_operator(self, user_id: int) -> bool:
         return user_id in self._cfg.operator_ids()
@@ -993,6 +1125,24 @@ class OperatorQueueDispatcher:
     def _admins(self) -> tuple[int, ...]:
         admins = tuple(uid for uid in self._cfg.operator_ids() if self._cfg.role(uid) == ROLE_ADMIN)
         return admins or self._cfg.operator_ids()
+
+    def _skip_scope(self) -> tuple[int, ...]:
+        """Кто должен пропустить карточку, чтобы она закрылась «пропущено
+        всеми». В режиме user_account — те, кому её реально присылает лента
+        (получатели с ролью, опубликованные процессом reader), а не все
+        участники: администраторы вне LEAD_FORWARD_TO ленту не получают."""
+        active = self._active()
+        if self._feed_mode:
+            raw = self._store.meta(META_FEED_RECIPIENTS) or ""
+            published = {int(x) for x in raw.split(",") if x.strip().isdigit()}
+            scope = tuple(uid for uid in active if uid in published)
+            if scope:
+                return scope
+        return active or self._cfg.operator_ids()
+
+    def _note(self, text: str) -> str:
+        """Служебные сообщения демо-режима тоже помечены «🧪 ТЕСТ»."""
+        return f"{TEST_MARK} · {text}" if self._test else text
 
     async def _safe_edit(self, operator_id: int, message_id: int, text: str, rows: Rows, item_id: int) -> None:
         try:
@@ -1020,7 +1170,7 @@ class OperatorQueueDispatcher:
             label = self._cfg.operator_label(operator_id) or f"id {operator_id}"
             for admin_id in self._admins():
                 if admin_id != operator_id and self._reachable(admin_id, now):
-                    await self._safe_send(admin_id, UNREACHABLE.format(label=label), [])
+                    await self._safe_send(admin_id, self._note(UNREACHABLE.format(label=label)), [])
 
     async def _refresh_views(self, item: QueueItem, now: datetime, skipped: set[int],
                              skip_message: tuple[int, int] | None) -> None:
@@ -1055,7 +1205,9 @@ class OperatorQueueDispatcher:
         (иначе возврат легко не заметить). У пропустивших и у выключивших
         уведомления — только правка старой копии."""
         item = self._store.get(item_id)
-        if item is None or item.status != NEW:
+        if item is None or item.status != NEW or self._feed_mode:
+            # В режиме user_account о возврате сообщает пользовательский
+            # аккаунт; здесь — только правка открытых копий.
             await self.refresh(item_id, skip_message=skip_message)
             return
         now = self._clock()
@@ -1077,7 +1229,7 @@ class OperatorQueueDispatcher:
                 await self._safe_edit(operator_id, message_id, text, rows, item_id)
                 continue
             self._store.record_card(item_id, operator_id, new_id, now)
-            await self._safe_edit(operator_id, message_id, MOVED.format(number=item.number), [], item_id)
+            await self._safe_edit(operator_id, message_id, self._note(MOVED.format(number=item.number)), [], item_id)
         await self._refresh_views(item, now, skipped, skip_message)
 
     async def check_once(self) -> int:
@@ -1099,7 +1251,7 @@ class OperatorQueueDispatcher:
                 number = card_number(item_id)
                 await self._safe_send(
                     operator_id,
-                    f"⌛ {number} возвращено в очередь: результат не отмечен за {duration(timeout)}.", [],
+                    self._note(f"⌛ {number} возвращено в очередь: результат не отмечен за {duration(timeout)}."), [],
                 )
                 await self._repost(item_id, except_id=operator_id)
             self._store.purge_closed_links()
@@ -1107,7 +1259,10 @@ class OperatorQueueDispatcher:
             sent = 0
             reachable = tuple(o for o in self._active() if self._reachable(o, now))
             failed: set[int] = set()
-            for item, operator_id in self._store.to_deliver(reachable, limit=self._per_check):
+            # Режим user_account: первичных карточек бот не рассылает (их
+            # заменяет сообщение пользовательского аккаунта со ссылкой).
+            pending = [] if self._feed_mode else self._store.to_deliver(reachable, limit=self._per_check)
+            for item, operator_id in pending:
                 if operator_id in failed:
                     continue
                 text, rows = render_card(item, operator_id, cfg, now)
@@ -1123,12 +1278,18 @@ class OperatorQueueDispatcher:
                 stale = self._store.stale_new(now, timedelta(minutes=cfg.backlog_alert_minutes))
                 if stale:
                     numbers = ", ".join(i.number for i in stale[:10]) + (" …" if len(stale) > 10 else "")
-                    text = (f"⚠️ Ждут оператора дольше {duration(timedelta(minutes=cfg.backlog_alert_minutes))}: "
-                            f"{len(stale)} — {numbers}")
+                    text = self._note(f"⚠️ Ждут оператора дольше "
+                                      f"{duration(timedelta(minutes=cfg.backlog_alert_minutes))}: "
+                                      f"{len(stale)} — {numbers}")
                     for admin_id in self._admins():
                         await self._safe_send(admin_id, text, self._back or [])
                     self._store.mark_alerted([i.id for i in stale], now)
             self._store.heartbeat(now)
+            if self._published_delivery != cfg.delivery:
+                # Лента сверяет режим: если админ-бот сам рассылает карточки
+                # (bot), уведомления пользовательского аккаунта не нужны.
+                self._store.set_meta(META_DISPATCHER_DELIVERY, cfg.delivery)
+                self._published_delivery = cfg.delivery
             self.last_check_at = now
             return sent
 
@@ -1158,7 +1319,7 @@ class OperatorQueueDispatcher:
                 done = "✅ Отмечено: обработано." if outcome == ANSWERED else "❌ Отмечено: неактуально."
                 result = ActionResult(True, f"{number}: {done}", True) if ok else self._busy(item_id, user_id)
             elif action == ACTION_SKIP:
-                ok = self._store.skip(item_id, user_id, now, all_operators=self._active() or self._cfg.operator_ids())
+                ok = self._store.skip(item_id, user_id, now, all_operators=self._skip_scope())
                 result = ActionResult(True, f"⏭ {number} пропущено.", True) if ok else self._busy(item_id, user_id)
             elif action == ACTION_EXTEND:
                 ok = self._store.extend(item_id, user_id, now)
@@ -1191,6 +1352,37 @@ class OperatorQueueDispatcher:
                                              back=self._back)
                     result = ActionResult(result.ok, result.toast, result.changed, text, rows)
         return result
+
+    async def open_card(self, payload: str | None, user_id: int) -> ActionResult:
+        """Переход по ссылке «🔗 Открыть карточку» (/start thq_v_<id>).
+
+        Проверки: Telegram id из события (не из ссылки), роль сотрудника в
+        направлении очереди, существование карточки; вид — по её текущему
+        состоянию (свободна / в работе у вас / у другого / закрыта). Открытая
+        карточка запоминается и обновляется при смене статуса; у сотрудника
+        одна живая копия — прежняя, открытая по ссылке или из списка,
+        заменяется пометкой «актуальная ниже»."""
+        item_id = parse_start_payload(payload, test=self._test)
+        if item_id is None:
+            return ActionResult(False, LINK_STALE)
+        if not self.is_operator(user_id):
+            return ActionResult(False, DENIED)
+        async with self._lock:
+            item = self._store.get(item_id)
+            if item is None:
+                return ActionResult(False, NOT_FOUND)
+            now = self._clock()
+            text, rows = render_card(item, user_id, self._cfg, now,
+                                     skipped_by_viewer=user_id in self._store.skipped_by(item_id), back=self._back)
+            message_id = await self._safe_send(user_id, text, rows)
+            if message_id is None:
+                return ActionResult(False, "Не удалось показать карточку, попробуйте ещё раз.")
+            self._backoff.pop(user_id, None)
+            for old_id in self._store.views_of(item_id, user_id):
+                await self._safe_edit(user_id, old_id, self._note(REOPENED.format(number=item.number)), [], item_id)
+            self._store.drop_views_of(item_id, user_id)
+            self._store.record_view(item_id, user_id, message_id, now)
+            return ActionResult(True, "", False, text, rows)
 
     def _busy(self, item_id: int, user_id: int) -> ActionResult:
         item = self._store.get(item_id)

@@ -53,10 +53,10 @@ def link(n: int) -> str:
 
 
 class _Fx:
-    def __init__(self, tmp_path, *, queue=True, inbound=None):
+    def __init__(self, tmp_path, *, queue=True, inbound=None, delivery="bot"):
         cfg = load_threads_config(PROJECT_ROOT / "config" / "threads_directions.yaml", root=PROJECT_ROOT)
         token_cfg = replace(cfg.api.token, file=tmp_path / "token.json", env_var="THREADS_TEST_UNSET")
-        q = replace(cfg.operator_queue, enabled=queue)
+        q = replace(cfg.operator_queue, enabled=queue, delivery=delivery)
         self.cfg = replace(cfg, api=replace(cfg.api, token=token_cfg), admin_panel_enabled=True, operator_queue=q)
         db = tmp_path / "users.db"
         self.closables = [
@@ -172,12 +172,12 @@ async def test_lists_open_cards_through_queue_callbacks(fx):
     home = await fx.say(TITLE, ALENA)
     assert "🔥 Новых — 1 · 🙋 В работе — 1 (у вас — 1)" in home.text
     new = fx.click(cb.view(D, cb.VIEW_NEW_LIST), ALENA)
-    assert "🔥 Новые обсуждения — 1" in new.text and f"№{a:06d} · 🛒 Покупка" in new.text
-    assert _data(new, f"№{a:06d}") == oq.callback(oq.ACTION_VIEW, a)
+    assert "🔥 Новые обсуждения — 1" in new.text and f"№{a} · 🛒 Покупка" in new.text
+    assert _data(new, f"№{a}") == oq.callback(oq.ACTION_VIEW, a)
     work = fx.click(cb.view(D, cb.VIEW_WORK_LIST), VLADIMIR)
-    assert f"№{b:06d} · 🚚 Доставка · Алёна" in work.text
+    assert f"№{b} · 🚚 Доставка · Алёна" in work.text
     done = fx.click(cb.view(D, cb.VIEW_DONE_LIST), ALENA)
-    assert f"№{c:06d} · ✅ Обработано · Автострахование" in done.text
+    assert f"№{c} · ✅ Обработано · Автострахование" in done.text
     for reply in (new, work, done):
         assert "https://" not in reply.text and "invalid" not in reply.text
         assert not any(isinstance(data, str) for row in reply.inline_rows for _, data in row)
@@ -188,7 +188,7 @@ def test_list_pages(fx):
     first = fx.click(cb.view(D, cb.VIEW_NEW_LIST), ALENA)
     assert "(стр. 1 из 2)" in first.text and "▶️" in _labels(first) and "◀️" not in _labels(first)
     second = fx.click(_data(first, "▶️"), ALENA)
-    assert "(стр. 2 из 2)" in second.text and f"№{ids[-1]:06d}" in second.text
+    assert "(стр. 2 из 2)" in second.text and f"№{ids[-1]}" in second.text
     assert "◀️" in _labels(second) and "▶️" not in _labels(second)
     assert cb.decode(b"thr_g:medicine_tbilisi:nq:9999") is None
     assert cb.decode(b"thr_g:medicine_tbilisi:xx:1") is None
@@ -199,8 +199,8 @@ def test_history_shows_staff_actions_only(fx):
     fx.store.claim(n, ALENA, NOW)
     fx.store.release(n, ALENA, NOW + timedelta(minutes=1))
     reply = fx.click(cb.view(D, cb.VIEW_HISTORY), ALENA)
-    assert f"№{n:06d} · ↩️ возвращено в очередь — Алёна" in reply.text
-    assert f"№{n:06d} · 🙋 взято в работу — Алёна" in reply.text
+    assert f"№{n} · ↩️ возвращено в очередь — Алёна" in reply.text
+    assert f"№{n} · 🙋 взято в работу — Алёна" in reply.text
     assert "14:01" in reply.text  # время — Тбилиси (UTC+4)
     assert "https://" not in reply.text
 
@@ -352,7 +352,7 @@ async def test_queue_button_edits_pressed_list_message(fx):
     view = _Event(oq.callback(oq.ACTION_VIEW, n), ALENA, message_id=42)
     await client.handlers[1](view)
     kind, text, buttons = view.calls[-1]
-    assert kind == "edit" and text.startswith(f"💊 Медицина | Новое обсуждение №{n:06d}")
+    assert kind == "edit" and text.startswith(f"💊 Медицина | Новое обсуждение №{n}")
     take = _Event(oq.callback(oq.ACTION_TAKE, n), ALENA, message_id=42)
     await client.handlers[1](take)
     assert take.calls[0][0] == "answer" and "в работе у вас" in take.calls[0][1]

@@ -26,11 +26,11 @@ ADMINS = [685137235, 7603387662]
 
 
 class _Env:
-    def __init__(self, tmp_path, *, queue=False):
+    def __init__(self, tmp_path, *, queue=False, delivery="bot"):
         cfg = load_threads_config(PROJECT_ROOT / "config" / "threads_directions.yaml", root=PROJECT_ROOT)
         token_cfg = replace(cfg.api.token, file=tmp_path / "token.json", env_var="THREADS_TEST_UNSET")
         self.cfg = replace(cfg, api=replace(cfg.api, token=token_cfg),
-                           operator_queue=replace(cfg.operator_queue, enabled=queue))
+                           operator_queue=replace(cfg.operator_queue, enabled=queue, delivery=delivery))
         self.repo = ThreadsRepository(tmp_path / "threads.db")
         self.tokens = TokenStore(tmp_path / "token.json")
         self.store = oq.OperatorQueueStore(self.repo.conn, demo=True)

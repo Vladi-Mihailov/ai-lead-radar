@@ -87,7 +87,7 @@ async def test_enabled_admin_gets_test_cards_only_himself(env):
     cards = env.tg.cards(VLADIMIR)
     assert len(cards) == 5
     text, rows = cards[0][1]
-    assert text.startswith("🧪 ТЕСТ · 💊 Медицина | Новое обсуждение №000001\n\n⚫ Источник — Threads\n📍 Тбилиси")
+    assert text.startswith("🧪 ТЕСТ · 💊 Медицина | Новое обсуждение №1\n\n⚫ Источник — Threads\n📍 Тбилиси")
     assert all(data.startswith(b"thd_") for row in rows for _l, data in row)
     # второй администратор демо не включал, оператор и посторонние — тем более
     assert env.tg.cards(AUTO) == [] and env.tg.cards(ALENA) == []
@@ -107,11 +107,11 @@ async def test_demo_card_workflow_and_isolation(env):
     # рабочий диспетчер тестовую кнопку не принимает
     prod = oq.OperatorQueueDispatcher(env.demo.store, env.base.operator_queue, env.tg.send, env.tg.edit)
     assert not (await prod.handle_callback(oq.callback(oq.ACTION_ANSWERED, item, test=True), VLADIMIR)).ok
-    mine = [v for _m, v in env.tg.cards(VLADIMIR) if "№000001\n" in v[0]][0]
+    mine = [v for _m, v in env.tg.cards(VLADIMIR) if "№1\n" in v[0]][0]
     assert "🔗 Открыть публикацию" in str(mine[1]) and "pharmmosttbilisi?demo=" in str(mine[1])
     done = await env.press(oq.ACTION_ANSWERED, item, VLADIMIR)
     assert done.ok and env.demo.store.get(item).status == oq.ANSWERED
-    assert env.tg.messages[(AUTO, message_id)][0].startswith("🧪 ТЕСТ · 💊 Медицина | Обсуждение №000001")
+    assert env.tg.messages[(AUTO, message_id)][0].startswith("🧪 ТЕСТ · 💊 Медицина | Обсуждение №1")
     # отдельная БД демо
     assert (env.dir / "demo.db").exists()
 

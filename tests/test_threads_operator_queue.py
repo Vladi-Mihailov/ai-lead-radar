@@ -39,7 +39,10 @@ def base_cfg():
 
 @pytest.fixture
 def qcfg(base_cfg):
-    return replace(base_cfg.operator_queue, enabled=True, operators=((OP1, "Оператор 1"), (OP2, "Оператор 2")))
+    # Режим bot: карточки присылает сам админ-бот (режим user_account —
+    # tests/test_threads_lead_feed.py).
+    return replace(base_cfg.operator_queue, enabled=True, operators=((OP1, "Оператор 1"), (OP2, "Оператор 2")),
+                   delivery="bot")
 
 
 class _Telegram:
@@ -234,7 +237,7 @@ async def test_card_delivered_to_every_operator_in_owner_format(env):
     for op in (OP1, OP2):
         text, rows = env.tg.card(op, n)
         assert text == (
-            f"💊 Медицина | Новое обсуждение №{n:06d}\n\n⚫ Источник — Threads\n📍 Тбилиси\n🕐 5 минут назад"
+            f"💊 Медицина | Новое обсуждение №{n}\n\n⚫ Источник — Threads\n📍 Тбилиси\n🕐 5 минут назад"
         )
         assert rows == [[("🙋 Взять в работу", oq.callback(oq.ACTION_TAKE, n))],
                         [("⏭ Пропустить", oq.callback(oq.ACTION_SKIP, n))]]
@@ -325,12 +328,12 @@ async def test_return_to_queue_reposts_card_for_others(env):
     assert (await env.press(oq.ACTION_RETURN, n, OP1)).ok
     # у второго — свежая карточка внизу чата, старая копия стала пометкой
     assert env.tg.card_id(OP2, n) != old_op2
-    assert env.tg.messages[(OP2, old_op2)][0].startswith(f"↩️ №{n:06d} вернулось в очередь")
+    assert env.tg.messages[(OP2, old_op2)][0].startswith(f"↩️ №{n} вернулось в очередь")
     assert env.tg.messages[(OP2, old_op2)][1] == []
     assert _labels(env.tg.card(OP2, n)[1]) == ["🙋 Взять в работу", "⏭ Пропустить"]
     # у вернувшего — та же копия в состоянии «Новое», без ссылки
     text1, rows1 = env.tg.card(OP1, n)
-    assert text1.startswith(f"💊 Медицина | Новое обсуждение №{n:06d}") and _urls(rows1) == []
+    assert text1.startswith(f"💊 Медицина | Новое обсуждение №{n}") and _urls(rows1) == []
     assert env.store.cards(n) == [(OP1, env.tg.card_id(OP1, n)), (OP2, env.tg.card_id(OP2, n))]
     await env.take(n, OP2)
 
@@ -346,7 +349,7 @@ async def test_warning_then_automatic_return(env):
     env.now = NOW + timedelta(minutes=timeout - warn + 1)
     await env.dispatcher.check_once()
     warnings = env.tg.plain(OP1)
-    assert len(warnings) == 1 and f"⏳ №{n:06d}: через 14 мин обсуждение вернётся в очередь" in warnings[0][0]
+    assert len(warnings) == 1 and f"⏳ №{n}: через 14 мин обсуждение вернётся в очередь" in warnings[0][0]
     assert _labels(warnings[0][1]) == ["⏳ Продлить на 2 ч", "✅ Обработано", "↩️ Вернуть в очередь",
                                        "❌ Неактуально"]
     assert "⏳ Продлить на 2 ч" in _labels(env.tg.card(OP1, n)[1])
@@ -356,7 +359,7 @@ async def test_warning_then_automatic_return(env):
     await env.dispatcher.check_once()
     assert env.store.get(n).status == oq.NEW
     notices = [v for v in env.tg.plain(OP1) if not v[0].startswith("⚠️")]
-    assert len(notices) == 2 and notices[1][0].startswith(f"⌛ №{n:06d} возвращено в очередь")
+    assert len(notices) == 2 and notices[1][0].startswith(f"⌛ №{n} возвращено в очередь")
     assert "🙋 Взять в работу" in _labels(env.tg.card(OP1, n)[1])
     assert "🙋 Взять в работу" in _labels(env.tg.card(OP2, n)[1])  # второму — свежая карточка
     actions = [e.action for e in env.store.history(limit=10)]
@@ -375,7 +378,7 @@ async def test_extend_from_warning_postpones_return(env):
     extended = await env.press(oq.ACTION_EXTEND, n, OP1, message_id=warning_id)
     assert extended.ok and "продлено на 2 ч" in extended.toast
     # нажатое предупреждение превращается в карточку
-    assert extended.text.startswith(f"💊 Медицина | Обсуждение №{n:06d}") and "🔗 Открыть публикацию" in _labels(extended.rows)
+    assert extended.text.startswith(f"💊 Медицина | Обсуждение №{n}") and "🔗 Открыть публикацию" in _labels(extended.rows)
     env.now = NOW + timedelta(minutes=timeout + 5)
     await env.dispatcher.check_once()
     item = env.store.get(n)
@@ -386,7 +389,7 @@ async def test_extend_from_warning_postpones_return(env):
     fresh = [m for (c, m), v in env.tg.messages.items() if c == OP1 and v[0].startswith("⏳") and m > warning_id]
     assert len(fresh) == 1 and env.store.get(n).warned_at is not None  # новое предупреждение после продления
     # старое предупреждение стало карточкой и обновляется вместе с ней
-    assert env.tg.messages[(OP1, warning_id)][0].startswith(f"💊 Медицина | Обсуждение №{n:06d}")
+    assert env.tg.messages[(OP1, warning_id)][0].startswith(f"💊 Медицина | Обсуждение №{n}")
 
 
 async def test_unclosed_card_expires_and_link_is_erased(env):
@@ -701,7 +704,7 @@ async def test_card_opened_from_list_is_rendered_in_pressed_message(tmp_path, qc
                                               back_row=back)
     n = e.add(95)
     viewed = await e.press(oq.ACTION_VIEW, n, OP1, message_id=555)
-    assert viewed.ok and viewed.text.startswith(f"💊 Медицина | Новое обсуждение №{n:06d}")
+    assert viewed.ok and viewed.text.startswith(f"💊 Медицина | Новое обсуждение №{n}")
     assert _labels(viewed.rows) == ["🙋 Взять в работу", "⏭ Пропустить", "⬅️ К разделу"]
     taken = await e.press(oq.ACTION_TAKE, n, OP1, message_id=555)
     assert taken.ok and _urls(taken.rows) == [link(95)] and _labels(taken.rows)[-1] == "⬅️ К разделу"
@@ -722,7 +725,7 @@ async def test_backlog_alert_to_admins_once(env):
     env.now = NOW + timedelta(minutes=31)
     await env.dispatcher.check_once()
     alerts = [v for v in env.tg.plain(OP1) if v[0].startswith("⚠️")]
-    assert len(alerts) == 1 and f"№{n:06d}" in alerts[0][0]
+    assert len(alerts) == 1 and f"№{n}" in alerts[0][0]
     assert not [v for v in env.tg.plain(OP2) if v[0].startswith("⚠️")]  # только администраторам
     env.now = NOW + timedelta(minutes=45)
     await env.dispatcher.check_once()
@@ -792,7 +795,7 @@ async def test_link_disappears_from_card_opened_from_list(tmp_path, qcfg):
     e.now = NOW + timedelta(minutes=qcfg.take_timeout_minutes + 1)
     await e.dispatcher.check_once()       # автовозврат
     text, rows = e.tg.messages[(OP1, 555)]
-    assert _urls(rows) == [] and text.startswith(f"💊 Медицина | Новое обсуждение №{n:06d}")
+    assert _urls(rows) == [] and text.startswith(f"💊 Медицина | Новое обсуждение №{n}")
     await e.take(n, OP2)
     await e.press(oq.ACTION_ANSWERED, n, OP2)
     text, rows = e.tg.messages[(OP1, 555)]
@@ -809,7 +812,7 @@ async def test_failed_resend_after_return_keeps_old_copy_working(env):
     env.tg.fail_for.add(OP2)
     await env.press(oq.ACTION_RETURN, n, OP1)
     text, rows = env.tg.messages[(OP2, old_op2)]
-    assert text.startswith(f"💊 Медицина | Новое обсуждение №{n:06d}")   # не «актуальная карточка ниже»
+    assert text.startswith(f"💊 Медицина | Новое обсуждение №{n}")   # не «актуальная карточка ниже»
     assert _labels(rows) == ["🙋 Взять в работу", "⏭ Пропустить"]
     assert env.store.card_message(n, OP2) == old_op2
 
@@ -848,7 +851,7 @@ async def test_test_mode_cards_are_marked_and_isolated(tmp_path, qcfg):
     n = e.add(124)
     await e.dispatcher.check_once()
     text, rows = e.tg.card(OP1, n)
-    assert text.startswith(f"🧪 ТЕСТ · 💊 Медицина | Новое обсуждение №{n:06d}")
+    assert text.startswith(f"🧪 ТЕСТ · 💊 Медицина | Новое обсуждение №{n}")
     assert all(data.startswith(b"thd_") for row in rows for _l, data in row)
     assert not (await e.dispatcher.handle_callback(oq.callback(oq.ACTION_TAKE, n), OP1)).ok
     assert (await e.dispatcher.handle_callback(oq.callback(oq.ACTION_TAKE, n, test=True), OP1)).ok

@@ -132,7 +132,7 @@ def _build_threads_panel(state_repository, is_trusted, trusted_ids=(), inbound=N
     return controller, repository
 
 
-def _build_threads_demo(threads_controller, send, edit, is_trusted):
+def _build_threads_demo(threads_controller, send, edit, is_trusted, send_html=None):
     """Демо-режим раздела (ThreadsDemoUI) или None. Своя БД
     data/threads_operator_demo/demo.db; ошибка — демо просто нет."""
     if threads_controller is None or not threads_controller.panel.cfg.admin_panel_demo:
@@ -142,7 +142,7 @@ def _build_threads_demo(threads_controller, send, edit, is_trusted):
         from reader.inviter_admin_bot.threads_demo import ThreadsDemoUI
         from reader.threads_monitor.demo_mode import DIRECTION, DemoMode
         demo = DemoMode(threads_controller.panel.cfg, PROJECT_ROOT / "data" / "threads_operator_demo", send, edit,
-                        back_row=[("⬅️ В раздел", threads_callbacks.home(DIRECTION))])
+                        back_row=[("⬅️ В раздел", threads_callbacks.home(DIRECTION))], send_html=send_html)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Демо-режим раздела Threads не подключён: %s", type(exc).__name__)
         return None
@@ -184,6 +184,26 @@ def _build_operator_queue_store():
         return None, None, None
     logger.info("✔ Очередь обсуждений для операторов: %d оператор(ов)", len(cfg.operator_queue.operators))
     return cfg.operator_queue, store, repository
+
+
+async def _publish_bot_username(client, queue_store, threads_demo) -> None:
+    """Username бота — для ссылки «🔗 Открыть карточку»: в базу очереди (её
+    читает лента пользовательского аккаунта в процессе reader/main.py) и в
+    демо-режим. Ошибка не мешает боту: ссылок просто не будет."""
+    if queue_store is None and threads_demo is None:
+        return
+    try:
+        me = await client.get_me()
+        username = getattr(me, "username", None)
+        if not username:
+            return
+        if queue_store is not None:
+            from reader.threads_monitor.lead_feed import META_BOT_USERNAME
+            queue_store.set_meta(META_BOT_USERNAME, username)
+        if threads_demo is not None:
+            threads_demo.demo.bot_username = username
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Username бота для ссылок на карточки не получен: %s", type(exc).__name__)
 
 
 def _inline_buttons(rows):
@@ -338,7 +358,12 @@ async def run() -> None:
     async def demo_edit(chat_id: int, message_id: int, text: str, rows) -> None:
         await client.edit_message(chat_id, message_id, text, buttons=_inline_buttons(rows), link_preview=False)
 
-    threads_demo = _build_threads_demo(threads_controller, demo_send, demo_edit, service.is_trusted)
+    async def demo_send_html(chat_id: int, text: str) -> int:
+        message = await client.send_message(chat_id, text, parse_mode="html", link_preview=False)
+        return message.id
+
+    threads_demo = _build_threads_demo(threads_controller, demo_send, demo_edit, service.is_trusted,
+                                       send_html=demo_send_html)
     register(client, controller, operator_queue=operator_queue, threads_demo=threads_demo)
 
     async def send_to_operator(operator_id: int, reply) -> None:
@@ -368,6 +393,7 @@ async def run() -> None:
     try:
         await client.start(bot_token=token)
         logger.info("✔ Inviter admin bot подключён")
+        await _publish_bot_username(client, queue_store, threads_demo)
         notifier_task = asyncio.create_task(notifier.run_forever())
         if pharmbridge_notifier is not None:
             pharmbridge_task = asyncio.create_task(pharmbridge_notifier.run_forever())
