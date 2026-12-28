@@ -80,7 +80,10 @@ from reader.protocol_support.service import BotProfile, ProtocolSupportService
 from reader.protocol_support.telethon_gateway import TelethonSupportGateway, register_support_group_handlers
 from reader.turkey_bot.handlers import register
 from reader.max_bot.turkey.embedded import create_monitoring_hook, run_max_turkey
+from reader.esim_shop import build_esim_shop, run_esim_delivery_poller
+from reader.turkey_bot import keyboards as turkey_bot_keyboards
 from reader.turkey_bot.keyboards import main_menu_keyboard
+from reader.turkey_bot.texts import MAIN_MENU_TEXT as TR_MAIN_MENU_TEXT
 from reader.turkey_bot.kgm.route import kgm_check_factory_from_env
 from reader.turkey_bot.known_users_repository import (
     TurkeyBotKnownUsersRepository,
@@ -253,6 +256,7 @@ async def run() -> None:
     )
 
     support_repository = None
+    esim_shop = None
     try:
         controller = ConversationController(
             conversation_state_repository, garage_repository, run_repository,
@@ -278,7 +282,16 @@ async def run() -> None:
             TelethonSupportGateway(client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False)),
             support_chat_id=settings.public_bot.support_chat_id, is_trusted=controller.is_trusted,
         )
-        register(client, controller, known_users_repository, support=support)
+        # «📶 Интернет в Турции» (reader/esim_shop): TURKEYBOT_ESIM_ENABLED по умолчанию
+        # выключен — тогда esim_shop=None, меню и обработчики в точности прежние.
+        esim_shop = build_esim_shop(
+            "TR", os.environ, main_menu=lambda trusted: main_menu_keyboard(is_trusted=trusted),
+            main_menu_text=TR_MAIN_MENU_TEXT, reset_conversation=controller.reset_conversation,
+        )
+        if esim_shop is not None:
+            turkey_bot_keyboards.ESIM_MENU_LABEL = esim_shop.label
+            logger.info("✔ Раздел eSIM включён (%s)", esim_shop.label)
+        register(client, controller, known_users_repository, support=support, esim=esim_shop)
         register_support_group_handlers(client, support)
 
         notifier = _TelethonNotifier(client)
@@ -310,6 +323,8 @@ async def run() -> None:
         await _run_concurrently([
             client.run_until_disconnected(),
             scheduler.run_forever(),
+            # Выключен (esim_shop=None) — сразу завершается; включён — никогда не падает.
+            run_esim_delivery_poller(esim_shop, client),
             # Выключен — сразу завершается; включён — ошибки MAX логируются и
             # MAX-часть перезапускается сама, Telegram-бот не останавливается.
             run_max_turkey(
@@ -328,6 +343,8 @@ async def run() -> None:
         client_link_repository.close_db()
         gib_daily_budget.close()
         gib_check_queue.close()
+        if esim_shop is not None:
+            await esim_shop.aclose()
 
 
 def main() -> None:

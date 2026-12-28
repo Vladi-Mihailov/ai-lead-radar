@@ -137,8 +137,12 @@ def register(
     support: ProtocolSupportService | None = None,
     manager_chat_id: int | None = None,
     notification_paused: Callable[[], bool] | None = None,
+    esim=None,
 ) -> None:
-    """Регистрирует NewMessage/CallbackQuery handlers на уже
+    """esim — reader.esim_shop.EsimShop или None (раздел «📶 Интернет в Грузии»
+    выключен: обработчики ведут себя в точности как раньше).
+
+    Регистрирует NewMessage/CallbackQuery handlers на уже
     сконфигурированном bot-mode TelegramClient (см. reader/public_bot/
     main.py). incoming=True + e.is_private — тот же принцип, что и у
     CommandDispatcher (реагировать только на реальные входящие сообщения
@@ -267,6 +271,11 @@ def register(
             await _notify_manager_new_user(event, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
 
+        # «📶 Интернет в Грузии» и /start esim_<код> — раздел eSIM (без номера авто).
+        if esim is not None and esim.wants_message(text):
+            await esim.handle_message(event, is_trusted=is_trusted)
+            return
+
         reply = await controller.handle_text(
             text,
             chat_id=event.chat_id,
@@ -303,6 +312,10 @@ def register(
         if is_new_user:
             await _notify_manager_new_user(event, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
+
+        if esim is not None and isinstance(data, bytes) and data.startswith(b"esim:"):
+            await esim.handle_callback(event, is_trusted=is_trusted)
+            return
 
         # Любая другая кнопка закрывает ввод/подтверждение «Данных клиента»
         # (см. ConversationController.drop_task_client_step): ответ, набранный

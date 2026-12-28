@@ -107,6 +107,11 @@ def cancel_keyboard() -> list[list[Button]]:
     return [[Button.inline(CANCEL_BUTTON_LABEL, CANCEL_CALLBACK_DATA)]]
 
 
+# «📶 Интернет в Турции» (reader/esim_shop): main.py ставит подпись, только если
+# TURKEYBOT_ESIM_ENABLED включён. None (по умолчанию) — меню в точности прежнее.
+ESIM_MENU_LABEL: str | None = None
+
+
 def main_menu_keyboard(*, is_trusted: bool = False, is_admin: bool = False) -> list[list[Button]]:
     """Макет обычного пользователя:
       ROW 1: ADD_CAR_LABEL | MY_CARS_LABEL
@@ -140,6 +145,8 @@ def main_menu_keyboard(*, is_trusted: bool = False, is_admin: bool = False) -> l
         rows.append([Button.text(CHECK_NOW_LABEL, resize=True), Button.text(SEARCH_LABEL, resize=True)])
         rows.append([Button.text(STATISTICS_LABEL, resize=True), Button.text(OSAGO_TR_LABEL, resize=True)])
         rows.append([Button.text(HELP_LABEL, resize=True), Button.text(GEORGIAN_BOT_LINK_LABEL, resize=True)])
+        if ESIM_MENU_LABEL:
+            rows.append([Button.text(ESIM_MENU_LABEL, resize=True)])
         if is_admin:
             rows.append([
                 Button.text(texts.ORPHAN_LINKS_LABEL, resize=True),
@@ -150,7 +157,10 @@ def main_menu_keyboard(*, is_trusted: bool = False, is_admin: bool = False) -> l
     # «🔎 Проверить сейчас»), «ℹ️ Справка» — отдельной последней строкой.
     rows.append([Button.text(CHECK_NOW_LABEL, resize=True), Button.text(OSAGO_TR_LABEL, resize=True)])
     rows.append([Button.text(OPERATOR_LABEL, resize=True), Button.text(GEORGIAN_BOT_LINK_LABEL, resize=True)])
-    rows.append([Button.text(HELP_LABEL, resize=True)])
+    last = [Button.text(HELP_LABEL, resize=True)]
+    if ESIM_MENU_LABEL:
+        last.append(Button.text(ESIM_MENU_LABEL, resize=True))
+    rows.append(last)
     if is_admin:
         # Администратор (не менеджер) — «🔗 Привязки без менеджера».
         rows.append([

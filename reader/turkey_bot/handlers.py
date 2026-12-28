@@ -86,8 +86,12 @@ def register(
     controller: ConversationController,
     known_users_repository: TurkeyBotKnownUsersRepository | None = None,
     support: ProtocolSupportService | None = None,
+    esim=None,
 ) -> None:
-    """Регистрирует NewMessage/CallbackQuery handlers на уже
+    """esim — reader.esim_shop.EsimShop или None (раздел «📶 Интернет в Турции»
+    выключен: обработчики ведут себя в точности как раньше).
+
+    Регистрирует NewMessage/CallbackQuery handlers на уже
     сконфигурированном bot-mode TelegramClient (см.
     reader/turkey_bot/main.py)."""
 
@@ -127,6 +131,11 @@ def register(
         is_trusted = controller.is_trusted(event.sender_id)
         is_admin = _is_admin(controller, event.sender_id)
 
+        # «📶 Интернет в Турции» и /start esim_<код> — раздел eSIM (без номера авто).
+        if esim is not None and esim.wants_message(text):
+            await esim.handle_message(event, is_trusted=is_trusted)
+            return
+
         reply = await controller.handle_text(
             text, chat_id=event.chat_id, telegram_user_id=event.sender_id,
         )
@@ -142,6 +151,10 @@ def register(
         _record_known_user(event.sender_id, event.chat_id, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
         is_admin = _is_admin(controller, event.sender_id)
+
+        if esim is not None and isinstance(event.data, bytes) and event.data.startswith(b"esim:"):
+            await esim.handle_callback(event, is_trusted=is_trusted)
+            return
 
         if event.data == CANCEL_CALLBACK_DATA:
             # «❌ Отмена» под вводом имени/Telegram сама возвращает к «👤 Данные

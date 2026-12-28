@@ -151,6 +151,11 @@ _MY_CAR_CHECK_NOW_ONCE_PREFIX = b"mycarchecknowonce:"
 _MY_CAR_RESUME_PREFIX = b"mycarresume:"
 
 
+# «📶 Интернет в Грузии» (reader/esim_shop): main.py ставит подпись, только если
+# GESHTRAFBOT_ESIM_ENABLED включён. None (по умолчанию) — меню в точности прежнее.
+ESIM_MENU_LABEL: str | None = None
+
+
 def main_menu_keyboard(*, is_trusted: bool = False) -> list[list[Button]]:
     """is_trusted — управляет SEARCH_LABEL/STATISTICS_LABEL, доступными
     только trusted_operator_user_ids (см. reader/public_bot/handlers.py —
@@ -194,11 +199,16 @@ def main_menu_keyboard(*, is_trusted: bool = False) -> list[list[Button]]:
         # (менеджеры работают через группу поддержки, см. reader/protocol_support).
         rows.append([Button.text(STATISTICS_LABEL, resize=True), Button.text(SEARCH_LABEL, resize=True)])
         rows.append([Button.text(HELP_LABEL, resize=True), Button.text(TURKEY_BOT_LINK_LABEL, resize=True)])
+        if ESIM_MENU_LABEL:
+            rows.append([Button.text(ESIM_MENU_LABEL, resize=True)])
         return rows
     # Пользователь: «👨‍💼 Оператор» — на месте «ℹ️ Справка» (сразу под
     # «🔎 Проверить сейчас»), «ℹ️ Справка» — отдельной последней строкой.
     rows.append([Button.text(OPERATOR_LABEL, resize=True), Button.text(TURKEY_BOT_LINK_LABEL, resize=True)])
-    rows.append([Button.text(HELP_LABEL, resize=True)])
+    last = [Button.text(HELP_LABEL, resize=True)]
+    if ESIM_MENU_LABEL:
+        last.append(Button.text(ESIM_MENU_LABEL, resize=True))
+    rows.append(last)
     return rows
 
 

@@ -86,7 +86,10 @@ from reader.public_bot.payable_amount_service import (
 )
 from reader.public_bot.full_check_service import FullCheckService
 from reader.public_bot.handlers import register
+from reader.esim_shop import build_esim_shop, run_esim_delivery_poller
+from reader.public_bot import keyboards as public_bot_keyboards
 from reader.public_bot.keyboards import main_menu_keyboard
+from reader.public_bot.texts import MAIN_MENU_TEXT as GE_MAIN_MENU_TEXT
 from reader.public_bot.known_users_repository import (
     BotKnownUsersRepository,
 )
@@ -525,6 +528,7 @@ async def run() -> None:
     )
 
     support_repository = None
+    esim_shop = None
     # None, пока не сконструирован ниже (только когда реально нужен) —
     # ТОТ ЖЕ приём, что и у support_repository выше: виден в finally,
     # даже если исключение произошло ДО соответствующего присваивания.
@@ -832,10 +836,20 @@ async def run() -> None:
             TelethonSupportGateway(client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False)),
             support_chat_id=settings.public_bot.support_chat_id, is_trusted=controller.is_trusted,
         )
+        # «📶 Интернет в Грузии» (reader/esim_shop): GESHTRAFBOT_ESIM_ENABLED по умолчанию
+        # выключен — тогда esim_shop=None, меню и обработчики в точности прежние.
+        esim_shop = build_esim_shop(
+            "GE", os.environ, main_menu=lambda trusted: main_menu_keyboard(is_trusted=trusted),
+            main_menu_text=GE_MAIN_MENU_TEXT, reset_conversation=controller.reset_conversation,
+        )
+        if esim_shop is not None:
+            public_bot_keyboards.ESIM_MENU_LABEL = esim_shop.label
+            logger.info("✔ Раздел eSIM включён (%s)", esim_shop.label)
         register(
             client, controller, known_users_repository, support=support,
             manager_chat_id=settings.public_bot.support_chat_id,
             notification_paused=notification_control.is_paused,
+            esim=esim_shop,
         )
         register_support_group_handlers(client, support)
 
@@ -870,6 +884,9 @@ async def run() -> None:
         ]
         if collector_api_coroutine is not None:
             background_tasks.append(collector_api_coroutine)
+        if esim_shop is not None:
+            # Никогда не падает (fail-open): сбой eSIM не останавливает бота штрафов.
+            background_tasks.append(run_esim_delivery_poller(esim_shop, client))
         if daily_recheck_service is not None:
             background_tasks.append(run_daily_recheck_loop(daily_recheck_service))
         if payable_amount_service is not None and payable_amount_service.auto_enabled:
@@ -912,6 +929,8 @@ async def run() -> None:
             payable_amount_repository.close()
         if max_ge_hooks is not None:
             max_ge_hooks.close()
+        if esim_shop is not None:
+            await esim_shop.aclose()
 
 
 def main() -> None:
