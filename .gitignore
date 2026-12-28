@@ -24,6 +24,8 @@ georgia_collector_state.db*
 data/threads/
 # Локальное демо Threads (scripts/threads_demo.py): синтетическая БД и Excel.
 data/threads_demo/
+# Демо-бот рабочего места операторов (scripts/threads_operator_demo_bot.py).
+data/threads_operator_demo/
 # ФармМост: рабочая БД (контакты добровольных заявок — до 30 дней) и демо.
 data/pharmbridge/
 data/pharmbridge_demo/
