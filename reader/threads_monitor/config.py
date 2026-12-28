@@ -173,6 +173,11 @@ class OperatorQueueConfig:
     # Порог «зависшей» очереди: свободная карточка ждёт дольше — сообщение
     # администраторам (0 — выключено).
     backlog_alert_minutes: int = 30
+    # Заголовок карточки: «💊 Медицина | Новое обсуждение №…».
+    card_title: str = "💊 Медицина"
+    # Демонстрационный режим админ-бота: карточки помечены «🧪 ТЕСТ», кнопки —
+    # в отдельном пространстве thd_ (не пересекаются с рабочими thq_).
+    test_mode: bool = False
 
     def operator_ids(self) -> tuple[int, ...]:
         return tuple(uid for uid, _ in self.operators)
@@ -488,9 +493,13 @@ def _operator_queue(raw: dict, directions: tuple[DirectionConfig, ...]) -> Opera
         admins=tuple(admins),
         warn_before_minutes=_int_in(raw, "warn_before_minutes", 15, 0, 120),
         backlog_alert_minutes=_int_in(raw, "backlog_alert_minutes", 30, 0, 24 * 60),
+        card_title=str(raw.get("card_title", "💊 Медицина") or "").strip()[:40],
     )
     if cfg.warn_before_minutes and cfg.warn_before_minutes >= cfg.take_timeout_minutes:
         raise ThreadsConfigError("operator_queue.warn_before_minutes: меньше take_timeout_minutes")
+    if cfg.link_ttl_hours * 60 < 2 * cfg.take_timeout_minutes:
+        # Иначе карточка истекала бы раньше обещанного автовозврата.
+        raise ThreadsConfigError("operator_queue.link_ttl_hours: не меньше двух take_timeout_minutes")
     if enabled:
         if not operators:
             raise ThreadsConfigError("operator_queue.enabled: нужен хотя бы один оператор")

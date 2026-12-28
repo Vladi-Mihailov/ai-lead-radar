@@ -221,7 +221,7 @@ def _product_line(p) -> str:
 
 
 def staff_sheet(stats: QueueStats) -> list[list]:
-    rows: list[list] = [["Сотрудник", "Взято", "Ответ предоставлен", "Неактуально", "Пропусков", "Возвратов",
+    rows: list[list] = [["Сотрудник", "Взято", "Обработано", "Неактуально", "Пропусков", "Возвратов",
                          "Доля взятых с результатом", "Медиана до взятия, мин", "Медиана до отметки, мин"]]
     for st in stats.operators:
         rows.append([st.label, st.taken, st.answered, st.irrelevant, st.skipped, st.returned + st.auto_returned,
@@ -235,7 +235,7 @@ def queue_sheet(stats: QueueStats, inbound: dict[str, int] | None) -> list[list]
         ["Показатель", "Значение"],
         ["Передано операторам", stats.created],
         ["Взято в работу", stats.taken],
-        ["Ответ предоставлен", stats.answered],
+        ["Обработано", stats.answered],
         ["Неактуально", stats.irrelevant],
         ["Пропусков", stats.skips],
         ["Пропущено всеми", stats.skipped_all],

@@ -58,6 +58,13 @@ IRRELEVANT = "irrelevant"
 SKIPPED = "skipped"      # пропущено всеми операторами
 EXPIRED = "expired"
 OPEN_STATUSES = (NEW, TAKEN)
+
+# Источник обсуждения (визуальная метка карточки и фильтр статистики).
+SOURCE_THREADS = "threads"
+SOURCE_TELEGRAM = "telegram"
+SOURCE_LABELS = {SOURCE_THREADS: "⚫ Threads", SOURCE_TELEGRAM: "🔵 Telegram"}
+SOURCE_LINES = {SOURCE_THREADS: "⚫ Источник — Threads", SOURCE_TELEGRAM: "🔵 Источник — Telegram"}
+TEST_MARK = "🧪 ТЕСТ"
 CLOSED_STATUSES = (ANSWERED, IRRELEVANT, SKIPPED, EXPIRED)
 
 # Только канонические адреса публикаций Threads; всё остальное — не ссылка
@@ -74,7 +81,7 @@ GEO_LABELS = {"TBILISI_CONFIRMED": "Тбилиси"}
 STATUS_LABELS = {
     NEW: "Новое",
     TAKEN: "В работе",
-    ANSWERED: "✅ Ответ предоставлен",
+    ANSWERED: "✅ Обработано",
     IRRELEVANT: "❌ Неактуально",
     SKIPPED: "⏭ Пропущено всеми операторами",
     EXPIRED: "⌛ Истёк срок",
@@ -83,11 +90,11 @@ ACTION_LABELS = {
     "queued": "🆕 поставлено в очередь",
     "take": "🙋 взято в работу",
     "skip": "⏭ пропущено",
-    "return": "🔄 возвращено в очередь",
+    "return": "↩️ возвращено в очередь",
     "auto_return": "⌛ возвращено автоматически",
     "extend": "⏳ продлено",
     "warn": "⏳ предупреждение об автовозврате",
-    ANSWERED: "✅ ответ предоставлен",
+    ANSWERED: "✅ обработано",
     IRRELEVANT: "❌ неактуально",
     "skipped_all": "⏭ пропущено всеми",
     "expire": "⌛ истёк срок",
@@ -149,6 +156,18 @@ _SCHEMA = (
     )
     """,
     # Настройка сотрудника: присылать ли новые карточки (по умолчанию — да).
+    # Карточка, открытая из списка или предупреждения (не основная копия):
+    # такие сообщения тоже обновляются при смене статуса — иначе в них
+    # осталась бы кнопка со ссылкой после закрытия карточки.
+    """
+    CREATE TABLE IF NOT EXISTS thr_opq_views (
+        item_id     INTEGER NOT NULL,
+        operator_id INTEGER NOT NULL,
+        message_id  INTEGER NOT NULL,
+        at          TEXT NOT NULL,
+        PRIMARY KEY (item_id, operator_id, message_id)
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS thr_opq_prefs (
         operator_id INTEGER PRIMARY KEY,
@@ -161,9 +180,11 @@ _SCHEMA = (
 # touched_at — отсчёт автовозврата (взятие/продление; taken_at остаётся
 # моментом взятия для статистики), warned_at — предупреждение отправлено,
 # alerted_at — администраторам сообщено о зависшей свободной карточке.
-_V2_COLUMNS = (("touched_at", "TEXT"), ("warned_at", "TEXT"), ("alerted_at", "TEXT"))
+# source — источник обсуждения (threads | telegram), у старых строк — threads.
+_V2_COLUMNS = (("touched_at", "TEXT"), ("warned_at", "TEXT"), ("alerted_at", "TEXT"),
+               ("source", "TEXT NOT NULL DEFAULT 'threads'"))
 _ITEM_COLUMNS = ("id, direction, category, geo, posted_at, created_at, status, operator_id, taken_at, "
-                 "closed_at, permalink, touched_at, warned_at")
+                 "closed_at, permalink, touched_at, warned_at, source")
 
 
 def _fmt(value: datetime) -> str:
@@ -215,6 +236,7 @@ class QueueItem:
     permalink: str | None
     touched_at: datetime | None = None
     warned_at: datetime | None = None
+    source: str = SOURCE_THREADS
 
     @property
     def number(self) -> str:
@@ -317,14 +339,14 @@ class OperatorQueueStore:
     # ---- постановка в очередь (процесс монитора) ----
 
     def enqueue(self, *, direction: str, post_fp: str, category: str, geo: str, posted_at: datetime,
-                now: datetime, permalink: str) -> int | None:
+                now: datetime, permalink: str, source: str = SOURCE_THREADS) -> int | None:
         link = valid_permalink(permalink, demo=self.demo)
-        if link is None:
+        if link is None or source not in SOURCE_LABELS:
             return None
         cur = self._conn.execute(
             "INSERT OR IGNORE INTO thr_opq_items (direction, post_fp, category, geo, posted_at, created_at, "
-            "permalink) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (direction, post_fp, category, geo, _fmt(posted_at), _fmt(now), link),
+            "permalink, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (direction, post_fp, category, geo, _fmt(posted_at), _fmt(now), link, source),
         )
         self._conn.commit()
         if cur.rowcount != 1:
@@ -379,6 +401,23 @@ class OperatorQueueStore:
         ).fetchone()
         return int(row[0]) if row else None
 
+    def record_view(self, item_id: int, operator_id: int, message_id: int, now: datetime) -> None:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO thr_opq_views (item_id, operator_id, message_id, at) VALUES (?, ?, ?, ?)",
+            (item_id, operator_id, int(message_id), _fmt(now)),
+        )
+        self._conn.commit()
+
+    def views(self, item_id: int) -> list[tuple[int, int]]:
+        return [(int(r[0]), int(r[1])) for r in self._conn.execute(
+            "SELECT operator_id, message_id FROM thr_opq_views WHERE item_id = ? ORDER BY operator_id, message_id",
+            (item_id,),
+        )]
+
+    def drop_views(self, item_id: int) -> None:
+        self._conn.execute("DELETE FROM thr_opq_views WHERE item_id = ?", (item_id,))
+        self._conn.commit()
+
     def skipped_by(self, item_id: int) -> set[int]:
         return {int(r[0]) for r in self._conn.execute(
             "SELECT operator_id FROM thr_opq_skips WHERE item_id = ?", (item_id,),
@@ -397,13 +436,17 @@ class OperatorQueueStore:
         args += [int(limit), int(offset)]
         return [_item(r) for r in self._conn.execute(sql, args)]
 
-    def count_items(self, statuses: tuple[str, ...], *, operator_id: int | None = None) -> int:
+    def count_items(self, statuses: tuple[str, ...], *, operator_id: int | None = None,
+                    source: str | None = None) -> int:
         marks = ",".join("?" for _ in statuses)
         sql = f"SELECT COUNT(*) FROM thr_opq_items WHERE status IN ({marks})"
         args: list = list(statuses)
         if operator_id is not None:
             sql += " AND operator_id = ?"
             args.append(operator_id)
+        if source is not None:
+            sql += " AND source = ?"
+            args.append(source)
         return int(self._conn.execute(sql, args).fetchone()[0])
 
     def history(self, *, limit: int = 15, offset: int = 0) -> list[LogEntry]:
@@ -456,7 +499,7 @@ class OperatorQueueStore:
         """Продлить своё взятое обсуждение: отсчёт автовозврата заново."""
         cur = self._conn.execute(
             "UPDATE thr_opq_items SET touched_at = ?, warned_at = NULL "
-            "WHERE id = ? AND status = 'taken' AND operator_id = ?",
+            "WHERE id = ? AND status = 'taken' AND operator_id = ? AND warned_at IS NOT NULL",
             (_fmt(now), item_id, operator_id),
         )
         self._conn.commit()
@@ -481,10 +524,12 @@ class OperatorQueueStore:
         return False
 
     def release(self, item_id: int, operator_id: int, now: datetime) -> bool:
+        # touched_at у свободной карточки — момент, с которого она снова ждёт
+        # оператора (порог «зависшей» очереди считается от него).
         cur = self._conn.execute(
-            "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL, touched_at = NULL, "
+            "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL, touched_at = ?, "
             "warned_at = NULL, alerted_at = NULL WHERE id = ? AND status = 'taken' AND operator_id = ?",
-            (item_id, operator_id),
+            (_fmt(now), item_id, operator_id),
         )
         self._conn.commit()
         if cur.rowcount == 1:
@@ -548,9 +593,9 @@ class OperatorQueueStore:
         returned = []
         for item_id, operator_id in rows:
             cur = self._conn.execute(
-                "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL, touched_at = NULL, "
+                "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL, touched_at = ?, "
                 "warned_at = NULL, alerted_at = NULL WHERE id = ? AND status = 'taken' AND operator_id = ?",
-                (item_id, operator_id),
+                (_fmt(now), item_id, operator_id),
             )
             if cur.rowcount == 1:
                 self._log(item_id, operator_id, "auto_return", now, commit=False)
@@ -580,13 +625,13 @@ class OperatorQueueStore:
         администраторам ещё не сообщали."""
         rows = self._conn.execute(
             f"SELECT {_ITEM_COLUMNS} FROM thr_opq_items WHERE status = 'new' AND alerted_at IS NULL "
-            "AND created_at < ? ORDER BY id LIMIT 50", (_fmt(now - older_than),),
+            "AND COALESCE(touched_at, created_at) < ? ORDER BY id LIMIT 50", (_fmt(now - older_than),),
         ).fetchall()
         return [_item(r) for r in rows]
 
     def stale_count(self, now: datetime, older_than: timedelta) -> int:
         return int(self._conn.execute(
-            "SELECT COUNT(*) FROM thr_opq_items WHERE status = 'new' AND created_at < ?",
+            "SELECT COUNT(*) FROM thr_opq_items WHERE status = 'new' AND COALESCE(touched_at, created_at) < ?",
             (_fmt(now - older_than),),
         ).fetchone()[0])
 
@@ -620,22 +665,28 @@ class OperatorQueueStore:
             "SELECT id FROM thr_opq_items WHERE status NOT IN ('new', 'taken') AND closed_at < ?", (cutoff,),
         )]
         for item_id in ids:
-            for table in ("thr_opq_cards", "thr_opq_skips", "thr_opq_log"):
+            for table in ("thr_opq_cards", "thr_opq_skips", "thr_opq_log", "thr_opq_views"):
                 self._conn.execute(f"DELETE FROM {table} WHERE item_id = ?", (item_id,))
             self._conn.execute("DELETE FROM thr_opq_items WHERE id = ?", (item_id,))
         self._conn.execute("DELETE FROM thr_opq_log WHERE item_id = 0 AND at < ?", (cutoff,))
+        self._conn.execute(
+            "DELETE FROM thr_opq_views WHERE item_id IN (SELECT id FROM thr_opq_items WHERE status NOT IN ('new', 'taken'))",
+        )
         self._conn.commit()
         return len(ids)
 
     # ---- статистика сотрудников ----
 
-    def stats(self, start: datetime, end: datetime, operators: tuple[tuple[int, str], ...]) -> QueueStats:
+    def stats(self, start: datetime, end: datetime, operators: tuple[tuple[int, str], ...],
+              *, source: str | None = None) -> QueueStats:
+        """source — только обсуждения этого источника (None — все)."""
         lo, hi = _fmt(start), _fmt(end)
-        log = self._conn.execute(
-            "SELECT item_id, operator_id, action, at FROM thr_opq_log WHERE at >= ? AND at < ? AND item_id > 0 "
-            "ORDER BY id",
-            (lo, hi),
-        ).fetchall()
+        sql = ("SELECT item_id, operator_id, action, at FROM thr_opq_log WHERE at >= ? AND at < ? AND item_id > 0")
+        args: list = [lo, hi]
+        if source is not None:
+            sql += " AND item_id IN (SELECT id FROM thr_opq_items WHERE source = ?)"
+            args.append(source)
+        log = self._conn.execute(sql + " ORDER BY id", args).fetchall()
         by_op: dict[int, OperatorStats] = {uid: OperatorStats(uid, label) for uid, label in operators}
         field_for = {"take": "taken", ANSWERED: "answered", IRRELEVANT: "irrelevant", "skip": "skipped",
                      "return": "returned", "auto_return": "auto_returned"}
@@ -677,8 +728,8 @@ class OperatorQueueStore:
                 st.minutes_to_take = round(median(take_minutes[uid]), 1)
             if close_minutes.get(uid):
                 st.minutes_to_close = round(median(close_minutes[uid]), 1)
-        open_now = self.count_items((NEW,))
-        taken_now = self.count_items((TAKEN,))
+        open_now = self.count_items((NEW,), source=source)
+        taken_now = self.count_items((TAKEN,), source=source)
         return QueueStats(
             created=totals["queued"], answered=totals[ANSWERED], irrelevant=totals[IRRELEVANT],
             skipped_all=totals["skipped_all"], expired=totals["expire"], open_now=open_now,
@@ -711,6 +762,7 @@ def _item(row) -> QueueItem:
         id=int(row[0]), direction=row[1], category=row[2], geo=row[3], posted_at=_parse(row[4]),
         created_at=_parse(row[5]), status=row[6], operator_id=row[7], taken_at=_parse(row[8]),
         closed_at=_parse(row[9]), permalink=row[10], touched_at=_parse(row[11]), warned_at=_parse(row[12]),
+        source=row[13] or SOURCE_THREADS,
     )
 
 
@@ -753,27 +805,32 @@ ACTION_EXTEND = "e"
 ACTION_VIEW = "v"
 _ACTIONS = (ACTION_TAKE, ACTION_SKIP, ACTION_ANSWERED, ACTION_IRRELEVANT, ACTION_RETURN, ACTION_EXTEND, ACTION_VIEW)
 _PREFIX = "thq_"
-_CB_RE = re.compile(r"^thq_([tsaxrev])_(\d{1,12})$")
+TEST_PREFIX = "thd_"      # демонстрационный режим: отдельная база, отдельные кнопки
+_CB_RE = re.compile(r"^th([qd])_([tsaxrev])_(\d{1,12})$")
 
 Rows = list[list[tuple[str, bytes | str]]]
 
 
-def callback(action: str, item_id: int) -> bytes:
+def callback(action: str, item_id: int, *, test: bool = False) -> bytes:
     if action not in _ACTIONS:
         raise ValueError(action)
-    return f"{_PREFIX}{action}_{int(item_id)}".encode("ascii")
+    return f"{TEST_PREFIX if test else _PREFIX}{action}_{int(item_id)}".encode("ascii")
 
 
-def is_queue_callback(data: bytes | None) -> bool:
-    return bool(data) and data.startswith(_PREFIX.encode("ascii"))
+def is_queue_callback(data: bytes | None, *, test: bool = False) -> bool:
+    return bool(data) and data.startswith((TEST_PREFIX if test else _PREFIX).encode("ascii"))
 
 
-def parse_callback(data: bytes | None) -> tuple[str, int] | None:
+def parse_callback(data: bytes | None, *, test: bool = False) -> tuple[str, int] | None:
+    """Только своё пространство: рабочий диспетчер не принимает тестовые
+    кнопки, и наоборот."""
     try:
         match = _CB_RE.match((data or b"").decode("ascii"))
     except UnicodeDecodeError:
         return None
-    return (match.group(1), int(match.group(2))) if match else None
+    if not match or (match.group(1) == "d") != test:
+        return None
+    return match.group(2), int(match.group(3))
 
 
 def _plural(n: int, one: str, few: str, many: str) -> str:
@@ -810,17 +867,23 @@ RULES = ("✍️ Ответьте вручную, публично от {account
          "аптеки. Не предлагайте найти/привезти/продать препарат, не пишите в личные сообщения.")
 
 
+def _title(cfg: OperatorQueueConfig, text: str) -> str:
+    head = f"{cfg.card_title} | {text}" if cfg.card_title else text
+    return f"{TEST_MARK} · {head}" if cfg.test_mode else head
+
+
 def render_card(item: QueueItem, viewer_id: int, cfg: OperatorQueueConfig, now: datetime,
                 *, skipped_by_viewer: bool = False, back: Rows | None = None) -> tuple[str, Rows]:
     """Текст и кнопки карточки для конкретного оператора.
 
     Ссылка на публикацию — только у взявшего карточку оператора."""
-    head = "💊 Новое обсуждение" if item.status == NEW else "💊 Обсуждение"
+    test = cfg.test_mode
     label = cfg.operator_label(item.operator_id) if item.operator_id is not None else None
     who = label or "оператор"
     mine = item.operator_id == viewer_id
+    status = None
     if item.status == NEW:
-        status = STATUS_LABELS[NEW] + (" · вы пропустили" if skipped_by_viewer else "")
+        status = "⏭ вы пропустили" if skipped_by_viewer else None
     elif item.status == TAKEN:
         status = "🙋 В работе у вас" if mine else f"🔒 В работе: {who}"
     elif item.status in (ANSWERED, IRRELEVANT):
@@ -829,48 +892,57 @@ def render_card(item: QueueItem, viewer_id: int, cfg: OperatorQueueConfig, now: 
         status = STATUS_LABELS[EXPIRED] + ", ссылка удалена"
     else:
         status = STATUS_LABELS.get(item.status, item.status)
+    head = f"Новое обсуждение {item.number}" if item.status == NEW else f"Обсуждение {item.number}"
     lines = [
-        f"{head} {item.number}",
+        _title(cfg, head),
+        "",
+        SOURCE_LINES.get(item.source, f"Источник — {item.source}"),
         f"📍 {GEO_LABELS.get(item.geo, item.geo)}",
-        "🌐 Threads",
-        f"🕐 Опубликовано {ago(item.posted_at, now)}",
-        f"📋 Статус — {status}",
-        f"🏷 Запрос — {CATEGORY_LABELS.get(item.category, item.category)}",
+        f"🕐 {ago(item.posted_at, now)}",
     ]
+    if status:
+        lines.append(f"📋 Статус — {status}")
     rows: Rows = []
     if item.status == NEW:
-        take = ("🙋 Взять в работу", callback(ACTION_TAKE, item.id))
-        rows = [[take]] if skipped_by_viewer else [[take, ("⏭ Пропустить", callback(ACTION_SKIP, item.id))]]
+        rows = [[("🙋 Взять в работу", callback(ACTION_TAKE, item.id, test=test))]]
+        if not skipped_by_viewer:
+            rows.append([("⏭ Пропустить", callback(ACTION_SKIP, item.id, test=test))])
     elif item.status == TAKEN and mine:
         account = cfg.reply_account or "аккаунта бренда"
         lines += ["", RULES.format(account=account)]
         due = item.return_at(timedelta(minutes=cfg.take_timeout_minutes))
-        if due is not None:
+        expires = item.created_at + timedelta(hours=cfg.link_ttl_hours)
+        if due is not None and expires < due:
+            lines.append(f"⏳ Без отметки карточка закроется через {duration(expires - now)}: "
+                         "истекает срок актуальности обсуждения.")
+        elif due is not None:
             lines.append(f"⏳ Без отметки вернётся в очередь через {duration(due - now)}.")
         if item.permalink:
             rows.append([("🔗 Открыть публикацию", item.permalink)])
         rows += [
-            [("✅ Ответ предоставлен", callback(ACTION_ANSWERED, item.id))],
-            [("🔄 Вернуть в очередь", callback(ACTION_RETURN, item.id)),
-             ("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id))],
+            [("✅ Обработано", callback(ACTION_ANSWERED, item.id, test=test))],
+            [("↩️ Вернуть в очередь", callback(ACTION_RETURN, item.id, test=test))],
+            [("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id, test=test))],
         ]
         if item.warned_at is not None:
             rows.append([(f"⏳ Продлить на {duration(timedelta(minutes=cfg.take_timeout_minutes))}",
-                          callback(ACTION_EXTEND, item.id))])
+                          callback(ACTION_EXTEND, item.id, test=test))])
     if back:
         rows += back
     return "\n".join(lines), rows
 
 
 def render_warning(item: QueueItem, cfg: OperatorQueueConfig, now: datetime) -> tuple[str, Rows]:
+    test = cfg.test_mode
     due = item.return_at(timedelta(minutes=cfg.take_timeout_minutes)) or now
-    text = (f"⏳ {item.number}: через {duration(due - now)} обсуждение вернётся в очередь.\n"
-            "Ответ уже дан — отметьте результат. Нужно ещё время — продлите.")
+    text = (f"{TEST_MARK + ' · ' if test else ''}⏳ {item.number}: через {duration(due - now)} обсуждение "
+            "вернётся в очередь.\nОтвет уже дан — отметьте «Обработано». Нужно ещё время — продлите.")
     rows: Rows = [
-        [(f"⏳ Продлить на {duration(timedelta(minutes=cfg.take_timeout_minutes))}", callback(ACTION_EXTEND, item.id))],
-        [("✅ Ответ предоставлен", callback(ACTION_ANSWERED, item.id))],
-        [("🔄 Вернуть в очередь", callback(ACTION_RETURN, item.id)),
-         ("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id))],
+        [(f"⏳ Продлить на {duration(timedelta(minutes=cfg.take_timeout_minutes))}",
+          callback(ACTION_EXTEND, item.id, test=test))],
+        [("✅ Обработано", callback(ACTION_ANSWERED, item.id, test=test))],
+        [("↩️ Вернуть в очередь", callback(ACTION_RETURN, item.id, test=test))],
+        [("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id, test=test))],
     ]
     return text, rows
 
@@ -882,7 +954,11 @@ EditCard = Callable[[int, int, str, Rows], Awaitable[None]]
 
 DENIED = "⛔ Очередь обсуждений доступна только операторам."
 STALE = "Кнопка устарела."
-MOVED = "🔄 {number} вернулось в очередь — актуальная карточка ниже."
+MOVED = "↩️ {number} вернулось в очередь — актуальная карточка ниже."
+UNREACHABLE = ("⚠️ {label}: карточки обсуждений не доставляются. Пусть откроет бота и нажмёт /start "
+               "(или разблокирует его).")
+# Повторная попытка доставки недоступному сотруднику: 5, 10, 20, 40, 60 мин.
+_BACKOFF_MINUTES = (5, 10, 20, 40, 60)
 
 
 class OperatorQueueDispatcher:
@@ -897,6 +973,10 @@ class OperatorQueueDispatcher:
         self._per_check = per_check
         self._back = [back_row] if back_row else None
         self._lock = asyncio.Lock()
+        self._test = cfg.test_mode
+        # Недоступные сотрудники (не нажали /start, заблокировали бота):
+        # operator_id → (следующая попытка, число неудач). В памяти процесса.
+        self._backoff: dict[int, tuple[datetime, int]] = {}
         self.last_check_at: datetime | None = None
         self.last_error: str | None = None
 
@@ -927,37 +1007,78 @@ class OperatorQueueDispatcher:
             logger.warning("очередь операторов: сообщение сотруднику не доставлено (%s)", type(exc).__name__)
             return None
 
-    async def refresh(self, item_id: int) -> None:
+    def _reachable(self, operator_id: int, now: datetime) -> bool:
+        state = self._backoff.get(operator_id)
+        return state is None or state[0] <= now
+
+    async def _delivery_failed(self, operator_id: int, now: datetime) -> None:
+        _until, failures = self._backoff.get(operator_id, (now, 0))
+        failures += 1
+        delay = _BACKOFF_MINUTES[min(failures, len(_BACKOFF_MINUTES)) - 1]
+        self._backoff[operator_id] = (now + timedelta(minutes=delay), failures)
+        if failures == 1:
+            label = self._cfg.operator_label(operator_id) or f"id {operator_id}"
+            for admin_id in self._admins():
+                if admin_id != operator_id and self._reachable(admin_id, now):
+                    await self._safe_send(admin_id, UNREACHABLE.format(label=label), [])
+
+    async def _refresh_views(self, item: QueueItem, now: datetime, skipped: set[int],
+                             skip_message: tuple[int, int] | None) -> None:
+        for operator_id, message_id in self._store.views(item.id):
+            if (operator_id, message_id) == skip_message:
+                continue
+            text, rows = render_card(item, operator_id, self._cfg, now,
+                                     skipped_by_viewer=operator_id in skipped, back=self._back)
+            await self._safe_edit(operator_id, message_id, text, rows, item.id)
+        if item.status in CLOSED_STATUSES:
+            self._store.drop_views(item.id)
+
+    async def refresh(self, item_id: int, *, skip_message: tuple[int, int] | None = None) -> None:
+        """Обновить все сообщения с этой карточкой: основные копии и
+        открытые из списков (skip_message — нажатое, его правит вызывающий)."""
         item = self._store.get(item_id)
         if item is None:
             return
         now = self._clock()
         skipped = self._store.skipped_by(item_id)
         for operator_id, message_id in self._store.cards(item_id):
+            if (operator_id, message_id) == skip_message:
+                continue
             text, rows = render_card(item, operator_id, self._cfg, now, skipped_by_viewer=operator_id in skipped)
             await self._safe_edit(operator_id, message_id, text, rows, item_id)
+        await self._refresh_views(item, now, skipped, skip_message)
 
-    async def _repost(self, item_id: int, *, except_id: int | None) -> None:
+    async def _repost(self, item_id: int, *, except_id: int | None,
+                      skip_message: tuple[int, int] | None = None) -> None:
         """Карточка снова свободна: старые копии у остальных активных
         операторов заменяются пометкой, а свежая карточка приходит вниз чата
         (иначе возврат легко не заметить). У пропустивших и у выключивших
         уведомления — только правка старой копии."""
         item = self._store.get(item_id)
         if item is None or item.status != NEW:
-            await self.refresh(item_id)
+            await self.refresh(item_id, skip_message=skip_message)
             return
         now = self._clock()
         skipped = self._store.skipped_by(item_id)
         active = set(self._active())
         for operator_id, message_id in self._store.cards(item_id):
+            if (operator_id, message_id) == skip_message:
+                continue
             text, rows = render_card(item, operator_id, self._cfg, now, skipped_by_viewer=operator_id in skipped)
-            if operator_id == except_id or operator_id in skipped or operator_id not in active:
+            if (operator_id == except_id or operator_id in skipped or operator_id not in active
+                    or not self._reachable(operator_id, now)):
                 await self._safe_edit(operator_id, message_id, text, rows, item_id)
                 continue
-            await self._safe_edit(operator_id, message_id, MOVED.format(number=item.number), [], item_id)
+            # Сначала новая карточка, потом пометка на старой: если отправка
+            # не удалась, старая копия остаётся рабочей карточкой.
             new_id = await self._safe_send(operator_id, text, rows)
-            if new_id is not None:
-                self._store.record_card(item_id, operator_id, new_id, now)
+            if new_id is None:
+                await self._delivery_failed(operator_id, now)
+                await self._safe_edit(operator_id, message_id, text, rows, item_id)
+                continue
+            self._store.record_card(item_id, operator_id, new_id, now)
+            await self._safe_edit(operator_id, message_id, MOVED.format(number=item.number), [], item_id)
+        await self._refresh_views(item, now, skipped, skip_message)
 
     async def check_once(self) -> int:
         async with self._lock:
@@ -984,11 +1105,18 @@ class OperatorQueueDispatcher:
             self._store.purge_closed_links()
             self._store.purge_old(now, timedelta(days=cfg.stats_retention_days))
             sent = 0
-            for item, operator_id in self._store.to_deliver(self._active(), limit=self._per_check):
+            reachable = tuple(o for o in self._active() if self._reachable(o, now))
+            failed: set[int] = set()
+            for item, operator_id in self._store.to_deliver(reachable, limit=self._per_check):
+                if operator_id in failed:
+                    continue
                 text, rows = render_card(item, operator_id, cfg, now)
                 message_id = await self._safe_send(operator_id, text, rows)
                 if message_id is None:
+                    failed.add(operator_id)
+                    await self._delivery_failed(operator_id, now)
                     continue
+                self._backoff.pop(operator_id, None)
                 self._store.record_card(item.id, operator_id, message_id, now)
                 sent += 1
             if cfg.backlog_alert_minutes:
@@ -1005,7 +1133,7 @@ class OperatorQueueDispatcher:
             return sent
 
     async def handle_callback(self, data: bytes | None, user_id: int, *, message_id: int | None = None) -> ActionResult:
-        parsed = parse_callback(data)
+        parsed = parse_callback(data, test=self._test)
         if parsed is None:
             return ActionResult(False, STALE)
         if not self.is_operator(user_id):
@@ -1027,7 +1155,7 @@ class OperatorQueueDispatcher:
             elif action in (ACTION_ANSWERED, ACTION_IRRELEVANT):
                 outcome = ANSWERED if action == ACTION_ANSWERED else IRRELEVANT
                 ok = self._store.close(item_id, user_id, outcome, now)
-                done = "✅ Отмечено: ответ предоставлен." if outcome == ANSWERED else "❌ Отмечено: неактуально."
+                done = "✅ Отмечено: обработано." if outcome == ANSWERED else "❌ Отмечено: неактуально."
                 result = ActionResult(True, f"{number}: {done}", True) if ok else self._busy(item_id, user_id)
             elif action == ACTION_SKIP:
                 ok = self._store.skip(item_id, user_id, now, all_operators=self._active() or self._cfg.operator_ids())
@@ -1039,17 +1167,23 @@ class OperatorQueueDispatcher:
                           if ok else self._busy(item_id, user_id))
             else:  # ACTION_RETURN
                 ok = self._store.release(item_id, user_id, now)
-                result = (ActionResult(True, f"🔄 {number} возвращено в очередь.", True)
+                result = (ActionResult(True, f"↩️ {number} возвращено в очередь.", True)
                           if ok else self._busy(item_id, user_id))
                 reposted = ok
+            pressed_view = message_id is not None and message_id != self._store.card_message(item_id, user_id)
+            if pressed_view:
+                # Карточка из списка / предупреждение: запомнить сообщение,
+                # чтобы при смене статуса обновлялось и оно (ссылка не
+                # должна остаться в чате после закрытия карточки).
+                self._store.record_view(item_id, user_id, message_id, now)
+            skip = (user_id, message_id) if pressed_view else None
             if result.changed:
                 if reposted:
-                    await self._repost(item_id, except_id=user_id)
+                    await self._repost(item_id, except_id=user_id, skip_message=skip)
                 else:
-                    await self.refresh(item_id)
-            if message_id is not None and message_id != self._store.card_message(item_id, user_id):
-                # Нажато не на отслеживаемой копии (карточка из списка,
-                # предупреждение) — само нажатое сообщение показывает новый вид.
+                    await self.refresh(item_id, skip_message=skip)
+            if pressed_view:
+                # Само нажатое сообщение правит вызывающий (handlers.py).
                 fresh = self._store.get(item_id)
                 if fresh is not None:
                     text, rows = render_card(fresh, user_id, self._cfg, self._clock(),

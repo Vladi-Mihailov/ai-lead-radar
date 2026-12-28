@@ -137,7 +137,7 @@ async def main() -> int:
         await press(oq.ACTION_TAKE, 1, OP2, 3)
         snapshot("После взятия: у второго оператора кнопок и ссылки больше нет", 1)
         await press(oq.ACTION_ANSWERED, 1, OP1, 9)
-        snapshot("Ответ предоставлен: ссылка стёрта из БД, кнопки убраны у всех копий", 1)
+        snapshot("Обработано: ссылка стёрта из БД, кнопки убраны у всех копий", 1)
 
         lines += ["## 3. Карточка №2: личный пропуск", ""]
         await press(oq.ACTION_SKIP, 2, OP1, 10)

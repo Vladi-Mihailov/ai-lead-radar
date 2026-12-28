@@ -177,7 +177,7 @@ async def test_full_operator_flow_through_bot_api(env):
     assert await env.tick() == 0
     mid_a, card_a = tg.card(ADMIN, 1)
     mid_b, card_b = tg.card(OPERATOR, 1)
-    assert card_a["text"].startswith("💊 Новое обсуждение №000001\n📍 Тбилиси\n🌐 Threads\n🕐 Опубликовано 4 минуты назад")
+    assert card_a["text"].startswith("💊 Медицина | Новое обсуждение №000001\n\n⚫ Источник — Threads\n📍 Тбилиси\n🕐 4 минуты назад")
     assert [b["text"] for b in tg.buttons(card_a)] == ["🙋 Взять в работу", "⏭ Пропустить"]
     assert not any("url" in b for b in tg.buttons(card_a))
     # оба нажимают «Взять» — достаётся одному
@@ -190,18 +190,18 @@ async def test_full_operator_flow_through_bot_api(env):
     assert tg.button(card_a, "🔗 Открыть публикацию") == "https://www.threads.com/@pharmmosttbilisi?demo=1"
     assert "🔒 В работе: Админ" in tg.card(OPERATOR, 1)[1]["text"] and tg.buttons(tg.card(OPERATOR, 1)[1]) == []
     # возврат в очередь — второму приходит свежая карточка
-    tg.press(ADMIN, mid_a, tg.button(card_a, "🔄 Вернуть в очередь"))
+    tg.press(ADMIN, mid_a, tg.button(card_a, "↩️ Вернуть в очередь"))
     await env.pump()
-    assert tg.messages[(OPERATOR, mid_b)]["text"].startswith("🔄 №000001 вернулось в очередь")
+    assert tg.messages[(OPERATOR, mid_b)]["text"].startswith("↩️ №000001 вернулось в очередь")
     new_mid_b, card_b = tg.card(OPERATOR, 1)
     assert new_mid_b != mid_b
     # второй берёт и отмечает ответ
     tg.press(OPERATOR, new_mid_b, tg.button(card_b, "🙋 Взять в работу"))
     await env.pump()
     card_b = tg.card(OPERATOR, 1)[1]
-    tg.press(OPERATOR, new_mid_b, tg.button(card_b, "✅ Ответ предоставлен"))
+    tg.press(OPERATOR, new_mid_b, tg.button(card_b, "✅ Обработано"))
     await env.pump()
-    assert "✅ Ответ предоставлен (Оператор)" in tg.card(ADMIN, 1)[1]["text"]
+    assert "✅ Обработано (Оператор)" in tg.card(ADMIN, 1)[1]["text"]
     assert bot.store.get(1).status == oq.ANSWERED and bot.store.get(1).permalink is None
     # пропуск — личный
     mid2, card2 = tg.card(ADMIN, 2)
@@ -222,7 +222,7 @@ async def test_full_operator_flow_through_bot_api(env):
     tg.press(ADMIN, home_mid, tg.button(listing, "№000003"))
     await env.pump()
     opened = tg.messages[(ADMIN, home_mid)]
-    assert opened["text"].startswith("💊 Новое обсуждение №000003")
+    assert opened["text"].startswith("💊 Медицина | Новое обсуждение №000003")
     tg.press(ADMIN, home_mid, tg.button(opened, "🙋 Взять в работу"))
     await env.pump()
     opened = tg.messages[(ADMIN, home_mid)]
@@ -234,7 +234,7 @@ async def test_full_operator_flow_through_bot_api(env):
     tg.press(ADMIN, home_mid, tg.button(home, "📋 История"))
     await env.pump()
     history = tg.messages[(ADMIN, home_mid)]["text"]
-    assert "№000001 · ✅ ответ предоставлен — Оператор" in history and "№000003 · 🙋 взято в работу — Админ" in history
+    assert "№000001 · ✅ обработано — Оператор" in history and "№000003 · 🙋 взято в работу — Админ" in history
     tg.press(ADMIN, home_mid, cb_home())
     await env.pump()
     home = tg.messages[(ADMIN, home_mid)]

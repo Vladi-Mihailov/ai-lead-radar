@@ -374,9 +374,14 @@ class ThreadsPanelService:
     def queue_config(self):
         return self._cfg.operator_queue
 
-    def role(self, user_id: int) -> str | None:
-        """Роль в разделе по config (admin | operator) или None."""
-        return self._cfg.operator_queue.role(user_id)
+    def role(self, user_id: int, direction_id: str | None = None) -> str | None:
+        """Роль в разделе по config (admin | operator) или None. Роли
+        operator_queue действуют только в направлении очереди
+        (operator_queue.direction): другое направление им не видно."""
+        q = self._cfg.operator_queue
+        if direction_id is not None and q.direction and direction_id != q.direction:
+            return None
+        return q.role(user_id)
 
     def queue_store(self):
         if self._queue_store is None:

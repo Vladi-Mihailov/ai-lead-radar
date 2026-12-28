@@ -94,10 +94,11 @@ class ThreadsController:
 
     # ---- доступ ----
 
-    def role(self, user_id: int) -> str | None:
+    def role(self, user_id: int, direction_id: str | None = None) -> str | None:
         """admin | operator | None. Роль из конфигурации раздела важнее
-        статуса доверенного администратора бота."""
-        role = self._panel.role(user_id)
+        статуса доверенного администратора бота; она действует только в
+        направлении очереди операторов."""
+        role = self._panel.role(user_id, direction_id)
         if role is not None:
             return role
         return ROLE_ADMIN if self._is_trusted(user_id) else None
@@ -105,12 +106,18 @@ class ThreadsController:
     def is_member(self, user_id: int) -> bool:
         """Участник раздела из конфигурации (может не быть доверенным
         администратором бота — тогда ему доступен только этот раздел)."""
-        return bool(self._panel.directions()) and self._panel.role(user_id) is not None
+        return bool(self._member_directions(user_id))
+
+    def _member_directions(self, user_id: int) -> list[DirectionConfig]:
+        return [d for d in self._panel.directions() if self._panel.role(user_id, d.id) is not None]
 
     # ---- меню ----
 
-    def menu_labels(self) -> list[str]:
-        """Кнопки главного меню бота: по одной на направление."""
+    def menu_labels(self, user_id: int | None = None) -> list[str]:
+        """Кнопки главного меню бота: по одной на направление (участнику,
+        не входящему в доверенные, — только направления с его ролью)."""
+        if user_id is not None and not self._is_trusted(user_id):
+            return [d.title for d in self._member_directions(user_id)]
         return [d.title for d in self._panel.directions()]
 
     def handle_text(self, text: str, *, chat_id: int, telegram_user_id: int) -> BotReply | None:
@@ -119,7 +126,7 @@ class ThreadsController:
         direction = self._panel.direction_by_title(text.strip())
         if direction is None:
             return None
-        if self.role(telegram_user_id) is None:
+        if self.role(telegram_user_id, direction.id) is None:
             return _denied()
         self._states.clear(chat_id)
         return self._home(direction, telegram_user_id)
@@ -132,36 +139,40 @@ class ThreadsController:
         stripped = text.strip()
         direction = self._panel.direction_by_title(stripped)
         if direction is not None:
+            if self.role(telegram_user_id, direction.id) is None:
+                return self._member_menu(MEMBER_WELCOME, telegram_user_id)
             self._states.clear(chat_id)
             return self._home(direction, telegram_user_id)
         if stripped in ("/start", CANCEL_BUTTON_LABEL):
             self._states.clear(chat_id)
-            return self._member_menu(MEMBER_WELCOME)
+            return self._member_menu(MEMBER_WELCOME, telegram_user_id)
         state = self._states.get(chat_id)
         if state is not None and state.telegram_user_id == telegram_user_id and state.step in THREADS_STEPS:
             return self.handle_state_input(state, text, chat_id=chat_id, telegram_user_id=telegram_user_id)
-        return self._member_menu(MEMBER_WELCOME)
+        return self._member_menu(MEMBER_WELCOME, telegram_user_id)
 
-    def _member_menu(self, text: str) -> BotReply:
-        return BotReply(text=text, member_menu=tuple(self.menu_labels()))
+    def _member_menu(self, text: str, user_id: int | None = None) -> BotReply:
+        return BotReply(text=text, member_menu=tuple(self.menu_labels(user_id)))
 
     def _menu_reply(self, user_id: int, text: str) -> BotReply:
         if self._is_trusted(user_id):
             return BotReply(text=text, show_main_menu=True)
-        return self._member_menu(text)
+        return self._member_menu(text, user_id)
 
     # ---- callbacks ----
 
     def handle_callback(self, data: bytes | None, *, chat_id: int, telegram_user_id: int) -> BotReply | None:
         if not cb.is_threads_callback(data):
             return None
-        role = self.role(telegram_user_id)
-        if role is None:
+        if self.role(telegram_user_id) is None and not self.is_member(telegram_user_id):
             return _denied()
         parsed = cb.decode(data)
         direction = self._panel.direction(parsed.direction) if parsed is not None else None
         if parsed is None or direction is None:
             return self._menu_reply(telegram_user_id, STALE_TEXT)
+        role = self.role(telegram_user_id, direction.id)
+        if role is None:
+            return _denied()
         admin_only = parsed.kind in ("toggle", "term", "intake") or (
             parsed.kind == "view" and parsed.view in ADMIN_VIEWS
         )
@@ -226,11 +237,11 @@ class ThreadsController:
     def handle_state_input(
         self, state: AdminConversationState, text: str, *, chat_id: int, telegram_user_id: int,
     ) -> BotReply:
-        role = self.role(telegram_user_id)
-        if role is None:
-            return _denied()
         payload = state.payload or {}
         direction = self._panel.direction(str(payload.get("direction", "")))
+        role = self.role(telegram_user_id, direction.id if direction is not None else None)
+        if role is None:
+            return _denied()
         view_code = payload.get("view")
         if direction is None or view_code not in cb.PERIOD_VIEWS:
             self._states.clear(chat_id)
@@ -257,7 +268,7 @@ class ThreadsController:
     # ---- экраны ----
 
     def _home(self, d: DirectionConfig, user_id: int) -> BotReply:
-        role = self.role(user_id) or ROLE_ADMIN
+        role = self.role(user_id, d.id) or ROLE_ADMIN
         try:
             state = "🟢 сбор включён" if self._panel.is_enabled(d) else "⚪ сбор выключен"
             status = qv.home_status(self._panel.queue_counts(d, user_id), role, self._panel.notify_enabled(user_id))

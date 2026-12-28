@@ -177,7 +177,7 @@ async def test_lists_open_cards_through_queue_callbacks(fx):
     work = fx.click(cb.view(D, cb.VIEW_WORK_LIST), VLADIMIR)
     assert f"№{b:06d} · 🚚 Доставка · Алёна" in work.text
     done = fx.click(cb.view(D, cb.VIEW_DONE_LIST), ALENA)
-    assert f"№{c:06d} · ✅ Ответ предоставлен · Автострахование" in done.text
+    assert f"№{c:06d} · ✅ Обработано · Автострахование" in done.text
     for reply in (new, work, done):
         assert "https://" not in reply.text and "invalid" not in reply.text
         assert not any(isinstance(data, str) for row in reply.inline_rows for _, data in row)
@@ -199,7 +199,7 @@ def test_history_shows_staff_actions_only(fx):
     fx.store.claim(n, ALENA, NOW)
     fx.store.release(n, ALENA, NOW + timedelta(minutes=1))
     reply = fx.click(cb.view(D, cb.VIEW_HISTORY), ALENA)
-    assert f"№{n:06d} · 🔄 возвращено в очередь — Алёна" in reply.text
+    assert f"№{n:06d} · ↩️ возвращено в очередь — Алёна" in reply.text
     assert f"№{n:06d} · 🙋 взято в работу — Алёна" in reply.text
     assert "14:01" in reply.text  # время — Тбилиси (UTC+4)
     assert "https://" not in reply.text
@@ -352,7 +352,7 @@ async def test_queue_button_edits_pressed_list_message(fx):
     view = _Event(oq.callback(oq.ACTION_VIEW, n), ALENA, message_id=42)
     await client.handlers[1](view)
     kind, text, buttons = view.calls[-1]
-    assert kind == "edit" and text.startswith(f"💊 Новое обсуждение №{n:06d}")
+    assert kind == "edit" and text.startswith(f"💊 Медицина | Новое обсуждение №{n:06d}")
     take = _Event(oq.callback(oq.ACTION_TAKE, n), ALENA, message_id=42)
     await client.handlers[1](take)
     assert take.calls[0][0] == "answer" and "в работе у вас" in take.calls[0][1]
@@ -360,3 +360,17 @@ async def test_queue_button_edits_pressed_list_message(fx):
     urls = [getattr(b, "url", None) for row in buttons for b in row]
     assert kind == "edit" and link(70) in urls
     assert fx.store.get(n).status == oq.TAKEN and fx.store.get(n).operator_id == ALENA
+
+
+async def test_section_roles_apply_only_to_queue_direction(tmp_path):
+    """Роли operator_queue действуют только в направлении очереди: если очередь
+    настроена на другое направление, участник раздела «Медицина» не видит и не
+    открывает его, а доверенный администратор бота — видит."""
+    f = _Fx(tmp_path)
+    f.panel._cfg = replace(f.cfg, operator_queue=replace(f.cfg.operator_queue, direction="other_direction"))
+    reply = await f.say("/start", ALENA)
+    assert "⛔" in reply.text or TITLE not in (reply.member_menu or ())
+    assert "⛔" in f.click(cb.home(D), ALENA).text
+    assert "⛔" in f.click(cb.home(D), VLADIMIR).text
+    assert "⛔" not in f.click(cb.home(D), BOT_ADMIN).text
+    f.close()
