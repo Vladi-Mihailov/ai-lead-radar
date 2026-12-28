@@ -1,10 +1,10 @@
 """Очередь публичных обсуждений для операторов (режим «обсуждения → оператор»).
 
 Сценарий: монитор находит публичное обсуждение спроса в Тбилиси → карточка
-приходит авторизованным операторам в админ-бот → оператор открывает
-публикацию по ссылке и ВРУЧНУЮ отвечает публично от аккаунта бренда →
-отмечает результат кнопкой. Автоматических сообщений авторам нет: бот не
-пишет в Threads и не пишет авторам — только операторам.
+приходит авторизованным операторам в админ-бот → оператор берёт её в работу,
+открывает публикацию по ссылке и ВРУЧНУЮ отвечает публично от аккаунта
+бренда → отмечает результат кнопкой. Автоматических сообщений авторам нет:
+бот не пишет в Threads и не пишет авторам — только операторам.
 
 Что хранится (thr_opq_*):
 - номер карточки, HMAC-отпечаток id публикации (тот же, что в дедупликации),
@@ -13,8 +13,9 @@
   отметки времени — для статистики сотрудников;
 - ссылка на публикацию — ТОЛЬКО пока карточка открыта: при закрытии
   (ответ / неактуально / пропущено всеми) и по сроку link_ttl_hours она
-  стирается (NULL), а копии карточек у операторов редактируются — кнопка
-  со ссылкой исчезает.
+  стирается (NULL). Ссылку видит только взявший карточку оператор (кнопка
+  «🔗 Открыть публикацию» появляется после «🙋 Взять в работу»);
+- настройка уведомлений сотрудника (вкл/выкл) и журнал действий сотрудников.
 
 Что НЕ хранится: текст публикации, названия препаратов рядом со ссылкой
 (пара «аккаунт + препарат» не создаётся даже временно — препарат оператор
@@ -29,9 +30,10 @@
 
 Защита от повторной обработки: взятие — условный UPDATE … WHERE
 status='new' (атомарно и между процессами SQLite); закрыть может только
-взявший оператор (или любой — если карточка ещё свободна, тогда это
-«взял и сразу закрыл»). Копии у остальных операторов сразу показывают,
-кто взял, и теряют кнопки.
+взявший оператор. Копии у остальных операторов сразу показывают, кто взял,
+и теряют кнопки. Взятая и не закрытая карточка за warn_before_minutes до
+take_timeout_minutes даёт взявшему предупреждение (⏳ Продлить), затем
+возвращается в очередь — остальным операторам приходит свежая карточка.
 """
 
 import asyncio
@@ -41,9 +43,9 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from statistics import median
+from statistics import mean, median
 
-from reader.threads_monitor.config import OperatorQueueConfig
+from reader.threads_monitor.config import ROLE_ADMIN, OperatorQueueConfig
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,29 @@ CATEGORY_LABELS = {
     "DELIVERY_REQUEST": "🚚 Доставка",
 }
 GEO_LABELS = {"TBILISI_CONFIRMED": "Тбилиси"}
+STATUS_LABELS = {
+    NEW: "Новое",
+    TAKEN: "В работе",
+    ANSWERED: "✅ Ответ предоставлен",
+    IRRELEVANT: "❌ Неактуально",
+    SKIPPED: "⏭ Пропущено всеми операторами",
+    EXPIRED: "⌛ Истёк срок",
+}
+ACTION_LABELS = {
+    "queued": "🆕 поставлено в очередь",
+    "take": "🙋 взято в работу",
+    "skip": "⏭ пропущено",
+    "return": "🔄 возвращено в очередь",
+    "auto_return": "⌛ возвращено автоматически",
+    "extend": "⏳ продлено",
+    "warn": "⏳ предупреждение об автовозврате",
+    ANSWERED: "✅ ответ предоставлен",
+    IRRELEVANT: "❌ неактуально",
+    "skipped_all": "⏭ пропущено всеми",
+    "expire": "⌛ истёк срок",
+    "notify_on": "🔔 уведомления включены",
+    "notify_off": "🔕 уведомления выключены",
+}
 
 _SCHEMA = (
     """
@@ -116,7 +141,22 @@ _SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS thr_opq_log_at ON thr_opq_log (at)",
+    # Настройка сотрудника: присылать ли новые карточки (по умолчанию — да).
+    """
+    CREATE TABLE IF NOT EXISTS thr_opq_prefs (
+        operator_id INTEGER PRIMARY KEY,
+        notify      INTEGER NOT NULL DEFAULT 1,
+        updated_at  TEXT NOT NULL
+    )
+    """,
 )
+# Колонки v2 (добавляются к существующей таблице без потери данных):
+# touched_at — отсчёт автовозврата (взятие/продление; taken_at остаётся
+# моментом взятия для статистики), warned_at — предупреждение отправлено,
+# alerted_at — администраторам сообщено о зависшей свободной карточке.
+_V2_COLUMNS = (("touched_at", "TEXT"), ("warned_at", "TEXT"), ("alerted_at", "TEXT"))
+_ITEM_COLUMNS = ("id, direction, category, geo, posted_at, created_at, status, operator_id, taken_at, "
+                 "closed_at, permalink, touched_at, warned_at")
 
 
 def _fmt(value: datetime) -> str:
@@ -132,8 +172,12 @@ def _parse(value: str | None) -> datetime | None:
 
 
 # Демонстрация и тесты на синтетике: домен .invalid (RFC 2606) никогда не
-# ведёт к реальному аккаунту. Принимается только у хранилища с demo=True.
-DEMO_LINK_RE = re.compile(r"^https://threads\.demo\.invalid/post/[A-Z0-9-]{3,32}$")
+# ведёт к реальному аккаунту; демо-бот (scripts/threads_operator_demo_bot.py)
+# ведёт на страницу бренда с ?demo=N. Принимается только у хранилища с demo=True.
+DEMO_LINK_RE = re.compile(
+    r"^(?:https://threads\.demo\.invalid/post/[A-Z0-9-]{3,32}"
+    r"|https://www\.threads\.com/@pharmmosttbilisi\?demo=\d{1,6})$"
+)
 
 
 def valid_permalink(value, *, demo: bool = False) -> str | None:
@@ -143,6 +187,10 @@ def valid_permalink(value, *, demo: bool = False) -> str | None:
     if PERMALINK_RE.match(link) or (demo and DEMO_LINK_RE.match(link)):
         return link
     return None
+
+
+def card_number(item_id: int) -> str:
+    return f"№{int(item_id):06d}"
 
 
 @dataclass(frozen=True)
@@ -158,6 +206,25 @@ class QueueItem:
     taken_at: datetime | None
     closed_at: datetime | None
     permalink: str | None
+    touched_at: datetime | None = None
+    warned_at: datetime | None = None
+
+    @property
+    def number(self) -> str:
+        return card_number(self.id)
+
+    def return_at(self, timeout: timedelta) -> datetime | None:
+        """Когда взятая карточка вернётся в очередь, если не отметить результат."""
+        start = self.touched_at or self.taken_at
+        return start + timeout if self.status == TAKEN and start else None
+
+
+@dataclass(frozen=True)
+class LogEntry:
+    item_id: int
+    operator_id: int | None
+    action: str
+    at: datetime
 
 
 @dataclass(frozen=True)
@@ -165,6 +232,11 @@ class ActionResult:
     ok: bool
     toast: str
     changed: bool = False
+    # Новый вид нажатого сообщения (если это не отслеживаемая копия
+    # карточки — например, карточка, открытая из списка, или
+    # предупреждение): вызывающий редактирует сообщение этим текстом.
+    text: str | None = None
+    rows: "Rows | None" = None
 
 
 @dataclass
@@ -180,6 +252,15 @@ class OperatorStats:
     minutes_to_take: float | None = None
     minutes_to_close: float | None = None
 
+    @property
+    def processed(self) -> int:
+        return self.answered + self.irrelevant
+
+    @property
+    def efficiency(self) -> float | None:
+        """Доля взятых обсуждений, по которым отмечен результат."""
+        return round(self.processed / self.taken, 3) if self.taken else None
+
 
 @dataclass
 class QueueStats:
@@ -192,6 +273,24 @@ class QueueStats:
     taken_now: int
     minutes_to_take: float | None
     operators: list[OperatorStats]
+    taken: int = 0
+    skips: int = 0
+    returned: int = 0
+    minutes_to_take_mean: float | None = None
+    # Задержка обнаружения: от публикации до постановки в очередь.
+    detect_minutes_median: float | None = None
+    detect_minutes_p90: float | None = None
+
+    @property
+    def processed(self) -> int:
+        return self.answered + self.irrelevant
+
+
+def _p90(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return round(ordered[min(len(ordered) - 1, int(0.9 * (len(ordered) - 1) + 0.5))], 1)
 
 
 class OperatorQueueStore:
@@ -202,6 +301,10 @@ class OperatorQueueStore:
         self.demo = demo
         for statement in _SCHEMA:
             self._conn.execute(statement)
+        have = {row[1] for row in self._conn.execute("PRAGMA table_info(thr_opq_items)")}
+        for name, kind in _V2_COLUMNS:
+            if name not in have:
+                self._conn.execute(f"ALTER TABLE thr_opq_items ADD COLUMN {name} {kind}")
         self._conn.commit()
 
     # ---- постановка в очередь (процесс монитора) ----
@@ -226,10 +329,7 @@ class OperatorQueueStore:
     # ---- чтение ----
 
     def get(self, item_id: int) -> QueueItem | None:
-        row = self._conn.execute(
-            "SELECT id, direction, category, geo, posted_at, created_at, status, operator_id, taken_at, "
-            "closed_at, permalink FROM thr_opq_items WHERE id = ?", (item_id,),
-        ).fetchone()
+        row = self._conn.execute(f"SELECT {_ITEM_COLUMNS} FROM thr_opq_items WHERE id = ?", (item_id,)).fetchone()
         return _item(row) if row else None
 
     def to_deliver(self, operator_ids: tuple[int, ...], *, limit: int = 20) -> list[tuple[QueueItem, int]]:
@@ -239,8 +339,7 @@ class OperatorQueueStore:
         if not operator_ids:
             return out
         rows = self._conn.execute(
-            "SELECT id, direction, category, geo, posted_at, created_at, status, operator_id, taken_at, "
-            "closed_at, permalink FROM thr_opq_items WHERE status = 'new' ORDER BY id LIMIT 200",
+            f"SELECT {_ITEM_COLUMNS} FROM thr_opq_items WHERE status = 'new' ORDER BY id LIMIT 200",
         ).fetchall()
         for row in rows:
             item = _item(row)
@@ -267,18 +366,78 @@ class OperatorQueueStore:
             "SELECT operator_id, message_id FROM thr_opq_cards WHERE item_id = ? ORDER BY operator_id", (item_id,),
         )]
 
+    def card_message(self, item_id: int, operator_id: int) -> int | None:
+        row = self._conn.execute(
+            "SELECT message_id FROM thr_opq_cards WHERE item_id = ? AND operator_id = ?", (item_id, operator_id),
+        ).fetchone()
+        return int(row[0]) if row else None
+
     def skipped_by(self, item_id: int) -> set[int]:
         return {int(r[0]) for r in self._conn.execute(
             "SELECT operator_id FROM thr_opq_skips WHERE item_id = ?", (item_id,),
         )}
 
+    def list_items(self, statuses: tuple[str, ...], *, limit: int = 8, offset: int = 0,
+                   operator_id: int | None = None, newest_closed: bool = False) -> list[QueueItem]:
+        marks = ",".join("?" for _ in statuses)
+        sql = f"SELECT {_ITEM_COLUMNS} FROM thr_opq_items WHERE status IN ({marks})"
+        args: list = list(statuses)
+        if operator_id is not None:
+            sql += " AND operator_id = ?"
+            args.append(operator_id)
+        sql += " ORDER BY closed_at DESC, id DESC" if newest_closed else " ORDER BY id"
+        sql += " LIMIT ? OFFSET ?"
+        args += [int(limit), int(offset)]
+        return [_item(r) for r in self._conn.execute(sql, args)]
+
+    def count_items(self, statuses: tuple[str, ...], *, operator_id: int | None = None) -> int:
+        marks = ",".join("?" for _ in statuses)
+        sql = f"SELECT COUNT(*) FROM thr_opq_items WHERE status IN ({marks})"
+        args: list = list(statuses)
+        if operator_id is not None:
+            sql += " AND operator_id = ?"
+            args.append(operator_id)
+        return int(self._conn.execute(sql, args).fetchone()[0])
+
+    def history(self, *, limit: int = 15, offset: int = 0) -> list[LogEntry]:
+        return [
+            LogEntry(int(r[0]), None if r[1] is None else int(r[1]), r[2], _parse(r[3]))
+            for r in self._conn.execute(
+                "SELECT item_id, operator_id, action, at FROM thr_opq_log ORDER BY id DESC LIMIT ? OFFSET ?",
+                (int(limit), int(offset)),
+            )
+        ]
+
+    def count_history(self) -> int:
+        return int(self._conn.execute("SELECT COUNT(*) FROM thr_opq_log").fetchone()[0])
+
+    # ---- настройки сотрудников ----
+
+    def notify_enabled(self, operator_id: int) -> bool:
+        row = self._conn.execute("SELECT notify FROM thr_opq_prefs WHERE operator_id = ?", (operator_id,)).fetchone()
+        return True if row is None else bool(row[0])
+
+    def set_notify(self, operator_id: int, enabled: bool, now: datetime) -> None:
+        self._conn.execute(
+            "INSERT INTO thr_opq_prefs (operator_id, notify, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(operator_id) DO UPDATE SET notify = excluded.notify, updated_at = excluded.updated_at",
+            (operator_id, int(bool(enabled)), _fmt(now)),
+        )
+        self._conn.commit()
+        self._log(0, operator_id, "notify_on" if enabled else "notify_off", now)
+
+    def active_operators(self, operator_ids: tuple[int, ...]) -> tuple[int, ...]:
+        """Сотрудники с включёнными уведомлениями (по умолчанию — все)."""
+        return tuple(uid for uid in operator_ids if self.notify_enabled(uid))
+
     # ---- действия операторов (атомарные условные UPDATE) ----
 
     def claim(self, item_id: int, operator_id: int, now: datetime) -> bool:
+        stamp = _fmt(now)
         cur = self._conn.execute(
-            "UPDATE thr_opq_items SET status = 'taken', operator_id = ?, taken_at = ? "
-            "WHERE id = ? AND status = 'new'",
-            (operator_id, _fmt(now), item_id),
+            "UPDATE thr_opq_items SET status = 'taken', operator_id = ?, taken_at = ?, touched_at = ?, "
+            "warned_at = NULL WHERE id = ? AND status = 'new'",
+            (operator_id, stamp, stamp, item_id),
         )
         self._conn.commit()
         if cur.rowcount == 1:
@@ -286,16 +445,27 @@ class OperatorQueueStore:
             return True
         return False
 
+    def extend(self, item_id: int, operator_id: int, now: datetime) -> bool:
+        """Продлить своё взятое обсуждение: отсчёт автовозврата заново."""
+        cur = self._conn.execute(
+            "UPDATE thr_opq_items SET touched_at = ?, warned_at = NULL "
+            "WHERE id = ? AND status = 'taken' AND operator_id = ?",
+            (_fmt(now), item_id, operator_id),
+        )
+        self._conn.commit()
+        if cur.rowcount == 1:
+            self._log(item_id, operator_id, "extend", now)
+            return True
+        return False
+
     def close(self, item_id: int, operator_id: int, outcome: str, now: datetime) -> bool:
-        """Закрыть: свою взятую карточку или свободную («взял и закрыл»)."""
+        """Закрыть можно только своё взятое обсуждение (сначала «🙋 Взять»)."""
         if outcome not in (ANSWERED, IRRELEVANT):
             raise ValueError(outcome)
-        stamp = _fmt(now)
         cur = self._conn.execute(
-            "UPDATE thr_opq_items SET status = ?, closed_at = ?, operator_id = ?, "
-            "taken_at = COALESCE(taken_at, ?), permalink = NULL "
-            "WHERE id = ? AND (status = 'new' OR (status = 'taken' AND operator_id = ?))",
-            (outcome, stamp, operator_id, stamp, item_id, operator_id),
+            "UPDATE thr_opq_items SET status = ?, closed_at = ?, permalink = NULL, warned_at = NULL "
+            "WHERE id = ? AND status = 'taken' AND operator_id = ?",
+            (outcome, _fmt(now), item_id, operator_id),
         )
         self._conn.commit()
         if cur.rowcount == 1:
@@ -305,8 +475,8 @@ class OperatorQueueStore:
 
     def release(self, item_id: int, operator_id: int, now: datetime) -> bool:
         cur = self._conn.execute(
-            "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL "
-            "WHERE id = ? AND status = 'taken' AND operator_id = ?",
+            "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL, touched_at = NULL, "
+            "warned_at = NULL, alerted_at = NULL WHERE id = ? AND status = 'taken' AND operator_id = ?",
             (item_id, operator_id),
         )
         self._conn.commit()
@@ -327,7 +497,7 @@ class OperatorQueueStore:
         self._conn.commit()
         if cur.rowcount == 1:
             self._log(item_id, operator_id, "skip", now)
-        if set(all_operators) <= self.skipped_by(item_id):
+        if all_operators and set(all_operators) <= self.skipped_by(item_id):
             done = self._conn.execute(
                 "UPDATE thr_opq_items SET status = 'skipped', closed_at = ?, permalink = NULL "
                 "WHERE id = ? AND status = 'new'", (_fmt(now), item_id),
@@ -339,20 +509,45 @@ class OperatorQueueStore:
 
     # ---- сроки ----
 
-    def auto_return(self, now: datetime, timeout: timedelta) -> list[int]:
+    def due_warnings(self, now: datetime, timeout: timedelta, warn_before: timedelta) -> list[QueueItem]:
+        """Взятые карточки, до автовозврата которых осталось ≤ warn_before,
+        а предупреждение ещё не отправлено."""
+        cutoff = _fmt(now - (timeout - warn_before))
         rows = self._conn.execute(
-            "SELECT id, operator_id FROM thr_opq_items WHERE status = 'taken' AND taken_at < ?",
+            f"SELECT {_ITEM_COLUMNS} FROM thr_opq_items WHERE status = 'taken' AND warned_at IS NULL "
+            "AND COALESCE(touched_at, taken_at) < ? ORDER BY id", (cutoff,),
+        ).fetchall()
+        return [_item(r) for r in rows]
+
+    def mark_warned(self, item_id: int, operator_id: int, now: datetime) -> bool:
+        cur = self._conn.execute(
+            "UPDATE thr_opq_items SET warned_at = ? WHERE id = ? AND status = 'taken' AND operator_id = ? "
+            "AND warned_at IS NULL", (_fmt(now), item_id, operator_id),
+        )
+        self._conn.commit()
+        if cur.rowcount == 1:
+            self._log(item_id, operator_id, "warn", now)
+            return True
+        return False
+
+    def auto_return(self, now: datetime, timeout: timedelta) -> list[tuple[int, int]]:
+        """[(id, оператор)] — взятые и не закрытые дольше timeout (с учётом
+        продлений) возвращены в очередь."""
+        rows = self._conn.execute(
+            "SELECT id, operator_id FROM thr_opq_items WHERE status = 'taken' "
+            "AND COALESCE(touched_at, taken_at) < ?",
             (_fmt(now - timeout),),
         ).fetchall()
         returned = []
         for item_id, operator_id in rows:
             cur = self._conn.execute(
-                "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL "
-                "WHERE id = ? AND status = 'taken' AND operator_id = ?", (item_id, operator_id),
+                "UPDATE thr_opq_items SET status = 'new', operator_id = NULL, taken_at = NULL, touched_at = NULL, "
+                "warned_at = NULL, alerted_at = NULL WHERE id = ? AND status = 'taken' AND operator_id = ?",
+                (item_id, operator_id),
             )
             if cur.rowcount == 1:
                 self._log(item_id, operator_id, "auto_return", now, commit=False)
-                returned.append(int(item_id))
+                returned.append((int(item_id), int(operator_id)))
         self._conn.commit()
         return returned
 
@@ -373,6 +568,20 @@ class OperatorQueueStore:
         self._conn.commit()
         return expired
 
+    def stale_new(self, now: datetime, older_than: timedelta) -> list[QueueItem]:
+        """Свободные карточки, ждущие оператора дольше older_than, о которых
+        администраторам ещё не сообщали."""
+        rows = self._conn.execute(
+            f"SELECT {_ITEM_COLUMNS} FROM thr_opq_items WHERE status = 'new' AND alerted_at IS NULL "
+            "AND created_at < ? ORDER BY id LIMIT 50", (_fmt(now - older_than),),
+        ).fetchall()
+        return [_item(r) for r in rows]
+
+    def mark_alerted(self, item_ids: list[int], now: datetime) -> None:
+        for item_id in item_ids:
+            self._conn.execute("UPDATE thr_opq_items SET alerted_at = ? WHERE id = ?", (_fmt(now), item_id))
+        self._conn.commit()
+
     def purge_closed_links(self) -> int:
         """Страховка: у закрытых карточек ссылок нет никогда."""
         cur = self._conn.execute(
@@ -390,6 +599,7 @@ class OperatorQueueStore:
             for table in ("thr_opq_cards", "thr_opq_skips", "thr_opq_log"):
                 self._conn.execute(f"DELETE FROM {table} WHERE item_id = ?", (item_id,))
             self._conn.execute("DELETE FROM thr_opq_items WHERE id = ?", (item_id,))
+        self._conn.execute("DELETE FROM thr_opq_log WHERE item_id = 0 AND at < ?", (cutoff,))
         self._conn.commit()
         return len(ids)
 
@@ -398,51 +608,70 @@ class OperatorQueueStore:
     def stats(self, start: datetime, end: datetime, operators: tuple[tuple[int, str], ...]) -> QueueStats:
         lo, hi = _fmt(start), _fmt(end)
         log = self._conn.execute(
-            "SELECT item_id, operator_id, action, at FROM thr_opq_log WHERE at >= ? AND at < ? ORDER BY id",
+            "SELECT item_id, operator_id, action, at FROM thr_opq_log WHERE at >= ? AND at < ? AND item_id > 0 "
+            "ORDER BY id",
             (lo, hi),
         ).fetchall()
         by_op: dict[int, OperatorStats] = {uid: OperatorStats(uid, label) for uid, label in operators}
         field_for = {"take": "taken", ANSWERED: "answered", IRRELEVANT: "irrelevant", "skip": "skipped",
                      "return": "returned", "auto_return": "auto_returned"}
-        totals = {"queued": 0, ANSWERED: 0, IRRELEVANT: 0, "skipped_all": 0, "expire": 0}
+        totals = {"queued": 0, ANSWERED: 0, IRRELEVANT: 0, "skipped_all": 0, "expire": 0, "take": 0, "skip": 0,
+                  "return": 0, "auto_return": 0}
         take_minutes: dict[int, list[float]] = {}
         close_minutes: dict[int, list[float]] = {}
         all_take: list[float] = []
+        detect: list[float] = []
+        taken_at: dict[int, datetime] = {}
         for item_id, operator_id, action, at in log:
             if action in totals:
                 totals[action] += 1
+            item = self._conn.execute(
+                "SELECT created_at, posted_at FROM thr_opq_items WHERE id = ?", (item_id,),
+            ).fetchone()
+            at_dt = _parse(at)
+            if action == "queued" and item is not None:
+                detect.append(max(0.0, (_parse(item[0]) - _parse(item[1])).total_seconds() / 60))
             if operator_id is None:
                 continue
             st = by_op.setdefault(int(operator_id), OperatorStats(int(operator_id), f"id {operator_id}"))
             name = field_for.get(action)
             if name:
                 setattr(st, name, getattr(st, name) + 1)
-            item = self._conn.execute(
-                "SELECT created_at, taken_at FROM thr_opq_items WHERE id = ?", (item_id,),
-            ).fetchone()
             if item is None:
                 continue
-            at_dt = _parse(at)
             if action == "take":
                 minutes = (at_dt - _parse(item[0])).total_seconds() / 60
                 take_minutes.setdefault(st.operator_id, []).append(minutes)
                 all_take.append(minutes)
-            elif action in (ANSWERED, IRRELEVANT) and item[1]:
-                minutes = (at_dt - _parse(item[1])).total_seconds() / 60
-                close_minutes.setdefault(st.operator_id, []).append(minutes)
+                taken_at[int(item_id)] = at_dt
+            elif action in (ANSWERED, IRRELEVANT):
+                started = taken_at.get(int(item_id)) or self._take_time(int(item_id), at)
+                if started is not None:
+                    close_minutes.setdefault(st.operator_id, []).append((at_dt - started).total_seconds() / 60)
         for uid, st in by_op.items():
             if take_minutes.get(uid):
                 st.minutes_to_take = round(median(take_minutes[uid]), 1)
             if close_minutes.get(uid):
                 st.minutes_to_close = round(median(close_minutes[uid]), 1)
-        open_now = self._conn.execute("SELECT COUNT(*) FROM thr_opq_items WHERE status = 'new'").fetchone()[0]
-        taken_now = self._conn.execute("SELECT COUNT(*) FROM thr_opq_items WHERE status = 'taken'").fetchone()[0]
+        open_now = self.count_items((NEW,))
+        taken_now = self.count_items((TAKEN,))
         return QueueStats(
             created=totals["queued"], answered=totals[ANSWERED], irrelevant=totals[IRRELEVANT],
-            skipped_all=totals["skipped_all"], expired=totals["expire"], open_now=int(open_now),
-            taken_now=int(taken_now), minutes_to_take=round(median(all_take), 1) if all_take else None,
-            operators=list(by_op.values()),
+            skipped_all=totals["skipped_all"], expired=totals["expire"], open_now=open_now,
+            taken_now=taken_now, minutes_to_take=round(median(all_take), 1) if all_take else None,
+            operators=list(by_op.values()), taken=totals["take"], skips=totals["skip"],
+            returned=totals["return"] + totals["auto_return"],
+            minutes_to_take_mean=round(mean(all_take), 1) if all_take else None,
+            detect_minutes_median=round(median(detect), 1) if detect else None,
+            detect_minutes_p90=_p90(detect),
         )
+
+    def _take_time(self, item_id: int, before: str) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT at FROM thr_opq_log WHERE item_id = ? AND action = 'take' AND at <= ? ORDER BY id DESC LIMIT 1",
+            (item_id, before),
+        ).fetchone()
+        return _parse(row[0]) if row else None
 
     def _log(self, item_id: int, operator_id: int | None, action: str, now: datetime, *, commit: bool = True) -> None:
         self._conn.execute(
@@ -457,7 +686,7 @@ def _item(row) -> QueueItem:
     return QueueItem(
         id=int(row[0]), direction=row[1], category=row[2], geo=row[3], posted_at=_parse(row[4]),
         created_at=_parse(row[5]), status=row[6], operator_id=row[7], taken_at=_parse(row[8]),
-        closed_at=_parse(row[9]), permalink=row[10],
+        closed_at=_parse(row[9]), permalink=row[10], touched_at=_parse(row[11]), warned_at=_parse(row[12]),
     )
 
 
@@ -496,9 +725,11 @@ ACTION_SKIP = "s"
 ACTION_ANSWERED = "a"
 ACTION_IRRELEVANT = "x"
 ACTION_RETURN = "r"
-_ACTIONS = (ACTION_TAKE, ACTION_SKIP, ACTION_ANSWERED, ACTION_IRRELEVANT, ACTION_RETURN)
+ACTION_EXTEND = "e"
+ACTION_VIEW = "v"
+_ACTIONS = (ACTION_TAKE, ACTION_SKIP, ACTION_ANSWERED, ACTION_IRRELEVANT, ACTION_RETURN, ACTION_EXTEND, ACTION_VIEW)
 _PREFIX = "thq_"
-_CB_RE = re.compile(r"^thq_([tsaxr])_(\d{1,12})$")
+_CB_RE = re.compile(r"^thq_([tsaxrev])_(\d{1,12})$")
 
 Rows = list[list[tuple[str, bytes | str]]]
 
@@ -543,54 +774,81 @@ def ago(moment: datetime, now: datetime) -> str:
     return f"{days} {_plural(days, 'день', 'дня', 'дней')} назад"
 
 
-RULES = ("Ответ — вручную, публично от {account}, только справка: нужен рецепт, врач, лицензированные "
+def duration(delta: timedelta) -> str:
+    minutes = max(0, int(delta.total_seconds() // 60))
+    if minutes < 60:
+        return f"{minutes} мин"
+    hours, rest = divmod(minutes, 60)
+    return f"{hours} ч {rest} мин" if rest else f"{hours} ч"
+
+
+RULES = ("✍️ Ответьте вручную, публично от {account}. Только справка: нужен рецепт, врач, лицензированные "
          "аптеки. Не предлагайте найти/привезти/продать препарат, не пишите в личные сообщения.")
 
 
 def render_card(item: QueueItem, viewer_id: int, cfg: OperatorQueueConfig, now: datetime,
-                *, skipped_by_viewer: bool = False) -> tuple[str, Rows]:
-    """Текст и кнопки карточки для конкретного оператора."""
-    head = "💊 Новое обсуждение" if item.status in OPEN_STATUSES else "💊 Обсуждение"
-    what = CATEGORY_LABELS.get(item.category, item.category)
-    lines = [
-        f"{head} №{item.id}",
-        f"📍 {GEO_LABELS.get(item.geo, item.geo)} · 🌐 Threads · 🕐 {ago(item.posted_at, now)}",
-        what,
-    ]
-    rows: Rows = []
+                *, skipped_by_viewer: bool = False, back: Rows | None = None) -> tuple[str, Rows]:
+    """Текст и кнопки карточки для конкретного оператора.
+
+    Ссылка на публикацию — только у взявшего карточку оператора."""
+    head = "💊 Новое обсуждение" if item.status == NEW else "💊 Обсуждение"
     label = cfg.operator_label(item.operator_id) if item.operator_id is not None else None
     who = label or "оператор"
-    account = cfg.reply_account or "аккаунта бренда"
-    open_row = [("🔗 Открыть публикацию", item.permalink)] if item.permalink else []
-    if item.status == NEW and skipped_by_viewer:
-        lines.append("⏭ Вы пропустили — карточка осталась другим операторам.")
-    elif item.status == NEW:
-        lines.append(RULES.format(account=account))
-        rows = [r for r in (
-            open_row,
-            [("🙋 Взять в работу", callback(ACTION_TAKE, item.id)), ("⏭ Пропустить", callback(ACTION_SKIP, item.id))],
-            [("✅ Ответ предоставлен", callback(ACTION_ANSWERED, item.id)),
-             ("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id))],
-        ) if r]
-    elif item.status == TAKEN and item.operator_id == viewer_id:
-        lines.append("🙋 В работе у вас. " + RULES.format(account=account))
-        rows = [r for r in (
-            open_row,
-            [("✅ Ответ предоставлен", callback(ACTION_ANSWERED, item.id)),
-             ("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id))],
-            [("↩️ Вернуть в очередь", callback(ACTION_RETURN, item.id))],
-        ) if r]
+    mine = item.operator_id == viewer_id
+    if item.status == NEW:
+        status = STATUS_LABELS[NEW] + (" · вы пропустили" if skipped_by_viewer else "")
     elif item.status == TAKEN:
-        lines.append(f"🔒 В работе: {who}")
-    elif item.status == ANSWERED:
-        lines.append(f"✅ Ответ предоставлен — {who}")
-    elif item.status == IRRELEVANT:
-        lines.append(f"❌ Неактуально — {who}")
-    elif item.status == SKIPPED:
-        lines.append("⏭ Пропущено всеми операторами")
+        status = "🙋 В работе у вас" if mine else f"🔒 В работе: {who}"
+    elif item.status in (ANSWERED, IRRELEVANT):
+        status = f"{STATUS_LABELS[item.status]} ({who})"
     elif item.status == EXPIRED:
-        lines.append("⌛ Истёк срок — ссылка удалена")
+        status = STATUS_LABELS[EXPIRED] + ", ссылка удалена"
+    else:
+        status = STATUS_LABELS.get(item.status, item.status)
+    lines = [
+        f"{head} {item.number}",
+        f"📍 {GEO_LABELS.get(item.geo, item.geo)}",
+        "🌐 Threads",
+        f"🕐 Опубликовано {ago(item.posted_at, now)}",
+        f"📋 Статус — {status}",
+        f"🏷 Запрос — {CATEGORY_LABELS.get(item.category, item.category)}",
+    ]
+    rows: Rows = []
+    if item.status == NEW:
+        take = ("🙋 Взять в работу", callback(ACTION_TAKE, item.id))
+        rows = [[take]] if skipped_by_viewer else [[take, ("⏭ Пропустить", callback(ACTION_SKIP, item.id))]]
+    elif item.status == TAKEN and mine:
+        account = cfg.reply_account or "аккаунта бренда"
+        lines += ["", RULES.format(account=account)]
+        due = item.return_at(timedelta(minutes=cfg.take_timeout_minutes))
+        if due is not None:
+            lines.append(f"⏳ Без отметки вернётся в очередь через {duration(due - now)}.")
+        if item.permalink:
+            rows.append([("🔗 Открыть публикацию", item.permalink)])
+        rows += [
+            [("✅ Ответ предоставлен", callback(ACTION_ANSWERED, item.id))],
+            [("🔄 Вернуть в очередь", callback(ACTION_RETURN, item.id)),
+             ("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id))],
+        ]
+        if item.warned_at is not None:
+            rows.append([(f"⏳ Продлить на {duration(timedelta(minutes=cfg.take_timeout_minutes))}",
+                          callback(ACTION_EXTEND, item.id))])
+    if back:
+        rows += back
     return "\n".join(lines), rows
+
+
+def render_warning(item: QueueItem, cfg: OperatorQueueConfig, now: datetime) -> tuple[str, Rows]:
+    due = item.return_at(timedelta(minutes=cfg.take_timeout_minutes)) or now
+    text = (f"⏳ {item.number}: через {duration(due - now)} обсуждение вернётся в очередь.\n"
+            "Ответ уже дан — отметьте результат. Нужно ещё время — продлите.")
+    rows: Rows = [
+        [(f"⏳ Продлить на {duration(timedelta(minutes=cfg.take_timeout_minutes))}", callback(ACTION_EXTEND, item.id))],
+        [("✅ Ответ предоставлен", callback(ACTION_ANSWERED, item.id))],
+        [("🔄 Вернуть в очередь", callback(ACTION_RETURN, item.id)),
+         ("❌ Неактуально", callback(ACTION_IRRELEVANT, item.id))],
+    ]
+    return text, rows
 
 
 # ---------------- диспетчер (процесс админ-бота) ----------------
@@ -600,21 +858,50 @@ EditCard = Callable[[int, int, str, Rows], Awaitable[None]]
 
 DENIED = "⛔ Очередь обсуждений доступна только операторам."
 STALE = "Кнопка устарела."
+MOVED = "🔄 {number} вернулось в очередь — актуальная карточка ниже."
 
 
 class OperatorQueueDispatcher:
     def __init__(self, store: OperatorQueueStore, cfg: OperatorQueueConfig, send: SendCard, edit: EditCard,
-                 *, clock: Callable[[], datetime] | None = None, per_check: int = 20):
+                 *, clock: Callable[[], datetime] | None = None, per_check: int = 20,
+                 back_row: list[tuple[str, bytes]] | None = None):
         self._store = store
         self._cfg = cfg
         self._send = send
         self._edit = edit
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._per_check = per_check
+        self._back = [back_row] if back_row else None
         self._lock = asyncio.Lock()
+        self.last_check_at: datetime | None = None
+        self.last_error: str | None = None
+
+    @property
+    def store(self) -> OperatorQueueStore:
+        return self._store
 
     def is_operator(self, user_id: int) -> bool:
         return user_id in self._cfg.operator_ids()
+
+    def _active(self) -> tuple[int, ...]:
+        return self._store.active_operators(self._cfg.operator_ids())
+
+    def _admins(self) -> tuple[int, ...]:
+        admins = tuple(uid for uid in self._cfg.operator_ids() if self._cfg.role(uid) == ROLE_ADMIN)
+        return admins or self._cfg.operator_ids()
+
+    async def _safe_edit(self, operator_id: int, message_id: int, text: str, rows: Rows, item_id: int) -> None:
+        try:
+            await self._edit(operator_id, message_id, text, rows)
+        except Exception as exc:  # noqa: BLE001 — удалённое сообщение / «не изменилось» не мешают остальным
+            logger.info("очередь операторов: карточка №%s не обновлена (%s)", item_id, type(exc).__name__)
+
+    async def _safe_send(self, operator_id: int, text: str, rows: Rows) -> int | None:
+        try:
+            return int(await self._send(operator_id, text, rows))
+        except Exception as exc:  # noqa: BLE001 — оператор не открыл бота / сеть
+            logger.warning("очередь операторов: сообщение сотруднику не доставлено (%s)", type(exc).__name__)
+            return None
 
     async def refresh(self, item_id: int) -> None:
         item = self._store.get(item_id)
@@ -624,61 +911,126 @@ class OperatorQueueDispatcher:
         skipped = self._store.skipped_by(item_id)
         for operator_id, message_id in self._store.cards(item_id):
             text, rows = render_card(item, operator_id, self._cfg, now, skipped_by_viewer=operator_id in skipped)
-            try:
-                await self._edit(operator_id, message_id, text, rows)
-            except Exception as exc:  # noqa: BLE001 — удалённое сообщение / «не изменилось» не мешают остальным
-                logger.info("очередь операторов: карточка №%s не обновлена (%s)", item_id, type(exc).__name__)
+            await self._safe_edit(operator_id, message_id, text, rows, item_id)
+
+    async def _repost(self, item_id: int, *, except_id: int | None) -> None:
+        """Карточка снова свободна: старые копии у остальных активных
+        операторов заменяются пометкой, а свежая карточка приходит вниз чата
+        (иначе возврат легко не заметить). У пропустивших и у выключивших
+        уведомления — только правка старой копии."""
+        item = self._store.get(item_id)
+        if item is None or item.status != NEW:
+            await self.refresh(item_id)
+            return
+        now = self._clock()
+        skipped = self._store.skipped_by(item_id)
+        active = set(self._active())
+        for operator_id, message_id in self._store.cards(item_id):
+            text, rows = render_card(item, operator_id, self._cfg, now, skipped_by_viewer=operator_id in skipped)
+            if operator_id == except_id or operator_id in skipped or operator_id not in active:
+                await self._safe_edit(operator_id, message_id, text, rows, item_id)
+                continue
+            await self._safe_edit(operator_id, message_id, MOVED.format(number=item.number), [], item_id)
+            new_id = await self._safe_send(operator_id, text, rows)
+            if new_id is not None:
+                self._store.record_card(item_id, operator_id, new_id, now)
 
     async def check_once(self) -> int:
         async with self._lock:
             now = self._clock()
             cfg = self._cfg
-            changed = self._store.expire(now, timedelta(hours=cfg.link_ttl_hours))
-            changed += self._store.auto_return(now, timedelta(minutes=cfg.take_timeout_minutes))
+            timeout = timedelta(minutes=cfg.take_timeout_minutes)
+            expired = self._store.expire(now, timedelta(hours=cfg.link_ttl_hours))
+            for item_id in expired:
+                await self.refresh(item_id)
+            if cfg.warn_before_minutes:
+                for item in self._store.due_warnings(now, timeout, timedelta(minutes=cfg.warn_before_minutes)):
+                    if item.operator_id is None or not self._store.mark_warned(item.id, item.operator_id, now):
+                        continue
+                    text, rows = render_warning(item, cfg, now)
+                    await self._safe_send(item.operator_id, text, rows)
+                    await self.refresh(item.id)
+            for item_id, operator_id in self._store.auto_return(now, timeout):
+                number = card_number(item_id)
+                await self._safe_send(
+                    operator_id,
+                    f"⌛ {number} возвращено в очередь: результат не отмечен за {duration(timeout)}.", [],
+                )
+                await self._repost(item_id, except_id=operator_id)
             self._store.purge_closed_links()
             self._store.purge_old(now, timedelta(days=cfg.stats_retention_days))
-            for item_id in changed:
-                await self.refresh(item_id)
             sent = 0
-            for item, operator_id in self._store.to_deliver(cfg.operator_ids(), limit=self._per_check):
+            for item, operator_id in self._store.to_deliver(self._active(), limit=self._per_check):
                 text, rows = render_card(item, operator_id, cfg, now)
-                try:
-                    message_id = await self._send(operator_id, text, rows)
-                except Exception as exc:  # noqa: BLE001 — оператор не открыл бота / сеть
-                    logger.warning("очередь операторов: карточка №%s не доставлена (%s)", item.id, type(exc).__name__)
+                message_id = await self._safe_send(operator_id, text, rows)
+                if message_id is None:
                     continue
-                self._store.record_card(item.id, operator_id, int(message_id), now)
+                self._store.record_card(item.id, operator_id, message_id, now)
                 sent += 1
+            if cfg.backlog_alert_minutes:
+                stale = self._store.stale_new(now, timedelta(minutes=cfg.backlog_alert_minutes))
+                if stale:
+                    numbers = ", ".join(i.number for i in stale[:10]) + (" …" if len(stale) > 10 else "")
+                    text = (f"⚠️ Ждут оператора дольше {duration(timedelta(minutes=cfg.backlog_alert_minutes))}: "
+                            f"{len(stale)} — {numbers}")
+                    for admin_id in self._admins():
+                        await self._safe_send(admin_id, text, self._back or [])
+                    self._store.mark_alerted([i.id for i in stale], now)
+            self.last_check_at = now
             return sent
 
-    async def handle_callback(self, data: bytes | None, user_id: int) -> ActionResult:
+    async def handle_callback(self, data: bytes | None, user_id: int, *, message_id: int | None = None) -> ActionResult:
         parsed = parse_callback(data)
         if parsed is None:
             return ActionResult(False, STALE)
         if not self.is_operator(user_id):
             return ActionResult(False, DENIED)
         action, item_id = parsed
+        reposted = False
         async with self._lock:
             now = self._clock()
             item = self._store.get(item_id)
             if item is None:
                 return ActionResult(False, STALE)
-            if action == ACTION_TAKE:
+            number = item.number
+            if action == ACTION_VIEW:
+                result = ActionResult(True, "")
+            elif action == ACTION_TAKE:
                 ok = self._store.claim(item_id, user_id, now)
-                result = ActionResult(True, f"🙋 №{item_id} — в работе у вас.", True) if ok else self._busy(item_id, user_id)
+                result = (ActionResult(True, f"🙋 {number} — в работе у вас. Откройте публикацию по кнопке.", True)
+                          if ok else self._busy(item_id, user_id))
             elif action in (ACTION_ANSWERED, ACTION_IRRELEVANT):
                 outcome = ANSWERED if action == ACTION_ANSWERED else IRRELEVANT
                 ok = self._store.close(item_id, user_id, outcome, now)
                 done = "✅ Отмечено: ответ предоставлен." if outcome == ANSWERED else "❌ Отмечено: неактуально."
-                result = ActionResult(True, f"№{item_id}: {done}", True) if ok else self._busy(item_id, user_id)
+                result = ActionResult(True, f"{number}: {done}", True) if ok else self._busy(item_id, user_id)
             elif action == ACTION_SKIP:
-                ok = self._store.skip(item_id, user_id, now, all_operators=self._cfg.operator_ids())
-                result = ActionResult(True, f"⏭ №{item_id} пропущено.", True) if ok else self._busy(item_id, user_id)
+                ok = self._store.skip(item_id, user_id, now, all_operators=self._active() or self._cfg.operator_ids())
+                result = ActionResult(True, f"⏭ {number} пропущено.", True) if ok else self._busy(item_id, user_id)
+            elif action == ACTION_EXTEND:
+                ok = self._store.extend(item_id, user_id, now)
+                result = (ActionResult(True, f"⏳ {number}: продлено на "
+                                             f"{duration(timedelta(minutes=self._cfg.take_timeout_minutes))}.", True)
+                          if ok else self._busy(item_id, user_id))
             else:  # ACTION_RETURN
                 ok = self._store.release(item_id, user_id, now)
-                result = ActionResult(True, f"↩️ №{item_id} возвращено в очередь.", True) if ok else self._busy(item_id, user_id)
-        if result.changed:
-            await self.refresh(item_id)
+                result = (ActionResult(True, f"🔄 {number} возвращено в очередь.", True)
+                          if ok else self._busy(item_id, user_id))
+                reposted = ok
+            if result.changed:
+                if reposted:
+                    await self._repost(item_id, except_id=user_id)
+                else:
+                    await self.refresh(item_id)
+            if message_id is not None and message_id != self._store.card_message(item_id, user_id):
+                # Нажато не на отслеживаемой копии (карточка из списка,
+                # предупреждение) — само нажатое сообщение показывает новый вид.
+                fresh = self._store.get(item_id)
+                if fresh is not None:
+                    text, rows = render_card(fresh, user_id, self._cfg, self._clock(),
+                                             skipped_by_viewer=user_id in self._store.skipped_by(item_id),
+                                             back=self._back)
+                    result = ActionResult(result.ok, result.toast, result.changed, text, rows)
         return result
 
     def _busy(self, item_id: int, user_id: int) -> ActionResult:
@@ -686,33 +1038,46 @@ class OperatorQueueDispatcher:
         if item is None:
             return ActionResult(False, STALE)
         if item.status == TAKEN and item.operator_id == user_id:
-            return ActionResult(False, f"🙋 №{item_id} уже в работе у вас.")
+            return ActionResult(False, f"🙋 {item.number} уже в работе у вас.")
         if item.status == TAKEN and item.operator_id != user_id:
             who = self._cfg.operator_label(item.operator_id) or "другой оператор"
-            return ActionResult(False, f"🔒 №{item_id} уже в работе: {who}.")
+            return ActionResult(False, f"🔒 {item.number} уже в работе: {who}.")
+        if item.status == NEW:
+            return ActionResult(False, f"{item.number} свободно — сначала «🙋 Взять в работу».")
         if item.status in CLOSED_STATUSES:
-            return ActionResult(False, f"№{item_id} уже закрыто.")
+            return ActionResult(False, f"{item.number} уже закрыто.")
         return ActionResult(False, STALE)
 
     async def run_forever(self) -> None:
         while True:
             try:
                 await self.check_once()
+                self.last_error = None
             except Exception as exc:  # noqa: BLE001 — БД занята — попробуем в следующий раз
+                self.last_error = type(exc).__name__
                 logger.warning("очередь операторов: проверка не удалась (%s)", type(exc).__name__)
             await asyncio.sleep(self._cfg.poll_seconds)
 
 
+def _minutes(value: float | None) -> str:
+    return "—" if value is None else f"{value:g} мин"
+
+
 def format_staff_stats(stats: QueueStats, period_label: str) -> str:
     lines = [
-        f"🙋 Обсуждения для операторов — {period_label}",
+        f"🙋 Работа операторов — {period_label}",
         f"Поставлено в очередь: {stats.created}",
-        f"Ответ предоставлен: {stats.answered} · неактуально: {stats.irrelevant}",
-        f"Пропущено всеми: {stats.skipped_all} · истекло без ответа: {stats.expired}",
+        f"Взято в работу: {stats.taken} · обработано: {stats.processed} "
+        f"(✅ ответ {stats.answered}, ❌ неактуально {stats.irrelevant})",
+        f"Пропусков: {stats.skips} · пропущено всеми: {stats.skipped_all} · возвратов: {stats.returned} · "
+        f"истекло без ответа: {stats.expired}",
         f"Сейчас: ждут оператора {stats.open_now}, в работе {stats.taken_now}",
+        f"Время реакции (от появления до взятия): среднее {_minutes(stats.minutes_to_take_mean)}, "
+        f"медиана {_minutes(stats.minutes_to_take)}",
     ]
-    if stats.minutes_to_take is not None:
-        lines.append(f"Медиана до взятия: {stats.minutes_to_take:g} мин")
+    if stats.detect_minutes_median is not None:
+        lines.append(f"Задержка обнаружения (от публикации до карточки): медиана "
+                     f"{_minutes(stats.detect_minutes_median)}, 90% — до {_minutes(stats.detect_minutes_p90)}")
     lines.append("")
     lines.append("Сотрудники:")
     if not stats.operators:
@@ -722,11 +1087,11 @@ def format_staff_stats(stats: QueueStats, period_label: str) -> str:
                 f"пропусков {st.skipped}")
         if st.returned or st.auto_returned:
             part += f", возвратов {st.returned + st.auto_returned}"
+        if st.efficiency is not None:
+            part += f"; результат по {st.efficiency:.0%} взятых"
         if st.minutes_to_take is not None:
             part += f"; до взятия ~{st.minutes_to_take:g} мин"
         if st.minutes_to_close is not None:
             part += f", до отметки ~{st.minutes_to_close:g} мин"
         lines.append(part)
-    lines.append("")
-    lines.append("Входящие обращения и заказы — в разделе «ФармМост» (источник «threads»).")
     return "\n".join(lines)

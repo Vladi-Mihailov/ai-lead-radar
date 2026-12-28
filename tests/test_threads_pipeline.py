@@ -442,6 +442,12 @@ async def test_collector_processes_posts_and_logs_api_usage(runtime):
     assert runtime.repo.api_calls_since(NOW - timedelta(hours=1), nonempty_only=True) == 1
 
 
+def _once_to(notifier, recipients) -> bool:
+    """Ровно одно сообщение, по одной копии каждому получателю."""
+    return (len({text for _, text in notifier.sent}) == 1
+            and sorted(r for r, _ in notifier.sent) == sorted(recipients))
+
+
 async def test_collector_429_pauses_and_alerts_once(runtime):
     notifier = LogNotifier()
     job = _collector(runtime, _FakeClient(exc=ThreadsRateLimited("x", retry_after=600, status=429)), notifier)
@@ -450,7 +456,9 @@ async def test_collector_429_pauses_and_alerts_once(runtime):
     paused = runtime.planner.paused_until()
     assert paused is not None and paused >= NOW + timedelta(seconds=600)
     assert not await job.should_run(NOW + timedelta(minutes=5))
-    assert len(notifier.sent) == 1 and "лимит API" in notifier.sent[0][1]
+    # одно сообщение — каждому администратору из collector_alerts
+    assert _once_to(notifier, runtime.cfg.direction("medicine_tbilisi").alert_recipients)
+    assert "лимит API" in notifier.sent[0][1]
 
 
 async def test_collector_stops_on_invalid_token_and_resumes_after_new_token(runtime):
@@ -481,7 +489,7 @@ async def test_token_job_warns_before_expiry_without_secret(runtime):
     job = ThreadsTokenJob(runtime.cfg, runtime.repo, runtime.tokens, None, notifier, clock=lambda: NOW)
     assert await job.should_run(NOW)
     await job.run()
-    assert len(notifier.sent) == 1
+    assert _once_to(notifier, runtime.cfg.direction("medicine_tbilisi").alert_recipients)
     assert "SECRETTOKEN" not in notifier.sent[0][1]
     assert not await job.should_run(NOW + timedelta(hours=1))
 
@@ -551,7 +559,7 @@ async def test_daily_report_at_0900_tbilisi_once(runtime):
     assert not await job.should_run(before)
     assert await job.should_run(at)
     await job.run()
-    assert len(notifier.sent) == 1
+    assert _once_to(notifier, runtime.cfg.direction("medicine_tbilisi").daily_report_recipients)
     recipient, text = notifier.sent[0]
     assert recipient in runtime.cfg.direction("medicine_tbilisi").daily_report_recipients
     assert "Всего запросов — 1" in text and "Оземпик — 1" in text
@@ -772,7 +780,7 @@ async def test_token_warning_does_not_fake_collection_resumed(runtime):
     await token_job.run()
     assert await collector.should_run(NOW)
     await collector.run()
-    texts = [text for _, text in notifier.sent]
+    texts = sorted({text for _, text in notifier.sent})
     assert len(texts) == 1 and "истекает" in texts[0]
     assert not any("возобновлён" in t for t in texts)
 

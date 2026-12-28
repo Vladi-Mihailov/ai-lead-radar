@@ -143,6 +143,8 @@ class DirectionConfig:
 QUEUE_CATEGORIES = ("PURCHASE_REQUEST", "AVAILABILITY_REQUEST", "DELIVERY_REQUEST", "PRICE_REQUEST")
 QUEUE_GEO = ("TBILISI_CONFIRMED",)
 _OPERATOR_LABEL_RE = re.compile(r"^[\w .\-№#]{1,32}$")
+ROLE_ADMIN = "admin"
+ROLE_OPERATOR = "operator"
 
 
 @dataclass(frozen=True)
@@ -161,6 +163,16 @@ class OperatorQueueConfig:
     poll_seconds: int = 20
     stats_retention_days: int = 180
     reply_account: str = ""
+    # Роли раздела: администраторы (полный доступ к разделу: статистика,
+    # Excel, словарь, сбор, состав операторов) — подмножество operators;
+    # остальные из operators — операторы (очередь, история, уведомления).
+    admins: tuple[int, ...] = ()
+    # За сколько минут до автовозврата взятой карточки предупредить взявшего
+    # (кнопка «⏳ Продлить»); 0 — без предупреждения.
+    warn_before_minutes: int = 15
+    # Порог «зависшей» очереди: свободная карточка ждёт дольше — сообщение
+    # администраторам (0 — выключено).
+    backlog_alert_minutes: int = 30
 
     def operator_ids(self) -> tuple[int, ...]:
         return tuple(uid for uid, _ in self.operators)
@@ -169,6 +181,14 @@ class OperatorQueueConfig:
         for oid, label in self.operators:
             if oid == uid:
                 return label
+        return None
+
+    def role(self, uid: int) -> str | None:
+        """ROLE_ADMIN | ROLE_OPERATOR | None (не участник раздела)."""
+        if uid in self.admins:
+            return ROLE_ADMIN
+        if uid in self.operator_ids():
+            return ROLE_OPERATOR
         return None
 
 
@@ -415,18 +435,33 @@ def _int_in(raw: dict, key: str, default: int, low: int, high: int) -> int:
 def _operator_queue(raw: dict, directions: tuple[DirectionConfig, ...]) -> OperatorQueueConfig:
     enabled = bool(raw.get("enabled", False))
     operators: list[tuple[int, str]] = []
+    admins: list[int] = []
     ops_raw = raw.get("operators") or {}
     if not isinstance(ops_raw, dict):
-        raise ThreadsConfigError("operator_queue.operators: словарь {numeric user_id: подпись}")
-    for key, label in ops_raw.items():
+        raise ThreadsConfigError(
+            "operator_queue.operators: словарь {numeric user_id: подпись} или {user_id: {name, role}}"
+        )
+    for key, value in ops_raw.items():
         try:
             uid = int(key)
         except (TypeError, ValueError) as exc:
             raise ThreadsConfigError(f"operator_queue.operators: id должен быть числом: {key!r}") from exc
+        if uid <= 0:
+            raise ThreadsConfigError(f"operator_queue.operators: id пользователя Telegram — положительное число: {uid}")
+        role = ROLE_OPERATOR
+        if isinstance(value, dict):
+            label = value.get("name")
+            role = str(value.get("role") or ROLE_OPERATOR).strip().lower()
+            if role not in (ROLE_ADMIN, ROLE_OPERATOR):
+                raise ThreadsConfigError(f"operator_queue.operators[{uid}].role: admin или operator")
+        else:
+            label = value
         text = str(label or "").strip() or f"Оператор {len(operators) + 1}"
         if not _OPERATOR_LABEL_RE.match(text):
             raise ThreadsConfigError(f"operator_queue.operators[{uid}]: подпись — до 32 букв/цифр")
         operators.append((uid, text))
+        if role == ROLE_ADMIN:
+            admins.append(uid)
     categories = tuple(str(c) for c in (raw.get("categories") or QUEUE_CATEGORIES))
     bad = sorted(set(categories) - set(QUEUE_CATEGORIES))
     if bad:
@@ -450,7 +485,12 @@ def _operator_queue(raw: dict, directions: tuple[DirectionConfig, ...]) -> Opera
         poll_seconds=_int_in(raw, "poll_seconds", 20, 5, 600),
         stats_retention_days=_int_in(raw, "stats_retention_days", 180, 7, 730),
         reply_account=reply_account,
+        admins=tuple(admins),
+        warn_before_minutes=_int_in(raw, "warn_before_minutes", 15, 0, 120),
+        backlog_alert_minutes=_int_in(raw, "backlog_alert_minutes", 30, 0, 24 * 60),
     )
+    if cfg.warn_before_minutes and cfg.warn_before_minutes >= cfg.take_timeout_minutes:
+        raise ThreadsConfigError("operator_queue.warn_before_minutes: меньше take_timeout_minutes")
     if enabled:
         if not operators:
             raise ThreadsConfigError("operator_queue.enabled: нужен хотя бы один оператор")

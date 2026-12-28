@@ -66,7 +66,7 @@ class FakeTelegram:
 
     def card(self, chat_id, number):
         for (c, _m), value in self.current.items():
-            if c == chat_id and f"№{number}\n" in value[0]:
+            if c == chat_id and oq.card_number(number) + "\n" in value[0]:
                 return value
         return None
 
@@ -77,7 +77,8 @@ def render(card) -> str:
     text, rows = card
     out = ["```", text]
     for row in rows:
-        out.append("  ".join(f"[{label}]" for label, _ in row))
+        out.append("  ".join(f"[{label}]" + (" → ссылка на публикацию" if isinstance(data, str) else "")
+                             for label, data in row))
     out.append("```")
     return "\n".join(out)
 
@@ -144,15 +145,23 @@ async def main() -> int:
         await press(oq.ACTION_TAKE, 2, OP2, 11)
         await press(oq.ACTION_ANSWERED, 2, OP2, 20)
 
-        lines += ["## 4. Карточка №3: «Неактуально» без взятия (взял и закрыл одним нажатием)", ""]
+        lines += ["## 4. Карточка №3: результат — только после взятия", ""]
         await press(oq.ACTION_IRRELEVANT, 3, OP2, 12)
-        snapshot("Закрыто", 3, ops=(OP1,))
+        await press(oq.ACTION_TAKE, 3, OP2, 12)
+        await press(oq.ACTION_IRRELEVANT, 3, OP2, 13)
+        snapshot("Закрыто как неактуальное", 3, ops=(OP1,))
 
         lines += ["## 5. Карточка №4: возврат по таймауту и истечение", ""]
         await press(oq.ACTION_TAKE, 4, OP1, 13)
+        clock["now"] = NOW + timedelta(minutes=13 + qcfg.take_timeout_minutes - qcfg.warn_before_minutes + 1)
+        await dispatcher.check_once()
+        warning = [v for (c, _m), v in sorted(tg.current.items()) if c == OP1 and v[0].startswith("⏳")]
+        lines.extend([f"### За {qcfg.warn_before_minutes} мин до автовозврата — предупреждение взявшему", "",
+                      render(warning[-1] if warning else None), ""])
         clock["now"] = NOW + timedelta(minutes=13 + qcfg.take_timeout_minutes + 1)
         await dispatcher.check_once()
-        snapshot(f"Не закрыта за {qcfg.take_timeout_minutes} мин — вернулась в очередь", 4, ops=(OP2,))
+        snapshot(f"Не закрыта за {qcfg.take_timeout_minutes} мин — вернулась в очередь (свежая карточка)", 4,
+                 ops=(OP2,))
         clock["now"] = NOW + timedelta(hours=qcfg.link_ttl_hours, minutes=1)
         await dispatcher.check_once()
         snapshot(f"Через {qcfg.link_ttl_hours} ч без ответа — истекла, ссылка стёрта", 4, ops=(OP2,))

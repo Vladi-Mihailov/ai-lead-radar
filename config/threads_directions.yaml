@@ -103,6 +103,8 @@ notifications:
   allowed_recipient_ids:
     - 5712994689
     - 410811386
+    - 685137235     # Владимир (ADMIN раздела «💊 Медицина | Тбилиси»)
+    - 7603387662    # Автострахование (ADMIN раздела)
 
 admin_panel:
   # Раздел в reader/inviter_admin_bot (кнопка с title направления). Выключен,
@@ -119,12 +121,21 @@ operator_queue:
   # владельца (docs/threads/OPERATOR_QUEUE.md).
   enabled: false
   direction: medicine_tbilisi
-  # numeric Telegram user_id → подпись для статистики (без фамилий).
-  operators: {}
+  # numeric Telegram user_id → {name: подпись без фамилии, role: admin|operator}.
+  # admin — весь раздел (статистика, Excel, словарь, сбор, состав операторов)
+  # и уведомления о зависшей очереди; operator — очередь, история, свои
+  # уведомления. Все перечисленные получают карточки (каждый может выключить
+  # уведомления в ⚙️). id сверены с users.db проекта 28.12.2026.
+  operators:
+    685137235: {name: Владимир, role: admin}
+    7603387662: {name: Автострахование, role: admin}
+    410811386: {name: Алёна, role: operator}
   categories: [PURCHASE_REQUEST, AVAILABILITY_REQUEST, DELIVERY_REQUEST, PRICE_REQUEST]
   geo: [TBILISI_CONFIRMED]
   max_post_age_hours: 48      # более старые обсуждения в очередь не попадают
   take_timeout_minutes: 120   # взято и не закрыто — возвращается в очередь
+  warn_before_minutes: 15     # предупреждение взявшему (⏳ Продлить) до автовозврата
+  backlog_alert_minutes: 30   # свободная карточка ждёт дольше — сообщение администраторам
   link_ttl_hours: 72          # незакрытая карточка истекает, ссылка стирается
   poll_seconds: 20
   stats_retention_days: 180   # строки очереди без ссылок — для статистики сотрудников
@@ -266,9 +277,9 @@ directions:
       daily_report:
         enabled: true
         time: "09:00"
-        recipients: [410811386]
+        recipients: [685137235, 7603387662]   # администраторы раздела
       collector_alerts:
-        recipients: [410811386]
+        recipients: [685137235, 7603387662]   # критичные ошибки сбора — администраторам
 
   # ---- Ниже — направления-заготовки. ВЫКЛЮЧЕНЫ. Перед включением: свой
   # lexicon_file, запросы, правила, порог, получатели, согласование. ----

@@ -1,7 +1,9 @@
 """Очередь обсуждений для операторов: допуск в очередь (только спрос в
 Тбилиси), атомарное взятие, несколько операторов, личный пропуск, возврат
-по таймауту, истечение, статистика сотрудников, стирание ссылок, доступ.
-Только синтетика: ссылки — домен .invalid, Telegram не используется."""
+(в т. ч. автоматический с предупреждением и продлением), истечение,
+уведомления по сотрудникам, история, статистика, стирание ссылок, доступ,
+восстановление после перезапуска. Только синтетика: ссылки — домен
+.invalid, Telegram не используется."""
 
 import sys
 from dataclasses import replace
@@ -59,9 +61,20 @@ class _Telegram:
         self.messages[(chat_id, message_id)] = (text, rows)
 
     def card(self, chat_id, number):
-        found = [v for (c, _m), v in self.messages.items() if c == chat_id and f"№{number}\n" in v[0]]
+        mark = oq.card_number(number) + "\n"
+        found = [v for (c, _m), v in self.messages.items() if c == chat_id and mark in v[0]]
         assert len(found) == 1, (chat_id, number, found)
         return found[0]
+
+    def card_id(self, chat_id, number):
+        mark = oq.card_number(number) + "\n"
+        found = [m for (c, m), v in self.messages.items() if c == chat_id and mark in v[0]]
+        assert len(found) == 1, (chat_id, number, found)
+        return found[0]
+
+    def plain(self, chat_id):
+        """Сообщения сотруднику, не являющиеся карточками (предупреждения, уведомления)."""
+        return [v for (c, _m), v in sorted(self.messages.items()) if c == chat_id and "\n📍 " not in v[0]]
 
 
 class _Env:
@@ -83,8 +96,13 @@ class _Env:
         assert item_id is not None
         return item_id
 
-    async def press(self, action, item_id, user):
-        return await self.dispatcher.handle_callback(oq.callback(action, item_id), user)
+    async def press(self, action, item_id, user, message_id=None):
+        return await self.dispatcher.handle_callback(oq.callback(action, item_id), user, message_id=message_id)
+
+    async def take(self, item_id, user):
+        result = await self.press(oq.ACTION_TAKE, item_id, user)
+        assert result.ok, result
+        return result
 
 
 @pytest.fixture
@@ -112,7 +130,7 @@ def test_queue_disabled_by_default(base_cfg):
 
 
 @pytest.mark.parametrize(("old", "new"), [
-    ("  enabled: false\n  direction: medicine_tbilisi", "  enabled: true\n  direction: medicine_tbilisi"),  # без операторов
+    ("    410811386: {name: Алёна, role: operator}", "    410811386: {name: Алёна, role: root}"),
     ("  geo: [TBILISI_CONFIRMED]", "  geo: [TBILISI_CONFIRMED, TBILISI_POSSIBLE]"),
     ("  categories: [PURCHASE_REQUEST,", "  categories: [SELLER_AD, PURCHASE_REQUEST,"),
     ("  link_ttl_hours: 72", "  link_ttl_hours: 1000"),
@@ -127,15 +145,65 @@ def test_queue_config_validation(tmp_path, old, new):
         load_threads_config(bad, root=PROJECT_ROOT)
 
 
-def test_queue_config_enabled_with_operators(tmp_path):
+def _with_operators(tmp_path, operators_yaml: str, *, enable=True):
     raw = CONFIG.read_text(encoding="utf-8")
-    raw = raw.replace("  enabled: false\n  direction: medicine_tbilisi", "  enabled: true\n  direction: medicine_tbilisi", 1)
-    raw = raw.replace("  operators: {}", "  operators: {1001: Оператор 1, 1002: Оператор 2}", 1)
-    good = tmp_path / "threads.yaml"
-    good.write_text(raw, encoding="utf-8")
+    if enable:
+        raw = raw.replace("  enabled: false\n  direction: medicine_tbilisi",
+                          "  enabled: true\n  direction: medicine_tbilisi", 1)
+    start = raw.index("  operators:")
+    end = raw.index("  categories:", start)
+    raw = raw[:start] + operators_yaml + raw[end:]
+    path = tmp_path / "threads.yaml"
+    path.write_text(raw, encoding="utf-8")
+    return path
+
+
+def test_queue_config_enabled_with_operators(tmp_path):
+    good = _with_operators(tmp_path, "  operators: {1001: Оператор 1, 1002: Оператор 2}\n")
     q = load_threads_config(good, root=PROJECT_ROOT).operator_queue
     assert q.enabled and q.operator_ids() == (OP1, OP2)
     assert q.operator_label(OP2) == "Оператор 2"
+    assert q.role(OP1) == "operator" and q.role(STRANGER) is None
+
+
+def test_queue_enabled_needs_operators(tmp_path):
+    with pytest.raises(ThreadsConfigError):
+        load_threads_config(_with_operators(tmp_path, "  operators: {}\n"), root=PROJECT_ROOT)
+
+
+def test_committed_config_has_owner_roles(base_cfg):
+    """Роли из задания владельца (id сверены с данными проекта)."""
+    q = base_cfg.operator_queue
+    assert q.operator_ids() == (685137235, 7603387662, 410811386)
+    assert [q.role(uid) for uid in q.operator_ids()] == ["admin", "admin", "operator"]
+    assert q.operator_label(410811386) == "Алёна"
+    assert 0 < q.warn_before_minutes < q.take_timeout_minutes
+
+
+def test_queue_config_roles(tmp_path):
+    good = _with_operators(tmp_path, (
+        "  operators:\n"
+        "    1001: {name: Владимир, role: admin}\n"
+        "    1002: {name: Алёна, role: operator}\n"
+        "    1003: Без роли\n"
+    ))
+    q = load_threads_config(good, root=PROJECT_ROOT).operator_queue
+    assert q.admins == (1001,)
+    assert [q.role(u) for u in (1001, 1002, 1003, 9)] == ["admin", "operator", "operator", None]
+    for bad in ("    1001: {name: X, role: owner}\n", "    -5: {name: X}\n", "    abc: X\n",
+                "    1001: {name: \"<b>x</b>\"}\n"):
+        path = _with_operators(tmp_path, "  operators:\n" + bad)
+        with pytest.raises(ThreadsConfigError):
+            load_threads_config(path, root=PROJECT_ROOT)
+
+
+def test_queue_config_warning_shorter_than_timeout(tmp_path):
+    raw = CONFIG.read_text(encoding="utf-8")
+    bad = tmp_path / "threads.yaml"
+    bad.write_text(raw.replace("  warn_before_minutes: 15", "  warn_before_minutes: 120", 1), encoding="utf-8")
+    assert "  warn_before_minutes: 15" in raw
+    with pytest.raises(ThreadsConfigError):
+        load_threads_config(bad, root=PROJECT_ROOT)
 
 
 def test_permalink_validation():
@@ -154,21 +222,24 @@ def test_callback_data_short_and_strict():
     assert oq.parse_callback(data) == ("t", 999_999_999_999)
     for bad in (b"thq_z_1", b"thq_t_", b"thq_t_1;drop", b"thr_t_1", "thq_t_١".encode("utf-8"), None):
         assert oq.parse_callback(bad) is None
+    for action in (oq.ACTION_EXTEND, oq.ACTION_VIEW):
+        assert oq.parse_callback(oq.callback(action, 7)) == (action, 7)
 
 
 # ---------------- карточки, несколько операторов, защита от двойной обработки ----------------
 
-async def test_card_delivered_to_every_operator_with_mockup_buttons(env):
+async def test_card_delivered_to_every_operator_in_owner_format(env):
     n = env.add(1)
     assert await env.dispatcher.check_once() == 2
     for op in (OP1, OP2):
         text, rows = env.tg.card(op, n)
-        assert text.startswith(f"💊 Новое обсуждение №{n}\n📍 Тбилиси · 🌐 Threads · 🕐 5 минут назад")
+        assert text.startswith(
+            f"💊 Новое обсуждение №{n:06d}\n📍 Тбилиси\n🌐 Threads\n🕐 Опубликовано 5 минут назад\n"
+            "📋 Статус — Новое\n"
+        )
         assert "🛒 Покупка" in text
-        assert "только справка" in text and "@pharmmosttbilisi" in text
-        assert _labels(rows) == ["🔗 Открыть публикацию", "🙋 Взять в работу", "⏭ Пропустить",
-                                 "✅ Ответ предоставлен", "❌ Неактуально"]
-        assert _urls(rows) == [link(1)]
+        assert _labels(rows) == ["🙋 Взять в работу", "⏭ Пропустить"]
+        assert _urls(rows) == []  # ссылка — только после взятия в работу
     # повторная проверка не шлёт дубликаты
     assert await env.dispatcher.check_once() == 0
 
@@ -182,9 +253,12 @@ async def test_claim_is_exclusive_and_other_copies_lock(env):
     assert not second.ok and "уже в работе: Оператор 1" in second.toast
     text1, rows1 = env.tg.card(OP1, n)
     text2, rows2 = env.tg.card(OP2, n)
-    assert "🙋 В работе у вас" in text1
-    assert _labels(rows1) == ["🔗 Открыть публикацию", "✅ Ответ предоставлен", "❌ Неактуально", "↩️ Вернуть в очередь"]
-    assert "🔒 В работе: Оператор 1" in text2 and rows2 == []  # ни кнопок, ни ссылки у второго
+    assert "📋 Статус — 🙋 В работе у вас" in text1
+    assert "только справка" in text1.lower() or "Только справка" in text1
+    assert "@pharmmosttbilisi" in text1 and "вернётся в очередь через 2 ч" in text1
+    assert _labels(rows1) == ["🔗 Открыть публикацию", "✅ Ответ предоставлен", "🔄 Вернуть в очередь", "❌ Неактуально"]
+    assert _urls(rows1) == [link(2)]
+    assert "📋 Статус — 🔒 В работе: Оператор 1" in text2 and rows2 == []  # ни кнопок, ни ссылки у второго
     # второй не может закрыть чужую карточку ни одним способом
     assert not (await env.press(oq.ACTION_ANSWERED, n, OP2)).ok
     assert not (await env.press(oq.ACTION_IRRELEVANT, n, OP2)).ok
@@ -202,14 +276,19 @@ async def test_answer_closes_purges_link_and_updates_all_copies(env):
     assert item.status == oq.ANSWERED and item.permalink is None and item.closed_at == NOW
     for op in (OP1, OP2):
         text, rows = env.tg.card(op, n)
-        assert "✅ Ответ предоставлен — Оператор 1" in text and rows == []
+        assert "📋 Статус — ✅ Ответ предоставлен (Оператор 1)" in text and rows == []
     again = await env.press(oq.ACTION_ANSWERED, n, OP1)
     assert not again.ok and "уже закрыто" in again.toast
 
 
-async def test_answer_on_free_card_is_take_and_close_in_one_step(env):
+async def test_free_card_must_be_taken_before_result(env):
     n = env.add(4)
     await env.dispatcher.check_once()
+    for action in (oq.ACTION_ANSWERED, oq.ACTION_IRRELEVANT, oq.ACTION_RETURN, oq.ACTION_EXTEND):
+        result = await env.press(action, n, OP2)
+        assert not result.ok and "сначала «🙋 Взять в работу»" in result.toast
+    assert env.store.get(n).status == oq.NEW
+    await env.take(n, OP2)
     assert (await env.press(oq.ACTION_IRRELEVANT, n, OP2)).ok
     item = env.store.get(n)
     assert item.status == oq.IRRELEVANT and item.operator_id == OP2 and item.permalink is None
@@ -228,7 +307,7 @@ async def test_skip_is_personal_then_closed_when_everyone_skipped(env):
     await env.dispatcher.check_once()
     assert (await env.press(oq.ACTION_SKIP, n, OP1)).ok
     text1, rows1 = env.tg.card(OP1, n)
-    assert "Вы пропустили" in text1 and rows1 == []
+    assert "Новое · вы пропустили" in text1 and _labels(rows1) == ["🙋 Взять в работу"]
     _text2, rows2 = env.tg.card(OP2, n)
     assert "🙋 Взять в работу" in _labels(rows2)  # у второго карточка жива
     assert env.store.get(n).status == oq.NEW
@@ -238,24 +317,72 @@ async def test_skip_is_personal_then_closed_when_everyone_skipped(env):
     assert "Пропущено всеми" in env.tg.card(OP2, n)[0]
 
 
-async def test_return_to_queue_reopens_for_everyone(env):
+async def test_return_to_queue_reposts_card_for_others(env):
     n = env.add(7)
     await env.dispatcher.check_once()
-    await env.press(oq.ACTION_TAKE, n, OP1)
+    old_op2 = env.tg.card_id(OP2, n)
+    await env.take(n, OP1)
     assert (await env.press(oq.ACTION_RETURN, n, OP1)).ok
-    _t, rows2 = env.tg.card(OP2, n)
-    assert "🙋 Взять в работу" in _labels(rows2)
-    assert (await env.press(oq.ACTION_TAKE, n, OP2)).ok
+    # у второго — свежая карточка внизу чата, старая копия стала пометкой
+    assert env.tg.card_id(OP2, n) != old_op2
+    assert env.tg.messages[(OP2, old_op2)][0].startswith(f"🔄 №{n:06d} вернулось в очередь")
+    assert env.tg.messages[(OP2, old_op2)][1] == []
+    assert _labels(env.tg.card(OP2, n)[1]) == ["🙋 Взять в работу", "⏭ Пропустить"]
+    # у вернувшего — та же копия в состоянии «Новое», без ссылки
+    text1, rows1 = env.tg.card(OP1, n)
+    assert "📋 Статус — Новое" in text1 and _urls(rows1) == []
+    assert env.store.cards(n) == [(OP1, env.tg.card_id(OP1, n)), (OP2, env.tg.card_id(OP2, n))]
+    await env.take(n, OP2)
 
 
-async def test_taken_too_long_returns_to_queue_automatically(env):
+async def test_warning_then_automatic_return(env):
     n = env.add(8)
     await env.dispatcher.check_once()
-    await env.press(oq.ACTION_TAKE, n, OP1)
-    env.now = NOW + timedelta(minutes=env.cfg.take_timeout_minutes + 1)
+    await env.take(n, OP1)
+    timeout, warn = env.cfg.take_timeout_minutes, env.cfg.warn_before_minutes
+    env.now = NOW + timedelta(minutes=timeout - warn - 1)
+    await env.dispatcher.check_once()
+    assert env.tg.plain(OP1) == []  # рано
+    env.now = NOW + timedelta(minutes=timeout - warn + 1)
+    await env.dispatcher.check_once()
+    warnings = env.tg.plain(OP1)
+    assert len(warnings) == 1 and f"⏳ №{n:06d}: через 14 мин обсуждение вернётся в очередь" in warnings[0][0]
+    assert _labels(warnings[0][1]) == ["⏳ Продлить на 2 ч", "✅ Ответ предоставлен", "🔄 Вернуть в очередь",
+                                       "❌ Неактуально"]
+    assert "⏳ Продлить на 2 ч" in _labels(env.tg.card(OP1, n)[1])
+    await env.dispatcher.check_once()
+    assert len(env.tg.plain(OP1)) == 1  # предупреждение — один раз
+    env.now = NOW + timedelta(minutes=timeout + 1)
     await env.dispatcher.check_once()
     assert env.store.get(n).status == oq.NEW
+    notices = [v for v in env.tg.plain(OP1) if not v[0].startswith("⚠️")]
+    assert len(notices) == 2 and notices[1][0].startswith(f"⌛ №{n:06d} возвращено в очередь")
     assert "🙋 Взять в работу" in _labels(env.tg.card(OP1, n)[1])
+    assert "🙋 Взять в работу" in _labels(env.tg.card(OP2, n)[1])  # второму — свежая карточка
+    actions = [e.action for e in env.store.history(limit=10)]
+    assert actions[:3] == ["auto_return", "warn", "take"]
+
+
+async def test_extend_from_warning_postpones_return(env):
+    n = env.add(81)
+    await env.dispatcher.check_once()
+    await env.take(n, OP1)
+    timeout, warn = env.cfg.take_timeout_minutes, env.cfg.warn_before_minutes
+    env.now = NOW + timedelta(minutes=timeout - warn + 1)
+    await env.dispatcher.check_once()
+    warning_id = max(m for (c, m), v in env.tg.messages.items() if c == OP1 and v[0].startswith("⏳"))
+    assert not (await env.press(oq.ACTION_EXTEND, n, OP2)).ok  # чужое не продлить
+    extended = await env.press(oq.ACTION_EXTEND, n, OP1, message_id=warning_id)
+    assert extended.ok and "продлено на 2 ч" in extended.toast
+    # нажатое предупреждение превращается в карточку
+    assert extended.text.startswith(f"💊 Обсуждение №{n:06d}") and "🔗 Открыть публикацию" in _labels(extended.rows)
+    env.now = NOW + timedelta(minutes=timeout + 5)
+    await env.dispatcher.check_once()
+    item = env.store.get(n)
+    assert item.status == oq.TAKEN and item.operator_id == OP1 and item.taken_at == NOW  # статистика не сдвигается
+    env.now = NOW + timedelta(minutes=2 * timeout - warn + 2)
+    await env.dispatcher.check_once()
+    assert len([v for v in env.tg.plain(OP1) if v[0].startswith("⏳")]) == 2  # новое предупреждение после продления
 
 
 async def test_unclosed_card_expires_and_link_is_erased(env):
@@ -307,6 +434,7 @@ async def test_staff_stats(env):
     await env.press(oq.ACTION_TAKE, a, OP1)
     env.now = NOW + timedelta(minutes=10)
     await env.press(oq.ACTION_ANSWERED, a, OP1)
+    await env.press(oq.ACTION_TAKE, b, OP2)
     await env.press(oq.ACTION_IRRELEVANT, b, OP2)
     await env.press(oq.ACTION_SKIP, c, OP1)
     stats = env.store.stats(NOW - timedelta(days=1), NOW + timedelta(days=1), env.cfg.operators)
@@ -315,12 +443,17 @@ async def test_staff_stats(env):
     op2 = next(s for s in stats.operators if s.operator_id == OP2)
     assert (op1.taken, op1.answered, op1.skipped, op1.minutes_to_take, op1.minutes_to_close) == (1, 1, 1, 4.0, 6.0)
     assert (op2.irrelevant, op2.minutes_to_close) == (1, 0.0)
+    assert (stats.taken, stats.processed, stats.skips, stats.minutes_to_take_mean) == (2, 2, 1, 7.0)
+    assert stats.detect_minutes_median == 5.0
+    assert op1.efficiency == 1.0
     text = oq.format_staff_stats(stats, "сегодня")
-    assert "Оператор 1: взято 1, ответов 1" in text and "Медиана до взятия" in text
+    assert "Оператор 1: взято 1, ответов 1" in text and "Время реакции" in text
+    assert "результат по 100% взятых" in text and "Задержка обнаружения" in text
 
 
 def test_old_closed_rows_purged_after_retention(env):
     n = env.add(30)
+    env.store.claim(n, OP1, NOW)
     env.store.close(n, OP1, oq.ANSWERED, NOW)
     assert env.store.purge_old(NOW + timedelta(days=env.cfg.stats_retention_days + 1),
                                timedelta(days=env.cfg.stats_retention_days)) == 1
@@ -332,7 +465,9 @@ def test_old_closed_rows_purged_after_retention(env):
 async def test_no_links_left_after_close_and_nothing_personal_stored(env):
     ids = [env.add(40 + i) for i in range(3)]
     await env.dispatcher.check_once()
+    await env.take(ids[0], OP1)
     await env.press(oq.ACTION_ANSWERED, ids[0], OP1)
+    await env.take(ids[1], OP2)
     await env.press(oq.ACTION_IRRELEVANT, ids[1], OP2)
     env.now = NOW + timedelta(hours=env.cfg.link_ttl_hours + 1)
     await env.dispatcher.check_once()
@@ -482,6 +617,7 @@ async def test_panel_operators_screen(tmp_path, base_cfg, qcfg):
     store = oq.OperatorQueueStore(repo.conn, demo=True)
     item = store.enqueue(direction="medicine_tbilisi", post_fp="f" * 64, category="DELIVERY_REQUEST",
                          geo="TBILISI_CONFIRMED", posted_at=NOW, now=NOW, permalink=link(60))
+    store.claim(item, OP2, NOW + timedelta(minutes=1))
     store.close(item, OP2, oq.ANSWERED, NOW + timedelta(minutes=3))
     states = AdminBotConversationStateRepository(":memory:")
     d = on_cfg.direction("medicine_tbilisi")
@@ -497,12 +633,12 @@ async def test_panel_operators_screen(tmp_path, base_cfg, qcfg):
     labels_on, panel = home_labels(on_cfg)
     assert "🙋 Операторы" not in labels_off and "🙋 Операторы" in labels_on
     text = panel.operators_text(d, panel.period("7d"))
-    assert "Ответ предоставлен: 1" in text and "Оператор 2: взято 0, ответов 1" in text
+    assert "✅ ответ 1" in text and "Оператор 2: взято 1, ответов 1" in text
     assert "https://" not in text
     reply = ThreadsController(panel, states, is_trusted=lambda uid: True).handle_callback(
         cb.view(d.id, cb.VIEW_OPERATORS), chat_id=1, telegram_user_id=1,
     )
-    assert "Обсуждения для операторов" in reply.text
+    assert "Работа операторов" in reply.text
     repo.close()
     states.close()
 
@@ -519,3 +655,111 @@ async def test_queue_failure_does_not_break_analytics(tmp_path, base_cfg):
     stats = await processor.process([post], query_key="q", now=NOW)
     assert stats.counted == 1 and stats.queued == 0
     repo.close()
+
+
+# ---------------- v2: уведомления, списки, история, карточка из списка, перезапуск ----------------
+
+async def test_operator_can_turn_notifications_off_and_on(env):
+    env.store.set_notify(OP2, False, NOW)
+    n = env.add(70)
+    assert await env.dispatcher.check_once() == 1  # только OP1
+    assert not any(c == OP2 for c, _m in env.tg.messages)
+    # пропуск единственным активным оператором закрывает карточку
+    assert (await env.press(oq.ACTION_SKIP, n, OP1)).ok
+    assert env.store.get(n).status == oq.SKIPPED
+    m = env.add(71)
+    await env.dispatcher.check_once()
+    env.store.set_notify(OP2, True, NOW)
+    assert await env.dispatcher.check_once() == 1  # включил — получил открытую карточку
+    assert env.tg.card(OP2, m)
+    assert [e.action for e in env.store.history(limit=20)].count("notify_off") == 1
+
+
+async def test_lists_and_history(env):
+    ids = [env.add(90 + i) for i in range(4)]
+    await env.take(ids[0], OP1)
+    await env.take(ids[1], OP2)
+    await env.press(oq.ACTION_ANSWERED, ids[1], OP2)
+    assert [i.id for i in env.store.list_items((oq.NEW,))] == ids[2:]
+    assert [i.id for i in env.store.list_items((oq.TAKEN,), operator_id=OP1)] == [ids[0]]
+    assert env.store.count_items(oq.CLOSED_STATUSES) == 1
+    assert [i.id for i in env.store.list_items(oq.CLOSED_STATUSES, newest_closed=True)] == [ids[1]]
+    assert len(env.store.list_items((oq.NEW,), limit=1, offset=1)) == 1
+    hist = env.store.history(limit=3)
+    assert [(e.item_id, e.operator_id, e.action) for e in hist] == [
+        (ids[1], OP2, oq.ANSWERED), (ids[1], OP2, "take"), (ids[0], OP1, "take"),
+    ]
+    assert env.store.count_history() == 4 + 3
+
+
+async def test_card_opened_from_list_is_rendered_in_pressed_message(tmp_path, qcfg):
+    e = _Env(tmp_path, qcfg)
+    back = [("⬅️ К разделу", b"thr_h:medicine_tbilisi")]
+    e.dispatcher = oq.OperatorQueueDispatcher(e.store, qcfg, e.tg.send, e.tg.edit, clock=lambda: e.now,
+                                              back_row=back)
+    n = e.add(95)
+    viewed = await e.press(oq.ACTION_VIEW, n, OP1, message_id=555)
+    assert viewed.ok and viewed.text.startswith(f"💊 Новое обсуждение №{n:06d}")
+    assert _labels(viewed.rows) == ["🙋 Взять в работу", "⏭ Пропустить", "⬅️ К разделу"]
+    taken = await e.press(oq.ACTION_TAKE, n, OP1, message_id=555)
+    assert taken.ok and _urls(taken.rows) == [link(95)] and _labels(taken.rows)[-1] == "⬅️ К разделу"
+    # нажатие на отслеживаемой копии — без нового вида (её правит refresh)
+    await e.dispatcher.check_once()
+    tracked = e.store.card_message(n, OP1)
+    assert (await e.press(oq.ACTION_VIEW, n, OP1, message_id=tracked)).text is None
+    # чужой не может даже открыть карточку
+    assert (await e.press(oq.ACTION_VIEW, n, STRANGER, message_id=1)).toast == oq.DENIED
+    e.repo.close()
+
+
+async def test_backlog_alert_to_admins_once(env):
+    cfg = replace(env.cfg, admins=(OP1,), backlog_alert_minutes=30)
+    env.dispatcher = oq.OperatorQueueDispatcher(env.store, cfg, env.tg.send, env.tg.edit, clock=lambda: env.now)
+    n = env.add(96)
+    await env.dispatcher.check_once()
+    env.now = NOW + timedelta(minutes=31)
+    await env.dispatcher.check_once()
+    alerts = [v for v in env.tg.plain(OP1) if v[0].startswith("⚠️")]
+    assert len(alerts) == 1 and f"№{n:06d}" in alerts[0][0]
+    assert not [v for v in env.tg.plain(OP2) if v[0].startswith("⚠️")]  # только администраторам
+    env.now = NOW + timedelta(minutes=45)
+    await env.dispatcher.check_once()
+    assert len([v for v in env.tg.plain(OP1) if v[0].startswith("⚠️")]) == 1
+
+
+async def test_state_survives_restart_without_duplicates(tmp_path, qcfg):
+    db = tmp_path / "threads.db"
+    e = _Env(tmp_path, qcfg)
+    a, b = e.add(97), e.add(98)
+    await e.dispatcher.check_once()
+    await e.take(a, OP1)
+    sent_before = len(e.tg.messages)
+    e.repo.close()
+    # «перезапуск» админ-бота: новое соединение, новый диспетчер, та же БД
+    repo = ThreadsRepository(db)
+    store = oq.OperatorQueueStore(repo.conn, demo=True)
+    dispatcher = oq.OperatorQueueDispatcher(store, qcfg, e.tg.send, e.tg.edit, clock=lambda: NOW)
+    assert await dispatcher.check_once() == 0
+    assert len(e.tg.messages) == sent_before
+    assert store.get(a).status == oq.TAKEN and store.get(a).operator_id == OP1
+    busy = await dispatcher.handle_callback(oq.callback(oq.ACTION_TAKE, a), OP2)
+    assert not busy.ok and "Оператор 1" in busy.toast
+    assert (await dispatcher.handle_callback(oq.callback(oq.ACTION_TAKE, b), OP2)).ok
+    repo.close()
+
+
+def test_v2_columns_added_to_existing_table(tmp_path):
+    import sqlite3
+    conn = sqlite3.connect(tmp_path / "old.db")
+    conn.execute(oq._SCHEMA[0])
+    conn.execute(
+        "INSERT INTO thr_opq_items (direction, post_fp, category, geo, posted_at, created_at, status, operator_id, "
+        "taken_at) VALUES ('medicine_tbilisi', 'f', 'PURCHASE_REQUEST', 'TBILISI_CONFIRMED', "
+        "'2026-12-28T11:00:00', '2026-12-28T11:01:00', 'taken', 1001, '2026-12-28T11:02:00')"
+    )
+    conn.commit()
+    store = oq.OperatorQueueStore(conn)
+    item = store.get(1)
+    assert item.status == oq.TAKEN and item.touched_at is None
+    assert store.auto_return(datetime(2026, 12, 28, 14, 0, tzinfo=timezone.utc), timedelta(minutes=120)) == [(1, 1001)]
+    conn.close()
