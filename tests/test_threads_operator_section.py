@@ -374,3 +374,28 @@ async def test_section_roles_apply_only_to_queue_direction(tmp_path):
     assert "⛔" in f.click(cb.home(D), VLADIMIR).text
     assert "⛔" not in f.click(cb.home(D), BOT_ADMIN).text
     f.close()
+
+
+def test_stats_source_filter_threads_telegram_all(fx, tmp_path):
+    """«📊 Статистика»: фильтр «Все источники / ⚫ Threads / 🔵 Telegram»,
+    период сохраняется. По медицине в Telegram-поиске нет сценария —
+    это сказано прямо, а не «0»."""
+    a = fx.add(1)
+    fx.store.enqueue(direction=D, post_fp="f" * 64, category="PRICE_REQUEST", geo="TBILISI_CONFIRMED",
+                     posted_at=fx.now, now=fx.now, permalink=link(2), source=oq.SOURCE_TELEGRAM)
+    fx.store.claim(a, ALENA, fx.now)
+    fx.store.close(a, ALENA, oq.ANSWERED, fx.now)
+    main = fx.click(cb.view(D, cb.VIEW_STATS_MAIN, "today"), VLADIMIR)
+    assert "Источник — Все источники" in main.text and "⚫ Threads" in main.text and "🔵 Telegram" in main.text
+    assert "Передано операторам — 2" in main.text
+    labels = [label for row in main.inline_rows for label, _d in row]
+    assert labels[:3] == ["• Все источники", "⚫ Threads", "🔵 Telegram"]
+    threads = fx.click(cb.stats_source(D, cb.SOURCE_THREADS, "7d"), ALENA)
+    assert "Источник — ⚫ Threads" in threads.text and "Передано операторам — 1" in threads.text
+    assert "обработано — 1" in threads.text and "• 7 дн" in str(threads.inline_rows)
+    telegram = fx.click(cb.stats_source(D, cb.SOURCE_TELEGRAM, "today"), ALENA)
+    assert "Источник — 🔵 Telegram" in telegram.text and "Передано операторам — 1" in telegram.text
+    assert "нет сценария этого направления" in telegram.text
+    assert "ФармМост" not in telegram.text  # обращения считаются по метке Threads
+    assert cb.decode(cb.stats_source(D, cb.SOURCE_TELEGRAM, "today")).kind == "source"
+    assert cb.decode(b"thr_f:medicine_tbilisi:vk:today") is None

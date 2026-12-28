@@ -150,12 +150,17 @@ def format_members(cfg: OperatorQueueConfig, notify: dict[int, bool], in_work: d
     return "\n".join(lines)
 
 
+SOURCE_TITLES = {"all": "Все источники", "th": "⚫ Threads", "tg": "🔵 Telegram"}
+
+
 def format_stats_main(title: str, period_label: str, market_lines: list[str], queue: QueueStats | None,
-                      inbound: dict[str, int] | None) -> str:
-    lines = [title, f"📊 Статистика — {period_label}"]
+                      inbound: dict[str, int] | None, *, source: str = "all") -> str:
+    lines = [title, f"📊 Статистика — {period_label}", f"Источник — {SOURCE_TITLES.get(source, source)}", ""]
     lines += market_lines
+    lines.append("")
     if queue is not None:
         lines += [
+            "Карточки операторам" + ("" if source == "all" else f" ({SOURCE_TITLES.get(source, source)})") + ":",
             f"Передано операторам — {queue.created}",
             f"Взято в работу — {queue.taken} · обработано — {queue.processed} "
             f"(✅ ответ {queue.answered}, ❌ неактуально {queue.irrelevant}) · пропусков — {queue.skips}",
@@ -166,7 +171,9 @@ def format_stats_main(title: str, period_label: str, market_lines: list[str], qu
                          f"90% — до {_min(queue.detect_minutes_p90)}")
     else:
         lines.append("Очередь операторов выключена — показатели обработки появятся после включения.")
-    if inbound is not None:
+    if source == "tg":
+        pass   # обращения в ФармМост считаются по метке перехода из Threads
+    elif inbound is not None:
         lines.append(f"Добровольные обращения (ФармМост, переход из Threads) — {inbound.get('contacts', 0)}"
                      f" · опросов — {inbound.get('surveys', 0)}")
     else:

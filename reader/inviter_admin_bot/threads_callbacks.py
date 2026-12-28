@@ -55,7 +55,7 @@ _REF_RE = re.compile(r"^[0-9a-f]{10}$")
 
 @dataclass(frozen=True)
 class ThreadsCallback:
-    kind: str  # home | view | toggle | term | intake | page | notify | demo
+    kind: str  # home | view | toggle | term | intake | page | notify | demo | source
     direction: str
     view: str | None = None
     period: str | None = None
@@ -129,6 +129,17 @@ def notify(direction: str, enabled: bool) -> bytes:
 
 
 DEMO_ACTIONS = ("menu", "on", "more", "reset", "off")
+# Фильтр статистики по источнику: все / Threads / Telegram.
+SOURCE_ALL, SOURCE_THREADS, SOURCE_TELEGRAM = "all", "th", "tg"
+SOURCES = (SOURCE_ALL, SOURCE_THREADS, SOURCE_TELEGRAM)
+
+
+def stats_source(direction: str, source: str, period: str) -> bytes:
+    """«📊 Статистика» с фильтром по источнику (период сохраняется)."""
+    _check_direction(direction)
+    if source not in SOURCES or (period not in PERIOD_KEYS):
+        raise ValueError((source, period))
+    return _pack(f"{_PREFIX}f:{direction}:{source}:{period}")
 _DEMO_PREFIX = f"{_PREFIX}d:"
 
 
@@ -179,4 +190,6 @@ def decode(data: bytes | None) -> ThreadsCallback | None:
         return ThreadsCallback("notify", direction, enabled=args[1] == "1")
     if kind == "d" and len(args) == 2 and args[1] in DEMO_ACTIONS:
         return ThreadsCallback("demo", direction, ref=args[1])
+    if kind == "f" and len(args) == 3 and args[1] in SOURCES and args[2] in PERIOD_KEYS:
+        return ThreadsCallback("source", direction, view=VIEW_STATS_MAIN, period=args[2], ref=args[1])
     return None

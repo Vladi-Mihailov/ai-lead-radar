@@ -169,6 +169,10 @@ directions:
     budget_share: 1.0
     search_type: RECENT
     include_product_queries: true
+    # Фильтр «🔵 Telegram» в статистике: сценарии Telegram-поиска ai-lead-radar
+    # (config/scenarios.yaml) этого направления. Медицинского сценария там нет
+    # (insurance, car_border_crossing, fuel), поиск Telegram не меняем — пусто.
+    telegram_scenarios: []
     # Приоритетные препараты владельца (29.12): Тирзетта, Седжаро, Мунджаро,
     # Оземпик, Семавик, Квинсента, Вегови, Саксенда, Тирзепатид, Семаглутид.
     # Поиск Threads не исправляет опечатки и не склоняет: латиница и грузинская

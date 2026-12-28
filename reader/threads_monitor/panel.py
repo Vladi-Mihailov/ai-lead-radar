@@ -399,9 +399,18 @@ class ThreadsPanelService:
         end = datetime.combine(period.end + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc)
         return start, end
 
-    def _queue_stats(self, period: Period):
+    def _queue_stats(self, period: Period, source: str | None = None):
         start, end = self._utc_bounds(period)
-        return self.queue_store().stats(start, end, self._cfg.operator_queue.operators)
+        return self.queue_store().stats(start, end, self._cfg.operator_queue.operators, source=source)
+
+    def telegram_leads(self, d: DirectionConfig, period: Period) -> int | None:
+        """Telegram-лиды направления за период (None — сценария нет)."""
+        from reader.threads_monitor.telegram_leads import count_leads
+        start, end = self._utc_bounds(period)
+        try:
+            return count_leads(self._cfg.resolve(self._cfg.telegram_leads_file), d.telegram_scenarios, start, end)
+        except OSError:
+            return 0
 
     def queue_counts(self, d: DirectionConfig, user_id: int):
         from reader.threads_monitor.operator_queue import NEW, TAKEN
@@ -478,8 +487,25 @@ class ThreadsPanelService:
         except Exception:  # noqa: BLE001 — БД ФармМоста недоступна: показываем «не подключено»
             return None
 
-    def stats_main_text(self, d: DirectionConfig, period: Period) -> str:
+    def stats_main_text(self, d: DirectionConfig, period: Period, source: str = "all") -> str:
+        """source: all | th | tg (фильтр «Все источники / ⚫ Threads / 🔵 Telegram»)."""
         from reader.threads_monitor import queue_views as qv
+        from reader.threads_monitor.operator_queue import SOURCE_TELEGRAM, SOURCE_THREADS
+        queue_source = {"th": SOURCE_THREADS, "tg": SOURCE_TELEGRAM}.get(source)
+        queue = self._queue_stats(period, queue_source) if self.operator_queue_enabled(d) else None
+        label = f"{period.label} ({period.start:%d.%m}–{period.end:%d.%m})"
+        market: list[str] = []
+        if source in ("all", "th"):
+            market += (["⚫ Threads"] if source == "all" else []) + self._threads_market(d, period)
+        if source in ("all", "tg"):
+            leads = self.telegram_leads(d, period)
+            market += (["", "🔵 Telegram"] if source == "all" else [])
+            market.append("Telegram-лидов по направлению: в Telegram-поиске нет сценария этого направления "
+                          "(поиск и пересылка Telegram не менялись)" if leads is None
+                          else f"Найдено и переслано Telegram-лидов — {leads}")
+        return qv.format_stats_main(d.title, label, market, queue, self.inbound(period), source=source)
+
+    def _threads_market(self, d: DirectionConfig, period: Period) -> list[str]:
         status = self.source_status(period)
         if status.market_allowed:
             current = summarize(self._repo, d.id, period, min_term_occurrences=self._min_terms_for(d))
@@ -492,9 +518,7 @@ class ThreadsPanelService:
         else:
             market = [f"📡 {status.label}: найденные публикации и релевантные обсуждения не считаются, "
                       "пока публичный поиск не подтверждён"]
-        queue = self._queue_stats(period) if self.operator_queue_enabled(d) else None
-        return qv.format_stats_main(d.title, f"{period.label} ({period.start:%d.%m}–{period.end:%d.%m})",
-                                    market, queue, self.inbound(period))
+        return market
 
     def dictionary_text(self, d: DirectionConfig) -> str:
         from reader.threads_monitor import queue_views as qv

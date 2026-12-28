@@ -78,6 +78,9 @@ INTAKE_BUTTONS = (("w", "🔄"), ("d", "✅"), ("x", "✖"), ("del", "🗑"))
 INTAKE_DONE = {"w": "в работе", "d": "обработана", "x": "отклонена", "del": "удалена"}
 
 
+SOURCE_BUTTONS = ((cb.SOURCE_ALL, "Все источники"), (cb.SOURCE_THREADS, "⚫ Threads"), (cb.SOURCE_TELEGRAM, "🔵 Telegram"))
+
+
 class ThreadsController:
     def __init__(
         self,
@@ -193,6 +196,8 @@ class ThreadsController:
     def _dispatch(self, parsed: cb.ThreadsCallback, d: DirectionConfig, role: str, *, chat_id: int,
                   telegram_user_id: int) -> BotReply:
         uid = telegram_user_id
+        if parsed.kind == "source":
+            return self._view(d, cb.VIEW_STATS_MAIN, parsed.period or "today", uid, role, source=parsed.ref or "all")
         if parsed.kind == "demo":   # обрабатывает ThreadsDemoUI (асинхронно); сюда — только если демо нет
             return BotReply(text="🧪 Демо-режим недоступен.", inline_rows=[[(BACK_BUTTON_LABEL, cb.home(d.id))]])
         if parsed.kind == "home":
@@ -329,7 +334,7 @@ class ThreadsController:
         return BotReply(text=text, inline_rows=rows + [nav] + self._back(d, view_code))
 
     def _view(self, d: DirectionConfig, view_code: str, period_key: str, user_id: int, role: str, *, custom=None,
-              prefix: str | None = None) -> BotReply:
+              prefix: str | None = None, source: str = "all") -> BotReply:
         back = self._back(d, view_code)
         panel = self._panel
         admin = role == ROLE_ADMIN
@@ -350,8 +355,13 @@ class ThreadsController:
                     [(label, cb.view(d.id, code)) for label, code in row if admin or code not in ADMIN_VIEWS]
                     for row in STATS_REPORTS
                 ]
-                rows = rows[:2] + [r for r in reports if r] + rows[2:]
-                return BotReply(text=_with_prefix(prefix, panel.stats_main_text(d, period)), inline_rows=rows)
+                source = source if source in cb.SOURCES else cb.SOURCE_ALL
+                src_period = period_key if period_key in cb.PERIOD_KEYS else cb.PERIOD_VIEWS[view_code]
+                sources = [[(("• " if key == source else "") + label, cb.stats_source(d.id, key, src_period))
+                            for key, label in SOURCE_BUTTONS]]
+                rows = sources + rows[:2] + [r for r in reports if r] + rows[2:]
+                return BotReply(text=_with_prefix(prefix, panel.stats_main_text(d, period, source)),
+                                inline_rows=rows)
             render = {
                 cb.VIEW_TREND: panel.trend_text,
                 cb.VIEW_PRODUCTS: panel.products_text,

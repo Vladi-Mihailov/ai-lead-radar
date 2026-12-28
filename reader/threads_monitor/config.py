@@ -125,6 +125,10 @@ class DirectionConfig:
     # чаще — вес умножает приоритет в планировщике.
     priority_queries: dict[str, tuple[str, ...]] = field(default_factory=dict)
     priority_weight: float = 3.0
+    # Сценарии Telegram-поиска ai-lead-radar (config/scenarios.yaml), лиды
+    # которых относятся к этому направлению — только для фильтра «🔵 Telegram»
+    # в статистике раздела (telegram_leads.py). Пусто — сценария нет.
+    telegram_scenarios: tuple[str, ...] = ()
 
     def all_priority_queries(self) -> list[tuple[str, str]]:
         return [(lang, q) for lang, items in self.priority_queries.items() for q in items]
@@ -212,6 +216,8 @@ class ThreadsMonitorConfig:
     operator_queue: OperatorQueueConfig = field(default_factory=OperatorQueueConfig)
     # Демо-режим раздела в админ-боте (только администраторам, карточки «🧪 ТЕСТ»).
     admin_panel_demo: bool = False
+    # Файл лидов основного Telegram-поиска (app.leads_output_file в config.yaml).
+    telegram_leads_file: Path = Path("data/output/leads.jsonl")
 
     def direction(self, direction_id: str) -> DirectionConfig | None:
         for d in self.directions:
@@ -306,6 +312,7 @@ def _direction(raw: dict, allowed: tuple[int, ...]) -> DirectionConfig:
         budget_share=share,
         search_type=search_type,
         include_product_queries=bool(raw.get("include_product_queries", False)),
+        telegram_scenarios=tuple(str(x).strip() for x in raw.get("telegram_scenarios") or [] if str(x).strip()),
         queries=queries,
         daily_report_enabled=bool(daily.get("enabled", False)),
         daily_report_time=time_str,
@@ -424,6 +431,8 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
         geo_file=Path(raw.get("geo_file") or "config/threads/geo.yaml"),
         admin_panel_enabled=bool((raw.get("admin_panel") or {}).get("enabled", False)),
         admin_panel_demo=bool((raw.get("admin_panel") or {}).get("demo_mode", False)),
+        telegram_leads_file=Path((raw.get("admin_panel") or {}).get("telegram_leads_file")
+                                 or "data/output/leads.jsonl"),
         directions=directions,
         root=root,
         operator_queue=operator_queue,
