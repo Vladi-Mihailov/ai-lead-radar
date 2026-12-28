@@ -519,6 +519,14 @@ async def test_api_client_own_post_ids_requests_only_id(cfg):
 
 # ---------------- ежедневный отчёт ----------------
 
+def _one_text(sent):
+    """Отчёт уходит каждому получателю daily_report один раз, текст одинаковый."""
+    recipients = [r for r, _ in sent]
+    assert recipients and len(recipients) == len(set(recipients)), recipients
+    assert len({t for _, t in sent}) == 1
+    return sent[0][1]
+
+
 def _report_job(runtime, at):
     return ThreadsDailyReportJob(runtime.cfg, runtime.repo, LogNotifier(), clock=lambda: at,
                                  token_store=runtime.tokens, specs=runtime.specs)
@@ -550,7 +558,7 @@ async def test_daily_report_blocked_without_confirmed_access(runtime):
     job = _report_job(runtime, at)
     assert await job.should_run(at)
     await job.run()
-    (_, text), = job._notifier.sent
+    text = _one_text(job._notifier.sent)
     assert "⛔ нет доступа" in text and "Всего запросов" not in text
     assert texts.NOTHING_FOUND not in text
 
@@ -561,7 +569,7 @@ async def test_daily_report_nothing_found_only_after_successful_checks(runtime):
     job = _report_job(runtime, at)
     assert await job.should_run(at)
     await job.run()
-    (_, text), = job._notifier.sent
+    text = _one_text(job._notifier.sent)
     assert "🟢 публичный поиск подтверждён" in text
     assert "Всего запросов — 0" in text and texts.NOTHING_FOUND in text
 
@@ -572,7 +580,7 @@ async def test_daily_report_gap_is_not_zero_demand(runtime):
     job = _report_job(runtime, at)
     assert await job.should_run(at)
     await job.run()
-    (_, text), = job._notifier.sent
+    text = _one_text(job._notifier.sent)
     assert texts.NO_CHECKS in text and texts.NOTHING_FOUND not in text
     assert "Всего запросов" not in text
 
@@ -585,7 +593,7 @@ async def test_daily_report_once_per_day_across_restart(runtime):
     await job.run()
     again = _report_job(runtime, at + timedelta(hours=2))   # «перезапуск» — новый объект задачи
     assert not await again.should_run(at + timedelta(hours=2))
-    assert len(job._notifier.sent) == 1
+    _one_text(job._notifier.sent)  # по одному сообщению каждому получателю
 
 
 def test_blocked_text_has_no_market_numbers():
