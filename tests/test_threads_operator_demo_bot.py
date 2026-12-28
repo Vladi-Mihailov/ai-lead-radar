@@ -331,6 +331,11 @@ def test_script_refuses_production_token(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         module._token()
     assert "INVITER_ADMIN_BOT_TOKEN" in str(exc.value) and "111:SAME" not in str(exc.value)
+    monkeypatch.delenv("INVITER_ADMIN_BOT_TOKEN")
+    monkeypatch.setenv("TURKEYBOT_TOKEN", "111:SAME")  # имя без суффикса _BOT_TOKEN
+    with pytest.raises(SystemExit) as exc:
+        module._token()
+    assert "TURKEYBOT_TOKEN" in str(exc.value)
     monkeypatch.delenv("THREADS_DEMO_BOT_TOKEN")
     with pytest.raises(SystemExit) as exc:
         module._token()

@@ -6,8 +6,8 @@
     python scripts/threads_operator_demo_bot.py --operator 123456789:Тест:admin   # добавить участника
 
 Токен — THREADS_DEMO_BOT_TOKEN в .env (бота создаёт владелец у @BotFather).
-Скрипт откажется работать с токеном, совпадающим с любым другим *_BOT_TOKEN
-из окружения (production-ботами), и не печатает токен.
+Скрипт откажется работать с токеном, совпадающим с любой другой переменной
+окружения с TOKEN в имени (production-боты), и не печатает токен.
 
 Участники — из config/threads_directions.yaml (operator_queue.operators):
 каждый должен один раз открыть бота и нажать /start — иначе Telegram не даёт
@@ -54,8 +54,10 @@ def _token() -> str:
             f"{TOKEN_VAR} не задан. Создайте отдельного тестового бота у @BotFather и запишите токен в .env "
             f"строкой {TOKEN_VAR}=… (не присылайте токен в чат)."
         )
+    # Любая переменная с TOKEN в имени: у штрафботов это GESHTRAFBOT_TOKEN,
+    # TURKEYBOT_TOKEN — без суффикса _BOT_TOKEN.
     for name, value in os.environ.items():
-        if name != TOKEN_VAR and name.endswith("_BOT_TOKEN") and value.strip() == token:
+        if name != TOKEN_VAR and "TOKEN" in name.upper() and value.strip() == token:
             raise SystemExit(f"{TOKEN_VAR} совпадает с {name}: демо запускается только в отдельном тестовом боте.")
     return token
 
