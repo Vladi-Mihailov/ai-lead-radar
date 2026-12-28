@@ -77,6 +77,69 @@ def strip_ending(token: str) -> str:
     return token
 
 
+# Грузинские падежные окончания и послелоги в названии препарата
+# (ოზემპიკისთვის, კეპრას, საქსენდით): снимаются перед поиском формы.
+_KA_PRODUCT_SUFFIXES = (
+    "ებისთვის", "ისთვის", "სთვის", "ებით", "ებში", "ების", "ებს", "ით", "ის", "ში", "ზე", "ად", "მა", "ს", "ო",
+)
+_KA_VOWELS = "აეიოუ"
+
+
+def _is_georgian_word(token: str) -> bool:
+    return bool(token) and all(0x10A0 <= ord(ch) <= 0x10FF for ch in token)
+
+
+def ka_product_bases(token: str) -> list[str]:
+    if not _is_georgian_word(token):
+        return []
+    return [
+        token[: -len(sfx)] for sfx in _KA_PRODUCT_SUFFIXES
+        if token.endswith(sfx) and len(token) - len(sfx) >= 3
+    ]
+
+
+# Ключ термина, общий для алфавитов и падежей: «Трулисити», «трулисити»,
+# «Trulicity», «ტრულისითი» и «трулисити» в другом падеже дают один ключ,
+# поэтому независимые упоминания нового названия складываются. Ключ —
+# только для группировки кандидатов, не для сопоставления с препаратами.
+_PHONETIC_CYR = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z", "и": "i",
+    "й": "i", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s",
+    "т": "t", "у": "u", "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "",
+    "ы": "i", "ь": "", "э": "e", "ю": "iu", "я": "ia", "і": "i",
+}
+_PHONETIC_KA = {
+    "ა": "a", "ბ": "b", "გ": "g", "დ": "d", "ე": "e", "ვ": "v", "ზ": "z", "თ": "t", "ი": "i",
+    "კ": "k", "ლ": "l", "მ": "m", "ნ": "n", "ო": "o", "პ": "p", "ჟ": "zh", "რ": "r", "ს": "s",
+    "ტ": "t", "უ": "u", "ფ": "p", "ქ": "k", "ღ": "gh", "ყ": "k", "შ": "sh", "ჩ": "ch", "ც": "ts",
+    "ძ": "dz", "წ": "ts", "ჭ": "ch", "ხ": "kh", "ჯ": "j", "ჰ": "h",
+}
+
+
+_KEY_ENDINGS = ("ami", "akh", "om", "ov", "ei", "oi", "iu", "ia", "s", "a", "e", "i", "o", "u")
+
+
+def term_key(token: str) -> str:
+    """Фонетическая основа кандидата в новые названия (см. выше)."""
+    value = token.casefold()
+    for base in ka_product_bases(value)[:1]:
+        value = base
+    value = "".join(_PHONETIC_CYR.get(ch, _PHONETIC_KA.get(ch, ch)) for ch in value)
+    value = re.sub(r"c(?=[eiy])", "s", value)
+    for old, new in (("ph", "f"), ("ck", "k"), ("q", "k"), ("c", "k"), ("x", "ks"), ("w", "v"),
+                     ("y", "i"), ("dzh", "j"), ("zh", "j"), ("ou", "u")):
+        value = value.replace(old, new)
+    value = re.sub(r"[^a-z]", "", value)
+    value = re.sub(r"(.)\1+", r"\1", value)
+    for ending in _KEY_ENDINGS:
+        if value.endswith(ending) and len(value) - len(ending) >= 4:
+            value = value[: -len(ending)]
+            break
+    while len(value) > 4 and value[-1] in "aeiou":
+        value = value[:-1]
+    return value
+
+
 @dataclass(frozen=True)
 class Product:
     canonical: str
@@ -88,6 +151,7 @@ class Product:
     forms: frozenset[str]           # все точные формы (нормализованные)
     stems: tuple[str, ...]
     declensions: tuple[str, ...]    # только сгенерированные падежи (для отчёта)
+    slug: str | None = None         # латинский идентификатор для выгрузок и проверок
 
 
 @dataclass(frozen=True)
@@ -97,6 +161,19 @@ class IntentPattern:
     regex: re.Pattern
     not_question: bool = False
     only_question: bool = False
+
+
+@dataclass(frozen=True)
+class ExclusionPattern:
+    """Признак того, что публикация с намерением спроса всё же не спрос:
+    resolved — запрос закрыт («уже купила», «found it, no longer looking»);
+    wrong_object — нужен не препарат, а аксессуар к нему («термочехол для
+    Оземпика»); с product_slot — только если сразу после шаблона (или в
+    группе obj) стоит препарат из словаря."""
+    reason: str
+    regex: re.Pattern
+    not_question: bool = True
+    product_slot: bool = False
 
 
 @dataclass
@@ -113,6 +190,8 @@ class Lexicon:
     unknown_min_length: int = 4
     slot_words: frozenset[str] = frozenset()
     stopwords: frozenset[str] = frozenset()
+    exclusions: list[ExclusionPattern] = field(default_factory=list)
+    topic_locative: list[re.Pattern] = field(default_factory=list)
     _form_index: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -132,6 +211,18 @@ class Lexicon:
         for product in self.products:
             for stem in product.stems:
                 if token.startswith(stem) and len(token) - len(stem) <= 3:
+                    return product.canonical
+        for base in ka_product_bases(token):
+            hit = self._form_index.get(base)
+            if hit:
+                return hit
+            # Основа на гласную теряет её перед окончанием: კეპრა → კეპრით.
+            for vowel in _KA_VOWELS:
+                hit = self._form_index.get(base + vowel)
+                if hit:
+                    return hit
+            for product in self.products:
+                if any(base == stem or (base.startswith(stem) and len(base) - len(stem) <= 1) for stem in product.stems):
                     return product.canonical
         if len(token) < 6 or token in self.stopwords:
             return None
@@ -164,6 +255,10 @@ class Lexicon:
                 return product
         return None
 
+    def slug(self, canonical: str) -> str:
+        product = self.product(canonical)
+        return (product.slug if product and product.slug else canonical)
+
 
 def _norm_list(values) -> list[str]:
     return [normalize_text(str(v)) for v in (values or []) if str(v).strip()]
@@ -189,6 +284,9 @@ def _build_product(entry: dict) -> Product:
     forms.update(_norm_list(entry.get("variants")))
     forms.update(_norm_list(entry.get("typos")))
     stems = tuple(s for s in _norm_list(entry.get("stems")) if len(s) >= 5)
+    slug = str(entry.get("slug") or "").strip() or None
+    if slug is not None and not re.fullmatch(r"[a-z0-9_]{2,40}", slug):
+        raise LexiconError(f"{canonical}: slug {slug!r} — только a-z, 0-9, _")
     return Product(
         canonical=canonical,
         language=str(entry.get("language") or "ru"),
@@ -199,7 +297,35 @@ def _build_product(entry: dict) -> Product:
         forms=frozenset(f for f in forms if f),
         stems=stems,
         declensions=tuple(declensions),
+        slug=slug,
     )
+
+
+def _compile(path: Path, where: str, pattern: object) -> re.Pattern:
+    try:
+        return re.compile(str(pattern))
+    except re.error as exc:
+        raise LexiconError(f"{path}: плохой шаблон в {where}: {pattern!r} ({exc})") from exc
+
+
+EXCLUSION_REASONS = ("resolved", "wrong_object")
+
+
+def _load_exclusions(path: Path, raw: dict) -> list[ExclusionPattern]:
+    out: list[ExclusionPattern] = []
+    for reason, items in (raw or {}).items():
+        if reason not in EXCLUSION_REASONS:
+            raise LexiconError(f"{path}: неизвестная причина исключения {reason!r}")
+        for item in items or []:
+            if not isinstance(item, dict) or "p" not in item:
+                raise LexiconError(f"{path}: исключение {reason} без шаблона p: {item!r}")
+            out.append(ExclusionPattern(
+                reason=reason,
+                regex=_compile(path, f"exclusions.{reason}", item["p"]),
+                not_question=bool(item.get("not_question", True)),
+                product_slot=bool(item.get("product_slot", False)),
+            ))
+    return out
 
 
 def load_lexicon(path: Path | str) -> Lexicon:
@@ -212,6 +338,9 @@ def load_lexicon(path: Path | str) -> Lexicon:
     names = [p.canonical for p in products]
     if len(names) != len(set(names)):
         raise LexiconError(f"{path}: повторяющиеся canonical")
+    slugs = [p.slug for p in products if p.slug]
+    if len(slugs) != len(set(slugs)):
+        raise LexiconError(f"{path}: повторяющиеся slug")
 
     intents: list[IntentPattern] = []
     for category, patterns in (raw.get("intents") or {}).items():
@@ -250,4 +379,6 @@ def load_lexicon(path: Path | str) -> Lexicon:
         unknown_min_length=int(unknown.get("min_length", 4)),
         slot_words=frozenset(_norm_list(unknown.get("slot_words"))),
         stopwords=frozenset(_norm_list(unknown.get("stopwords"))),
+        exclusions=_load_exclusions(path, raw.get("exclusions") or {}),
+        topic_locative=[_compile(path, "topic_locative", p) for p in raw.get("topic_locative") or []],
     )

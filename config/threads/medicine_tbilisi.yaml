@@ -26,6 +26,7 @@ direction: medicine_tbilisi
 # ---------------------------------------------------------------------------
 products:
   - canonical: Тирзетта
+    slug: tirzetta
     language: ru
     substance: null
     substance_status: unconfirmed
@@ -36,6 +37,7 @@ products:
     stems: [тирзетт, тирзет, tirzett, tirzet, ტირზეტ]
 
   - canonical: Седжаро
+    slug: sedzharo
     language: ru
     substance: null
     substance_status: unconfirmed
@@ -46,6 +48,7 @@ products:
     stems: [седжар, сежар, sedzhar, sedjar, sejar, სეჯარ]
 
   - canonical: Мунджаро
+    slug: mounjaro
     language: ru
     substance: тирзепатид
     substance_status: confirmed
@@ -56,6 +59,7 @@ products:
     stems: [мунджар, монджар, маунджар, mounjar, munjar, მონჯარ, მაუნჯარ]
 
   - canonical: Тирзепатид
+    slug: tirzepatide
     language: ru
     substance: тирзепатид
     substance_status: confirmed
@@ -66,6 +70,7 @@ products:
     stems: [тирзепатид, тирзепат, tirzepatid, ტირზეპატიდ]
 
   - canonical: Оземпик
+    slug: ozempic
     language: ru
     substance: семаглутид
     substance_status: confirmed
@@ -76,6 +81,7 @@ products:
     stems: [оземпик, аземпик, ozempic, ozempik, ოზემპიკ]
 
   - canonical: Семавик
+    slug: semavik
     language: ru
     substance: null
     substance_status: unconfirmed
@@ -86,6 +92,7 @@ products:
     stems: [семавик, semavik, semavic, სემავიკ]
 
   - canonical: Квинсента
+    slug: kvinsenta
     language: ru
     substance: null
     substance_status: unconfirmed
@@ -96,6 +103,7 @@ products:
     stems: [квинсент, kvinsent, quinsent, კვინსენტ]
 
   - canonical: Семаглутид
+    slug: semaglutide
     language: ru
     substance: семаглутид
     substance_status: confirmed
@@ -106,6 +114,7 @@ products:
     stems: [семаглутид, семаглют, semaglutid, სემაგლუტიდ]
 
   - canonical: Вегови
+    slug: wegovy
     language: ru
     substance: семаглутид
     substance_status: confirmed
@@ -114,6 +123,30 @@ products:
     variants: [wegovy, vegovy, wegovi, vegovi, ვეგოვი]
     typos: [веговы, вегова, вэгови, виговы]
     stems: [вегов, wegov, vegov, ვეგოვ]
+
+  # 28.12: добавлены по регрессионному набору владельца. Действующее
+  # вещество не указано — заполняется только по инструкции/реестру.
+  - canonical: Саксенда
+    slug: saxenda
+    language: ru
+    substance: null
+    substance_status: unconfirmed
+    trade_names: [Саксенда, Saxenda]
+    declension: fem_a
+    variants: [saxenda, saksenda, саксэнда, საქსენდა, საქსენდა]
+    typos: [саксена, сакценда, саксенто, saxsenda, saxendа]
+    stems: [саксенд, саксэнд, saxend, saksend, საქსენდ]
+
+  - canonical: Кеппра
+    slug: keppra
+    language: ru
+    substance: null
+    substance_status: unconfirmed
+    trade_names: [Кеппра, Keppra]
+    declension: fem_a
+    variants: [keppra, kepra, кепра, კეპრა, კეპპრა]
+    typos: [кепру, кепры, кепрой, кеппро, keprra, keppa]
+    stems: [кеппр, keppr, კეპრა]
 
 # ---------------------------------------------------------------------------
 # Тематическая лексика: без препарата из справочника публикация может быть
@@ -162,6 +195,15 @@ topic_stems:
   - ანტიბიოტიკ
   - ნემს
   - ამპულ
+
+# «Аптека как ориентир» — не тема публикации: «квартира рядом с аптекой»,
+# «cafe near the pharmacy», «აფთიაქთან» (у аптеки). Эти куски вырезаются
+# перед проверкой тематики (регулярные выражения).
+topic_locative:
+  - '\b(?:рядом\s+с|возле|около|напротив|недалеко\s+от|неподалеку\s+от)\s+(?:\w+\s+)?аптек\w*'
+  - '\b(?:near|next\s+to|opposite|across\s+from|close\s+to|beside|behind)\s+(?:the\s+|a\s+|that\s+)?(?:\w+\s+)?(?:pharmacy|pharmacies|drugstore)\b'
+  - 'აფთიაქთან'
+  - 'აფთიაქის\s+(?:გვერდით|მახლობლად|ახლოს|წინ|უკან|მოპირდაპირედ)'
 
 # Минус-слова: совпадение (подстрока с начала слова) → IRRELEVANT, публикация
 # не попадает ни в какую статистику спроса.
@@ -220,7 +262,8 @@ intents:
     - {w: 2, p: '\bкак\s+(?:\w+\s+)?(?:купить|приобрести)'}
     - {w: 1, p: '\bкупить\b[^.!]*\?'}
     - {w: 3, p: '\bwhere\b[^.!?]{0,40}?\b(?:buy|purchase)\b'}
-    - {w: 3, p: '(?:want|need|looking|trying|hoping)\s+to\s+(?:buy|purchase)\b'}
+    - {w: 3, p: '(?:want|need|looking|trying|hoping|planning|going|wanting)\s+to\s+(?:buy|purchase)\b'}
+    - {w: 3, p: '\b(?:i''d|i\s+would|we''d|we\s+would)\s+(?:like|love)\s+to\s+(?:buy|purchase|order)\b'}
     - {w: 3, p: '\bwho\s+(?:sells|is\s+selling)\b'}
     - {w: 3, p: '\b(?:anyone|anybody|someone)\s+(?:\w+\s+)?(?:selling|sells|sell)\b'}
     - {w: 2, p: '\bhow\s+(?:can|do|could)\s+(?:i|we)\s+(?:buy|get|purchase)\b'}
@@ -260,7 +303,15 @@ intents:
     - {w: 2, p: '\bгде\s+(?:\w+\s+)?(?:взять|достать)\b'}
     - {w: 2, p: '\bв\s+наличии\b[^.!]*\?'}
     - {w: 3, p: '\bdoes\s+(?:any|anyone|a|the)\s+(?:\w+\s+){0,3}?(?:have|sell|stock|carry)\b'}
-    - {w: 3, p: '\b(?:which|what)\s+pharmac(?:y|ies)\b'}
+    - {w: 3, p: '\b(?:which|what)\s+(?:\w+\s+){0,2}?pharmac(?:y|ies)\b'}
+    - {w: 3, p: '\bno\s+luck\s+(?:finding|getting|locating|with)\b'}
+    - {w: 3, p: '\b(?:has|have)\s+(?:anyone|anybody)\s+(?:\w+\s+)?(?:seen|spotted|found)\b'}
+    - {w: 3, p: '\bany\s+pharmac(?:y|ies)\b[^.!]*\?'}
+    - {w: 2, p: '\b(?:seeking|searching\s+for)\b'}
+    # голый вопрос «где?» рядом с препаратом («tbilisi ozempic where??»)
+    - {w: 2, p: '\b(?:где|where)\b[^.!]*\?'}
+    - {w: 2, p: 'სად\b[^.!]*\?'}
+    - {w: 2, p: '\b(?:stocks?|carr(?:y|ies))\b[^.!]*\?'}
     - {w: 3, p: '\bwhere\b[^.!?]{0,40}?\bfind\b'}
     - {w: 3, p: '\bis\s+there\s+(?:any|a)\s+(?:\w+\s+)?(?:pharmacy|place|store|shop|drugstore)\b'}
     - {w: 3, p: '\bwhere\b[^.!?]{0,40}?\bget\b'}
@@ -268,7 +319,6 @@ intents:
     - {w: 3, p: '\bknow\s+(?:a|any|of\s+a)\s+(?:\w+\s+)?(?:place|pharmacy|shop|store|drugstore)\b'}
     - {w: 3, p: '\b(?:every|all|each|any)\s+(?:the\s+)?pharmac\w*\b[^.!?]{0,30}\b(?:out|none|nothing|empty|sold\s+out|no\s+stock)\b'}
     - {w: 3, p: '\b(?:is|it''s|its)\s+(?:\w+\s+)?sold\s+(?:in|here|anywhere)\b'}
-    - {w: 2, p: '\b(?:price|prices)\b[^.!]*\?', only_question: true}
     - {w: 2, p: '\bsold\s+out\b'}
     - {w: 2, p: '\bin\s+stock\b[^.!]*\?'}
     - {w: 3, p: '\b(?:can''t|cannot|couldn''t|cant|can\s+not|unable\s+to)\s+find\b'}
@@ -312,7 +362,11 @@ intents:
     - {w: 3, p: '\b(?:bring|send|ship|deliver|pick\s+up)\s+(?:\w+\s+){0,3}?(?:medicine|meds|medication|drugs|pills|insulin)'}
     - {w: 3, p: '\b(?:delivery|shipping)\s+(?:of\s+)?(?:medicine|meds|medication|drugs)'}
     - {w: 3, p: '\bwho\s+(?:delivers|ships|brings|can\s+bring|could\s+bring)\b'}
-    - {w: 3, p: '\b(?:can|could|would)\s+(?:someone|anyone|somebody|anybody)\s+(?:\w+\s+)?(?:bring|send|pick\s+up|carry|grab)\b'}
+    - {w: 3, p: '\b(?:can|could|would)\s+(?:someone|anyone|somebody|anybody)\s+(?:\w+\s+)?(?:bring|send|pick\s+up|carry|grab|deliver)\b'}
+    - {w: 3, p: '\bwho\s+(?:offers|provides|does|can\s+do|could\s+do)\s+(?:\w+\s+)?deliver(?:y|ies)?\b'}
+    - {w: 3, p: '\b(?:need|want|get|have)\s+(?:\w+\s+){0,3}?delivered\b'}
+    - {w: 3, p: '\b(?:нужна|нужен|нужно|ищу|ищем|требуется|интересует)\s+(?:\w+\s+){0,2}?доставк\w*'}
+    - {w: 3, p: '(?:მოტანა|მოტანას|მიტანა|მიტანას|მომიტანს|მომიტანოს|მოიტანს|მიმიტანს)', only_question: true}
     - {w: 3, p: '\b(?:someone|somebody|anyone)\s+(?:\w+\s+)?to\s+(?:bring|send|carry|deliver)\b'}
     - {w: 2, p: '\bfrom\s+(?:russia|moscow)\s+to\b'}
     - {w: 2, p: '\border\s+(?:\w+\s+){0,3}?from\s+(?:russia|moscow|europe)'}
@@ -334,7 +388,8 @@ intents:
     - {w: 3, p: '\bwhere\b[^.!?]{0,30}?\bcheap(?:er|est)?\b'}
     - {w: 3, p: '\bhow\s+much\s+(?:is|are|does|do|for|would|will)\b'}
     - {w: 2, p: '\bprice\s+(?:of|for)\b', only_question: true}
-    - {w: 3, p: '\bwhat(?:''s|\s+is)\s+the\s+(?:price|cost)\b'}
+    - {w: 2, p: '\b(?:price|prices)\b[^.!]*\?', only_question: true}
+    - {w: 3, p: '\bwhat(?:''s|\s+is|\s+are)\s+(?:the\s+)?(?:\w+\s+)?(?:price|cost)s?\b'}
     - {w: 2, p: '\bcost\s+of\b', only_question: true}
     - {w: 3, p: '(?:რა|რამდენი?)\s+(?:\w+\s+)?ღირს'}
     - {w: 2, p: '(?:რა\s+)?ფასი\b', only_question: true}
@@ -361,6 +416,15 @@ intents:
     - {w: 2, p: '\bпродается\b(?![^.!]*\?)', not_question: true}
     - {w: 3, p: '\bцена\s+(?:в\s+)?(?:лс|личке|директ|личных)'}
     - {w: 2, p: '\b(?:ватсап|вотсап|whatsapp|viber|вайбер)\b', not_question: true}
+    - {w: 3, p: '\bу\s+нас\s+(?:\w+\s+)?(?:есть|в\s+наличии|можно\s+(?:купить|заказать))'}
+    - {w: 2, p: '\bкому\s+(?:\w+\s+)?(?:нужно|надо|нужен|нужна|интересно)\b'}
+    - {w: 3, p: '\bwe(?:''ve|\s+have)\s+got\b'}
+    - {w: 3, p: '\bi\s+(?:can|could|will|''ll)\s+(?:bring|deliver|carry|ship)\b'}
+    - {w: 3, p: '\bi''ll\s+(?:bring|deliver|carry|ship)\b'}
+    - {w: 2, p: '\b(?:anyone|anybody)\s+interested\b'}
+    - {w: 3, p: 'შემიძლია\s+(?:\w+\s+){0,2}?(?:ჩამოგიტანოთ|ჩამოგიტანო|მოგიტანოთ|მოგიტანო|ჩამოვიტანო|მოვიტანო|გამოგიგზავნოთ)'}
+    - {w: 2, p: 'ვის\s+(?:\w+\s+)?(?:გინდათ|სჭირდება|უნდა)'}
+    - {w: 2, p: 'გვაქვს', not_question: true}
     - {w: 3, p: '\bfor\s+sale\b'}
     - {w: 3, p: '\bprices?\s+(?:in\s+)?(?:dm|pm|inbox)\b'}
     - {w: 3, p: '\bcall\s+(?:me|us|now)\b'}
@@ -407,6 +471,8 @@ intents:
     - {w: 3, p: '\b(?:has|have)\s+(?:anyone|anybody)\s+(?:\w+\s+)?(?:tried|used|taken|switched)\b'}
     - {w: 1, p: '\bрецепт\w*'}
     - {w: 1, p: '\bэффективн\w*'}
+    - {w: 3, p: '\bdifference\s+between\b'}
+    - {w: 3, p: 'განსხვავებ\w*'}
     - {w: 3, p: '\bside\s+effects?\b'}
     - {w: 3, p: '\b(?:dose|dosage|dosing)\b'}
     - {w: 3, p: '\bhow\s+(?:to|do\s+you|should\s+i)\s+(?:inject|take|store|start|stop|switch)\b'}
@@ -479,6 +545,45 @@ intents:
     - {w: 2, p: '\b(?:выросл[аи]|подорожал\w*|подешевел\w*|дефицит\w*)\b(?![^.!]*\?)'}
     - {w: 2, p: '\b(?:prices?\s+(?:rose|increased|went\s+up)|shortage)\b'}
     - {w: 3, p: '(?:სიახლე|ახალი\s+ამბ\w*|დაარეგისტრირ\w*|დარეგისტრირ\w*|დაამტკიცა|სამინისტრო\w*|კვლევა\w*)'}
+
+# ---------------------------------------------------------------------------
+# Исключения: публикация с признаками запроса, которая всё же не спрос.
+# Проверяются только когда правила уже нашли намерение спроса.
+#   resolved     — запрос закрыт автором (вне основной статистики);
+#   wrong_object — нужен аксессуар/расходник, а не сам препарат.
+# not_question (по умолчанию true) — шаблон не действует внутри вопроса:
+# «кто-нибудь нашёл?» — не закрытие. product_slot — сразу после шаблона
+# (или в группе obj) должен стоять препарат из словаря.
+# ---------------------------------------------------------------------------
+exclusions:
+  resolved:
+    - {p: '\bвопрос\s+(?:закрыт|снят|решен)\w*'}
+    - {p: '\b(?:уже\s+)?не\s*актуальн\w*'}
+    - {p: '\bуже\s+(?:купил\w*|нашл[аи]|нашел|достал\w*|заказал\w*|взял[аи]?)\b'}
+    - {p: '\b(?:нашл[аи]|нашел|купил[аи]?|достал[аи]?)\s*[,!.]?\s*(?:всем\s+)?спасибо'}
+    - {p: '\b(?:upd|апд|обновлени\w*)\b[^.!?]{0,30}?\b(?:купил\w*|нашл\w*|нашел|закрыт\w*|неактуальн\w*)'}
+    - {p: '\bno\s+longer\s+(?:looking|needed|need\w*|searching)'}
+    - {p: '\b(?:not\s+needed|don''t\s+need\s+it|dont\s+need\s+it)\s+any\s*more\b'}
+    - {p: '\balready\s+(?:bought|found|got)\s+(?:it|them|one)\b'}
+    - {p: '\b(?:edit|update|upd)\b\W{0,4}(?:found|bought|got|sorted|resolved)\b'}
+    - {p: '\b(?:found|bought|got)\s+(?:it|them|one)\b\s*[,!.—–-]?\s*(?:thanks|thank\s+you|no\s+longer)'}
+    - {p: '\b(?:resolved|sorted)\s*[,!.]?\s*(?:thanks|thank\s+you)'}
+    - {p: 'უკვე\s+(?:ვიყიდე|ვიპოვე|ვიშოვე|ვიყიდეთ|ვიპოვეთ|ვიშოვეთ)'}
+    - {p: 'აღარ\s+(?:მჭირდება|გვჭირდება|ვეძებ\w*|არის\s+საჭირო|არის\s+აქტუალური)'}
+    - {p: '(?:საკითხი|კითხვა)\s+(?:დახურულია|მოგვარდა|გადაწყდა)'}
+    - {p: '(?:ვიპოვე|ვიყიდე|ვიშოვე)\s*[,!.]?\s*მადლობა'}
+  wrong_object:
+    # аксессуар «для <препарат>» / «for <препарат>» / «<препарат>-ისთვის»
+    - {p: '\b(?:термо)?(?:чехол|чехл[аыуе]|чехлом|сумк[аиуеой]|сумочк[аиуеой]|термосумк[аиуеой]|контейнер\w*|кейс\w*|пенал\w*|холодильник\w*|охладител\w*|хладоэлемент\w*|игл[аыу]|иглы|иголк[аиу]|органайзер\w*|футляр\w*)\s+(?:\w+\s+){0,3}?для\b', product_slot: true}
+    - {p: '\b(?:pouch|cooler|case|bag|cover|holder|sleeve|needles?|container|fridge|organizer|ice\s+pack)\b(?:\s+\w+){0,4}?\s+for\b', product_slot: true}
+    - {p: '(?P<obj>\w+?)სთვის\s+(?:\w+\s+){0,2}?(?:ჩანთ\w*|ქეის\w*|შალით\w*|ნემს\w*|კონტეინერ\w*|მაცივარ\w*|ჩასადებ\w*)', product_slot: true}
+    - {p: '(?:ჩანთ\w*|ქეის\w*|შალით\w*|ნემს\w*|კონტეინერ\w*|მაცივარ\w*|ჩასადებ\w*)\s+(?:\w+\s+){0,2}?(?P<obj>\w+?)სთვის', product_slot: true}
+    # «препарат уже есть» — нужен не он
+    - {p: '\b(?:препарат|лекарство|лекарства|сам\s+препарат)\s+(?:у\s+меня\s+)?(?:уже\s+)?(?:есть|имеется)\b'}
+    - {p: '\bуже\s+есть\s+(?:сам\s+)?(?:препарат|лекарство)'}
+    - {p: '\balready\s+(?:have|got)\s+(?:the\s+|my\s+)?(?:medication|medicine|meds|pens?|drug)\b'}
+    - {p: '(?:წამალი|პრეპარატი)\s+(?:უკვე\s+)?მაქვს'}
+    - {p: 'უკვე\s+მაქვს\s+(?:წამალი|პრეპარატი)'}
 
 # Классы спроса (входят в «Всего запросов») и их demand_type. Порядок —
 # приоритет при равенстве баллов.

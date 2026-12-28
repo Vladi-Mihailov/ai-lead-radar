@@ -26,6 +26,9 @@ from reader.threads_monitor.normalize import (
     detect_language,
     is_question,
     normalize_text,
+    sentence_is_question,
+    sentence_spans,
+    strip_quotes,
     tokenize,
 )
 
@@ -75,6 +78,9 @@ class ClassificationResult:
     counted: bool = False             # входит в основную статистику спроса
     unknown_terms: tuple[str, ...] = ()
     ai_cost_usd: float = 0.0
+    # Почему публикация с признаками спроса исключена правилами:
+    # resolved | wrong_object | negative_keyword (код, без текста).
+    reason: str | None = None
     scores: dict = field(default_factory=dict, compare=False)
 
     @property
@@ -125,16 +131,36 @@ class DemandClassifier:
 
     # ---------------- этап 1 ----------------
 
-    def _intent_scores(self, norm: str, question: bool) -> dict[str, int]:
+    def _intent_scores(self, norm: str, spans: list[tuple[int, int, bool]]) -> dict[str, int]:
+        """Баллы намерений. not_question/only_question проверяются по
+        предложению, в котором найден шаблон, а не по всей публикации."""
         scores: dict[str, int] = {}
         for pattern in self._lex.intents:
-            if pattern.not_question and question:
-                continue
-            if pattern.only_question and not question:
-                continue
-            if pattern.regex.search(norm):
+            for match in pattern.regex.finditer(norm):
+                if pattern.not_question or pattern.only_question:
+                    in_question = sentence_is_question(spans, match.start())
+                    if pattern.not_question and in_question:
+                        continue
+                    if pattern.only_question and not in_question:
+                        continue
                 scores[pattern.category] = scores.get(pattern.category, 0) + pattern.weight
+                break
         return scores
+
+    def _exclusion(self, norm: str, spans: list[tuple[int, int, bool]]) -> str | None:
+        for ex in self._lex.exclusions:
+            for match in ex.regex.finditer(norm):
+                if ex.not_question and sentence_is_question(spans, match.start()):
+                    continue
+                if ex.product_slot and not self._slot_has_product(norm, match):
+                    continue
+                return ex.reason
+        return None
+
+    def _slot_has_product(self, norm: str, match: re.Match) -> bool:
+        obj = match.groupdict().get("obj")
+        candidates = [obj] if obj else tokenize(norm[match.end():])[:2]
+        return any(c and self._lex.match_token(c) for c in candidates)
 
     def _products(self, tokens: list[str]) -> list[str]:
         found: list[str] = []
@@ -170,7 +196,9 @@ class DemandClassifier:
         здоровья и имя после «меня зовут…» кандидатами не бывают."""
         geo_skip = set(geo_skip) | sensitive_words(text)
         capitalized = _mid_sentence_capitalized(text)
-        script_cyr = sum(1 for t in norm_tokens if re.search(r"[а-я]", t))
+        # Латинское слово в кириллическом или грузинском тексте — признак
+        # торгового названия («რომელ აფთიაქშია Saxenda?»).
+        script_cyr = sum(1 for t in norm_tokens if re.search(r"[а-я\u10a0-\u10ff]", t))
         out: list[str] = []
         if not has_known:
             for token in norm_tokens:
@@ -198,6 +226,13 @@ class DemandClassifier:
                 break
         return out[:3]
 
+    def _topic(self, norm: str) -> bool:
+        """Тематика без «аптеки как ориентира» («квартира рядом с аптекой»,
+        «cafe near the pharmacy», «აფთიაქთან»)."""
+        for pattern in self._lex.topic_locative:
+            norm = pattern.sub(" ", norm)
+        return any(self._lex.is_topic_token(t) for t in tokenize(norm))
+
     def classify_rules(self, text: str) -> ClassificationResult:
         norm = normalize_text(text)
         tokens = tokenize(norm)
@@ -205,10 +240,13 @@ class DemandClassifier:
         geo: GeoResult = self._geo.classify(norm, normalized=True)
         question = is_question(norm, self._lex.question_markers)
         products = self._products(tokens)
-        topic = any(self._lex.is_topic_token(t) for t in tokens)
-        scores = self._intent_scores(norm, question)
+        # Намерения — по тексту без цитат и по предложениям.
+        norm_i = strip_quotes(norm)
+        spans = sentence_spans(norm_i, self._lex.question_markers)
+        topic = self._topic(norm_i)
+        scores = self._intent_scores(norm_i, spans)
 
-        def result(category: str, relevance: int, confidence: int, *, demand_type=None, unknown=()) -> ClassificationResult:
+        def result(category: str, relevance: int, confidence: int, *, demand_type=None, unknown=(), reason=None) -> ClassificationResult:
             counted = bool(
                 demand_type is not None and geo.geo in self._count_geo and relevance >= self._threshold
             )
@@ -217,11 +255,11 @@ class DemandClassifier:
                 city=geo.city, geo_confidence=geo.confidence, products=tuple(products),
                 language=language, demand_type=demand_type, geo=geo.geo, stage="rules",
                 confidence=max(0, min(100, confidence)), counted=counted,
-                unknown_terms=tuple(unknown), scores=dict(scores),
+                unknown_terms=tuple(unknown), reason=reason, scores=dict(scores),
             )
 
         if any(p.search(norm) for p in self._negative):
-            return result(IRRELEVANT, 0, 90)
+            return result(IRRELEVANT, 0, 90, reason="negative_keyword")
 
         demand_order = list(self._lex.demand_categories)
         demand_any = max((scores.get(c, 0) for c in demand_order), default=0)
@@ -248,6 +286,11 @@ class DemandClassifier:
             value = scores.get(category, 0)
             if value > demand_score:
                 demand_best, demand_score = category, value
+        # Явная просьба доставить сильнее общих «нужна / есть у кого»:
+        # в «Нужна доставка X в Тбилиси. Есть у кого такая услуга?» спрашивают
+        # про доставку, а не про наличие в аптеках.
+        if demand_best == "AVAILABILITY_REQUEST" and scores.get("DELIVERY_REQUEST", 0) >= 3:
+            demand_best = "DELIVERY_REQUEST"
         seller = scores.get(SELLER_AD, 0)
         other_best, other_score = None, 0
         for category in self._lex.other_categories:
@@ -265,6 +308,13 @@ class DemandClassifier:
 
         is_demand = demand_score >= 3 or (demand_score >= 2 and demand_score > other_score and other_score < 3)
         if is_demand and demand_best is not None:
+            reason = self._exclusion(norm_i, spans)
+            if reason == "resolved":
+                # Запрос был, но уже закрыт («уже купила, вопрос закрыт»).
+                return result("PERSONAL_EXPERIENCE", 10, 75, reason=reason)
+            if reason == "wrong_object":
+                # Нужен аксессуар, а не препарат («термочехол для Оземпика»).
+                return result(IRRELEVANT, 5, 75, reason=reason)
             relevance = 55 + min(demand_score, 6) * 5
             relevance += 15 if products else 8
             relevance += 5 if question else 0
@@ -281,12 +331,15 @@ class DemandClassifier:
                 demand_type=self._lex.demand_categories[demand_best], unknown=unknown,
             )
 
+        # Намерения спроса нет; код закрытия/аксессуара всё равно ставится —
+        # для счётчика «закрытые запросы» в отчёте.
+        reason = self._exclusion(norm_i, spans)
         if other_best is not None and other_score >= 2:
-            return result(other_best, 20, 80 if other_score >= 3 else 60)
+            return result(other_best, 20, 80 if other_score >= 3 else 60, reason=reason)
         if seller:
-            return result(SELLER_AD, 10, 45)
+            return result(SELLER_AD, 10, 45, reason=reason)
         # Есть препарат/тематика, но намерение не распознано.
-        return result(UNCERTAIN, 30 if products else 20, 30 if demand_score else 35)
+        return result(UNCERTAIN, 30 if products else 20, 30 if demand_score else 35, reason=reason)
 
     # ---------------- этап 2 ----------------
 

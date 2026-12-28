@@ -1,12 +1,19 @@
 """География публикации — ТОЛЬКО по тексту (никогда по данным автора).
 
 Классы:
-- TBILISI_CONFIRMED — Тбилиси (любая форма/район) упомянут как место
-  потребности; «из Москвы в Тбилиси» — тоже подтверждение;
-- TBILISI_POSSIBLE — упомянута только Грузия или слабое сокращение («тб»);
-  Грузия НЕ считается подтверждением Тбилиси;
+- TBILISI_CONFIRMED — Тбилиси (любая форма/район, опечатка на одну букву)
+  упомянут как место потребности; «из Москвы в Тбилиси» — тоже
+  подтверждение; «я из Тбилиси» — место жительства, не «откуда»;
+- TBILISI_POSSIBLE — упомянута только Грузия, слабое сокращение («тб»,
+  аэропорт TBS) или Тбилиси только как пункт отправления без другого
+  места назначения; Грузия НЕ считается подтверждением Тбилиси;
 - OTHER_CITY — место потребности — другой город («в Батуми», «в Москве»);
+  в том числе когда Тбилиси исключён («Тбилиси не предлагать»);
 - UNKNOWN — географии нет.
+
+Отрицание места: перед названием («не в», «кроме», «don't suggest»,
+«skip offers from») и после него («не предлагать», «არ მაწყობს») —
+шаблоны в geo.yaml (negation_before / negation_after).
 
 Названия классов универсальные для направлений с городом-целью: для
 другого города (target_place) классы те же, смысл «целевой город».
@@ -18,7 +25,7 @@ from pathlib import Path
 
 import yaml
 
-from reader.threads_monitor.normalize import normalize_text, word_spans
+from reader.threads_monitor.normalize import damerau_levenshtein, normalize_text, word_spans
 
 GEO_CONFIRMED = "TBILISI_CONFIRMED"
 GEO_POSSIBLE = "TBILISI_POSSIBLE"
@@ -68,6 +75,8 @@ class PlaceSpec:
     districts: frozenset[str]
     phrases: tuple[str, ...]
     ka_bases: frozenset[str] = frozenset()
+    # Формы от 6 букв для поиска опечатки на одну букву («тбилси», «tbilsi»).
+    fuzzy: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -91,22 +100,39 @@ def _norm_set(values) -> frozenset[str]:
 
 
 def _place(key: str, raw: dict, kind_default: str) -> PlaceSpec:
+    kind = str(raw.get("kind") or kind_default)
+    names = _norm_set(raw.get("names"))
+    districts = _norm_set(raw.get("districts"))
+    fuzzy = ()
+    if kind == "city" and raw.get("fuzzy", True):
+        fuzzy = tuple(sorted(n for n in names | districts if len(n) >= 6 and n.isalpha()))
     return PlaceSpec(
         key=key,
-        kind=str(raw.get("kind") or kind_default),
+        kind=kind,
         country=raw.get("country"),
-        names=_norm_set(raw.get("names")),
+        names=names,
         stems=tuple(sorted(_norm_set(raw.get("stems")), key=len, reverse=True)),
         weak=_norm_set(raw.get("weak")),
-        districts=_norm_set(raw.get("districts")),
+        districts=districts,
         phrases=tuple(_norm_set(raw.get("phrases"))),
         ka_bases=frozenset(
             base
-            for name in _norm_set(raw.get("names")) | _norm_set(raw.get("districts"))
+            for name in names | districts
             if _is_georgian(name)
             for base in _ka_name_bases(name)
         ),
+        fuzzy=fuzzy,
     )
+
+
+def _compile_all(values, where: str) -> tuple[re.Pattern, ...]:
+    out = []
+    for value in values or []:
+        try:
+            out.append(re.compile(str(value)))
+        except re.error as exc:
+            raise GeoConfigError(f"geo.yaml: плохой шаблон в {where}: {value!r} ({exc})") from exc
+    return tuple(out)
 
 
 class GeoClassifier:
@@ -117,6 +143,10 @@ class GeoClassifier:
         self._origin_prefixes = tuple(sorted(_norm_set(raw.get("origin_prefixes")), key=len, reverse=True))
         self._origin_suffixes = tuple(_norm_set(raw.get("origin_suffixes")))
         self._negation_prefixes = tuple(_norm_set(raw.get("negation_prefixes")))
+        self._negation_before = _compile_all(raw.get("negation_before"), "negation_before")
+        self._negation_after = _compile_all(raw.get("negation_after"), "negation_after")
+        self._residence_before = _compile_all(raw.get("residence_before"), "residence_before")
+        self._residence_after = _compile_all(raw.get("residence_after"), "residence_after")
         self._places: dict[str, PlaceSpec] = {k: _place(k, v, "city") for k, v in places.items()}
         self._others: dict[str, PlaceSpec] = {k: _place(k, v, "city") for k, v in others.items()}
         if target_place and target_place not in self._places:
@@ -152,6 +182,13 @@ class GeoClassifier:
             return "strong"
         if token in spec.weak:
             return "weak"
+        if len(token) >= 6:
+            for name in spec.fuzzy:
+                if (
+                    name[0] == token[0] and abs(len(name) - len(token)) <= 1
+                    and damerau_levenshtein(token, name, 1) <= 1
+                ):
+                    return "strong"
         return None
 
     def _is_place_word(self, token: str) -> bool:
@@ -176,18 +213,33 @@ class GeoClassifier:
                     break
         return out
 
-    def _is_origin(self, text: str, start: int, token: str) -> bool:
+    def _is_origin(self, text: str, start: int, token: str, end: int | None = None) -> bool:
+        end = start + len(token) if end is None else end
         if any(token.endswith(sfx) for sfx in self._origin_suffixes):
-            return True
-        before = text[max(0, start - 12):start].rstrip()
+            # «თბილისიდან ვარ» — «я из Тбилиси», место жительства.
+            after = text[end:end + 20]
+            return not any(p.search(after) for p in self._residence_after)
+        before = text[max(0, start - 24):start].rstrip()
         for prefix in self._origin_prefixes:
-            if re.search(r"(?:^|\W)" + re.escape(prefix) + r"$", before):
-                return True
+            m = re.search(r"(?:^|\W)" + re.escape(prefix) + r"$", before)
+            if m:
+                # «я из Тбилиси», «I'm from Tbilisi» — место жительства.
+                head = before[: m.end() - len(prefix)]
+                return not any(p.search(head) for p in self._residence_before)
         return False
 
-    def _is_negated(self, text: str, start: int) -> bool:
+    def _is_negated(self, text: str, start: int, end: int | None = None) -> bool:
         before = text[max(0, start - 10):start].rstrip()
-        return any(re.search(r"(?:^|\W)" + re.escape(p) + r"$", before) for p in self._negation_prefixes)
+        if any(re.search(r"(?:^|\W)" + re.escape(p) + r"$", before) for p in self._negation_prefixes):
+            return True
+        wide = text[max(0, start - 40):start]
+        if any(p.search(wide) for p in self._negation_before):
+            return True
+        if end is not None:
+            after = text[end:end + 40]
+            if any(p.search(after) for p in self._negation_after):
+                return True
+        return False
 
     def _mentions(self, text: str) -> list[_Mention]:
         mentions: list[_Mention] = []
@@ -197,7 +249,10 @@ class GeoClassifier:
             for phrase in spec.phrases + tuple(n for n in spec.names if " " in n or "-" in n):
                 for m in re.finditer(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text):
                     strength = "country" if spec.kind == "country" else "strong"
-                    mentions.append(_Mention(key, strength, self._is_origin(text, m.start(), phrase), self._is_negated(text, m.start())))
+                    mentions.append(_Mention(
+                        key, strength, self._is_origin(text, m.start(), phrase, m.end()),
+                        self._is_negated(text, m.start(), m.end()),
+                    ))
         for token, start, end in spans:
             origin = None
             for key, spec in self._places.items():
@@ -206,15 +261,15 @@ class GeoClassifier:
                     if spec.kind == "country":
                         strength = "country"
                     if origin is None:
-                        origin = self._is_origin(text, start, token) or self._is_route_origin(text, end)
-                    mentions.append(_Mention(key, strength, origin, self._is_negated(text, start)))
+                        origin = self._is_origin(text, start, token, end) or self._is_route_origin(text, end)
+                    mentions.append(_Mention(key, strength, origin, self._is_negated(text, start, end)))
             for key, spec in self._others.items():
                 if key in self._places:
                     continue
                 if self._token_is(token, spec) == "strong":
                     if origin is None:
-                        origin = self._is_origin(text, start, token) or self._is_route_origin(text, end)
-                    mentions.append(_Mention(key, "strong", origin, self._is_negated(text, start)))
+                        origin = self._is_origin(text, start, token, end) or self._is_route_origin(text, end)
+                    mentions.append(_Mention(key, "strong", origin, self._is_negated(text, start, end)))
         return mentions
 
     # ---- решение ----
@@ -239,8 +294,9 @@ class GeoClassifier:
             return GeoResult(GEO_CONFIRMED, target_city, confidence)
         if affirmed_target and not others_dest:
             # Тбилиси только как «откуда» и нет другого места назначения —
-            # потребность всё равно связана с Тбилиси (низкая уверенность).
-            return GeoResult(GEO_CONFIRMED, target_city, 60)
+            # где нужен препарат, из текста не ясно: сомнительный случай,
+            # учитывается отдельно, не в основной статистике.
+            return GeoResult(GEO_POSSIBLE, None, 45)
         if others_dest:
             return GeoResult(GEO_OTHER, "other", 90, other_city=others_dest[0].place)
         if target_weak:

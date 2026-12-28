@@ -1,6 +1,6 @@
 """Нормализация текста публикации перед любыми правилами.
 
-- NFKC, нижний регистр (casefold), ё→е;
+- NFKC, нижний регистр (casefold), ё→е, типографский апостроф → ';
 - удаление невидимых символов (zero-width, soft hyphen);
 - латинские двойники внутри кириллического слова → кириллица
   («oзeмпик» с латинскими o/e → «оземпик») и наоборот для латинских слов
@@ -60,7 +60,7 @@ def normalize_text(text: str) -> str:
     if not text:
         return ""
     value = unicodedata.normalize("NFKC", text).translate(_INVISIBLE)
-    value = value.casefold().replace("ё", "е")
+    value = value.casefold().replace("ё", "е").replace("’", "'").replace("‘", "'").replace("ʼ", "'")
     value = _WORD_RE.sub(lambda m: _fix_mixed_word(m.group(0)), value)
     value = _REPEAT_RE.sub(r"\1\1", value)
     value = _SPACES_RE.sub(" ", value)
@@ -101,6 +101,41 @@ def detect_language(text: str) -> str:
     if counts[second] / total >= 0.30 and words[second] >= 2:
         return "mixed"
     return {"ka": "ka", "cyr": "ru", "lat": "en"}[first]
+
+
+_SENTENCE_RE = re.compile(r"[^.!?…\n]+(?:[.!?…]+|\n|$)")
+# Цитата — чужие слова («могу привезти», “I can bring it”): признаки
+# продавца внутри неё не относятся к автору публикации.
+_QUOTE_RE = re.compile(r"«[^»\n]{0,160}»|“[^”\n]{0,160}”|„[^“”\n]{0,160}[“”]|\"[^\"\n]{0,160}\"")
+
+
+def strip_quotes(normalized: str) -> str:
+    """Цитаты заменяются пробелами той же длины (позиции не сдвигаются)."""
+    return _QUOTE_RE.sub(lambda m: " " * len(m.group(0)), normalized)
+
+
+def sentence_spans(normalized: str, extra_markers: list[re.Pattern] | None = None) -> list[tuple[int, int, bool]]:
+    """(начало, конец, вопрос ли) для каждого предложения.
+
+    Вопрос — предложение с «?» или начинающееся с вопросительного маркера.
+    Нужен, чтобы «Где купить X? У нас есть, пишите в личку!» не прятало
+    признаки продавца за вопросом в первом предложении."""
+    out: list[tuple[int, int, bool]] = []
+    for m in _SENTENCE_RE.finditer(normalized):
+        chunk = m.group(0)
+        if not chunk.strip():
+            continue
+        stripped = chunk.strip()
+        question = "?" in chunk or any(marker.search(stripped) for marker in extra_markers or ())
+        out.append((m.start(), m.end(), question))
+    return out
+
+
+def sentence_is_question(spans: list[tuple[int, int, bool]], position: int) -> bool:
+    for start, end, question in spans:
+        if start <= position < end:
+            return question
+    return False
 
 
 def is_question(normalized: str, extra_markers: list[re.Pattern] | None = None) -> bool:

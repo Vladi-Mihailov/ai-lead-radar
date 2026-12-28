@@ -3,6 +3,12 @@
 
 Текст публикации существует только внутри process(): в БД уходят
 категория/география/язык/препараты, в лог — только счётчики.
+
+Дедупликация — ТОЛЬКО по публикации: HMAC-SHA256 её id с солью. Один пост,
+найденный двумя поисковыми запросами (или в перекрывающихся окнах since),
+— один запрос спроса. Два разных поста с одинаковым текстом — два запроса
+(разные люди пишут одинаково коротко: «Где купить Оземпик в Тбилиси?»);
+похожие тексты только считаются (счётчик similar_texts), не склеиваются.
 """
 
 import logging
@@ -11,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 from reader.threads_monitor.classifier import UNCERTAIN, DemandClassifier
 from reader.threads_monitor.dedup import post_fingerprint, simhash
+from reader.threads_monitor.lexicon import term_key
 from reader.threads_monitor.storage import ThreadsRepository
 
 logger = logging.getLogger(__name__)
@@ -28,6 +35,7 @@ class ThreadsPost:
 class ProcessStats:
     received: int = 0
     duplicates: int = 0
+    similar_texts: int = 0
     processed: int = 0
     demand: int = 0
     counted: int = 0
@@ -77,9 +85,8 @@ class DirectionProcessor:
             if self._repo.has_near_duplicate(
                 self.direction_id, text_hash, since=now - self._window, max_distance=self._max_distance,
             ):
-                self._repo.mark_seen_post(self.direction_id, fp, now + self._retention)
-                stats.duplicates += 1
-                continue
+                # Другой пост с похожим текстом — считается, но не склеивается.
+                stats.similar_texts += 1
 
             result = await self._classifier.classify(post.text)
             self._repo.record_event(self.direction_id, result, posted_at=post.timestamp, query_key=query_key)
@@ -104,8 +111,10 @@ class DirectionProcessor:
                     for c in ("PURCHASE_REQUEST", "AVAILABILITY_REQUEST", "DELIVERY_REQUEST", "PRICE_REQUEST")
                 )
             )
-            if result.unknown_terms and demand_intent:
-                keyed = [(post_fingerprint(self._salt, "term:" + t), t) for t in result.unknown_terms]
+            if result.unknown_terms and demand_intent and result.reason is None:
+                # Ключ — фонетическая основа: «Трулисити», «Trulicity», «ტრულისითი»
+                # и падежные формы складываются в один кандидат.
+                keyed = [(post_fingerprint(self._salt, "term:" + term_key(t)), t) for t in result.unknown_terms]
                 self._repo.add_unknown_terms(
                     self.direction_id, keyed, self._repo.local_day(post.timestamp), reveal_at=self._reveal_at,
                 )
@@ -113,6 +122,8 @@ class DirectionProcessor:
         self._repo.incr(today, self.direction_id, "posts_received", stats.received)
         self._repo.incr(today, self.direction_id, "posts_processed", stats.processed)
         self._repo.incr(today, self.direction_id, "duplicates_excluded", stats.duplicates)
+        if stats.similar_texts:
+            self._repo.incr(today, self.direction_id, "similar_texts", stats.similar_texts)
         logger.info(
             "threads[%s]: получено %d, дубликатов %d, обработано %d, спрос %d, в статистике %d",
             self.direction_id, stats.received, stats.duplicates, stats.processed, stats.demand, stats.counted,

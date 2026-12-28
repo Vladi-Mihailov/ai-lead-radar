@@ -152,13 +152,17 @@ async def test_storage_keeps_no_texts_authors_links_or_contacts(runtime, caplog)
         assert post.text[:30] not in log_text
 
 
-async def test_dedup_exact_and_near_duplicates(runtime):
+async def test_dedup_by_post_id_only_similar_text_is_not_merged(runtime):
+    # 28.12: дедупликация только по HMAC id публикации. Тот же пост из двух
+    # поисковых запросов — один; другой пост с похожим текстом — отдельный
+    # запрос (считается в similar_texts, не склеивается).
     base = ThreadsPost(id="1", text="Где в Тбилиси купить оземпик? Все аптеки обзвонила, нигде нет", timestamp=NOW)
     repost = ThreadsPost(id="2", text="Где в Тбилиси купить оземпик?? Все аптеки обзвонила, нигде нет!", timestamp=NOW)
     stats = await _ingest(runtime, [base, base, repost])
     assert stats.received == 3
-    assert stats.duplicates == 2
-    assert stats.processed == 1
+    assert stats.duplicates == 1
+    assert stats.similar_texts == 1
+    assert stats.processed == 2
 
 
 def test_fingerprint_and_simhash():
@@ -177,6 +181,40 @@ async def test_stats_one_request_many_mentions(runtime):
     assert s.demand_total == 1
     assert s.products["Оземпик"] == 1 and s.products["Мунджаро"] == 1
     assert s.product_share("Оземпик") == 1.0
+
+
+async def test_same_post_from_two_queries_is_one_request(runtime):
+    post = ThreadsPost(id="q-dup", text="Где в Тбилиси найти Кеппру или Саксенду? Кеппра срочно", timestamp=NOW)
+    processor = runtime.processors["medicine_tbilisi"]
+    first = await processor.process([post], query_key="query-keppra", now=NOW)
+    second = await processor.process([post], query_key="query-saxenda", now=NOW)
+    assert first.processed == 1 and second.duplicates == 1 and second.processed == 0
+    period = resolve_period("today", NOW.astimezone(runtime.repo.tz).date())
+    s = summarize(runtime.repo, "medicine_tbilisi", period)
+    # один запрос; два разных препарата — два упоминания; повтор Кеппры — одно
+    assert s.demand_total == 1
+    assert s.products == {"Кеппра": 1, "Саксенда": 1}
+
+
+async def test_two_posts_with_identical_text_are_two_requests(runtime):
+    text = "Где купить Оземпик в Тбилиси?"
+    await _ingest(runtime, [ThreadsPost(id="t-a", text=text, timestamp=NOW), ThreadsPost(id="t-b", text=text, timestamp=NOW)])
+    period = resolve_period("today", NOW.astimezone(runtime.repo.tz).date())
+    s = summarize(runtime.repo, "medicine_tbilisi", period)
+    assert s.demand_total == 2 and s.products["Оземпик"] == 2
+
+
+async def test_unknown_term_forms_and_scripts_are_one_candidate(runtime):
+    # «Трулисити» в трёх публикациях разными алфавитами — один кандидат,
+    # текстом раскрывается на третьей независимой публикации.
+    texts = [
+        "Где в Тбилиси купить препарат Трулисити? Все аптеки обошла",
+        "Need medicine Trulicity in Tbilisi, which pharmacy has it?",
+        "Ищу в Тбилиси лекарство Трулисити, может у кого есть?",
+    ]
+    await _ingest(runtime, [ThreadsPost(id=f"u{i}", text=t, timestamp=NOW) for i, t in enumerate(texts)])
+    terms = runtime.repo.unknown_terms("medicine_tbilisi", min_occurrences=3)
+    assert len(terms) == 1 and terms[0].occurrences == 3
 
 
 async def test_only_confirmed_tbilisi_in_main_stats(runtime):

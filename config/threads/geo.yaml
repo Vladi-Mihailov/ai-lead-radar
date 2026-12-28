@@ -20,6 +20,32 @@ origin_prefixes: [из, с, со, from, out of]
 origin_suffixes: [დან]
 negation_prefixes: [не в, не во, not in, ne v]
 
+# «Я из Тбилиси», «I'm from Tbilisi», «თბილისიდან ვარ» — место жительства,
+# а не пункт отправления. Регулярные выражения: residence_before — конец
+# текста перед «из/from», residence_after — начало текста после слова на -დან.
+residence_before:
+  - '(?:^|\W)(?:я|мы|сама?|сами)\s*$'
+  - '(?:^|\W)(?:i''m|im|i\s+am|we''re|we\s+are|i\s+live\s+here,?\s+originally)\s*$'
+residence_after:
+  - '^\s*(?:ვარ|ვართ)\b'
+
+# Отрицание места («Тбилиси не предлагать», «don't suggest Tbilisi»):
+# negation_before — шаблон должен заканчиваться прямо перед названием;
+# negation_after — начинаться сразу после него. Отрицание глагола («не могу
+# найти в Тбилиси») место не отрицает, поэтому здесь только явные формы.
+negation_before:
+  - '(?:^|\W)(?:кроме|исключая|не\s+из|не\s+с)\s+$'
+  - '(?:^|\W)(?:except|excluding|other\s+than|anywhere\s+but|not\s+from)\s+(?:in\s+|from\s+)?$'
+  - '(?:^|\W)(?:skip|ignore)\s+(?:any\s+|the\s+)?(?:offers?\s+|sellers?\s+|replies\s+)?(?:from\s+|in\s+)?$'
+  - '(?:^|\W)no\s+(?:offers?|sellers?)\s+(?:from|in)\s+$'
+  - '(?:^|\W)(?:don''t|dont|do\s+not|please\s+don''t)\s+(?:suggest|offer|recommend|propose)\s+(?:anything\s+)?(?:in\s+|from\s+)?$'
+negation_after:
+  - '^\s*[,—–-]?\s*не\s+(?:предлагать|предлагайте|надо|нужно|подходит|подойдет|интересует|рассматриваю|рассматриваем|вариант|устраивает|актуально)'
+  - '^\s*[,—–-]?\s*(?:отпадает|исключ\w+|мимо)\b'
+  - '^\s*(?:is\s+not|isn''t|is\s+no|not)\s+(?:an\s+option|ok|okay|suitable|needed|good)\b'
+  - '^\s*(?:offers?\s+)?(?:not\s+needed|not\s+wanted)\b'
+  - '^\s*(?:არ\s+(?:მაწყობს|გვაწყობს|მინდა|გვინდა|მაინტერესებს|გვაინტერესებს|გამოდგება|შემომთავაზოთ|შემოგვთავაზოთ)|გარდა)\b'
+
 places:
   tbilisi:
     kind: city
@@ -38,6 +64,15 @@ places:
       - самгори
       - чугурети
       - дигоми
+      - дигомах
+      - диди-дигоми
+      - дидидигоми
+      - вазисубани
+      - сололаки
+      - мухиани
+      - багеби
+      - цхнети
+      - нуцубидзе
       - авлабар
       - авлабаре
       - ортачала
@@ -54,6 +89,14 @@ places:
       - samgori
       - chugureti
       - digomi
+      - dighomi
+      - didi-dighomi
+      - vazisubani
+      - sololaki
+      - mukhiani
+      - bagebi
+      - tskneti
+      - nutsubidze
       - avlabari
       - ortachala
       - varketili
@@ -71,6 +114,12 @@ places:
       - ჩუღურეთი
       - დიღომი
       - დიღომში
+      - ვაზისუბანი
+      - სოლოლაკი
+      - მუხიანი
+      - ბაგები
+      - წყნეთი
+      - ნუცუბიძე
       - ავლაბარი
       - ორთაჭალა
       - ვარკეთილი

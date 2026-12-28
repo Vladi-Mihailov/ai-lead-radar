@@ -46,7 +46,8 @@ _SCHEMA = (
         language      TEXT NOT NULL,
         stage         TEXT NOT NULL,
         counted       INTEGER NOT NULL,
-        query_key     TEXT
+        query_key     TEXT,
+        reason        TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_thr_events_dir_day ON thr_events (direction, day)",
@@ -207,8 +208,16 @@ class ThreadsRepository:
         self._conn.execute("PRAGMA foreign_keys=ON")
         for statement in _SCHEMA:
             self._conn.execute(statement)
+        self._migrate()
         self._conn.commit()
         self.tz = ZoneInfo(timezone_name)
+
+    def _migrate(self) -> None:
+        """Колонки, добавленные после первой версии схемы (БД без них
+        дополняются, данные не трогаются)."""
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(thr_events)")}
+        if "reason" not in columns:
+            self._conn.execute("ALTER TABLE thr_events ADD COLUMN reason TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -258,13 +267,13 @@ class ThreadsRepository:
         cur = self._conn.execute(
             """
             INSERT INTO thr_events (direction, day, hour, category, demand_type, relevance, geo,
-                geo_confidence, language, stage, counted, query_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                geo_confidence, language, stage, counted, query_key, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 direction, local.date().isoformat(), local.hour, result.category, result.demand_type,
                 result.relevance_score, result.geo, result.geo_confidence, result.language,
-                result.stage, int(result.counted), query_key,
+                result.stage, int(result.counted), query_key, getattr(result, "reason", None),
             ),
         )
         event_id = int(cur.lastrowid)
@@ -467,7 +476,7 @@ class ThreadsRepository:
         rows = self._conn.execute(
             """
             SELECT id, day, hour, category, demand_type, relevance, geo, geo_confidence, language,
-                   stage, counted
+                   stage, counted, reason
             FROM thr_events WHERE direction = ? AND day BETWEEN ? AND ?
             """,
             (direction, start_day, end_day),
@@ -485,7 +494,7 @@ class ThreadsRepository:
             {
                 "day": r[1], "hour": r[2], "category": r[3], "demand_type": r[4], "relevance": r[5],
                 "geo": r[6], "geo_confidence": r[7], "language": r[8], "stage": r[9],
-                "counted": bool(r[10]), "products": sorted(products.get(r[0], [])),
+                "counted": bool(r[10]), "reason": r[11], "products": sorted(products.get(r[0], [])),
             }
             for r in rows
         ]

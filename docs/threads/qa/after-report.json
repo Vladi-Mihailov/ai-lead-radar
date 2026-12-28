@@ -1,0 +1,117 @@
+{
+  "total": {
+    "tp": 36,
+    "fp": 0,
+    "fn": 0,
+    "tn": 36,
+    "precision_pct": 100.0,
+    "recall_pct": 100.0,
+    "f1_pct": 100.0,
+    "category_accuracy_on_gold_demand_pct": 97.22,
+    "exact_drug_set_on_gold_demand_pct": 100.0,
+    "posts_in_report": 36,
+    "by_category": {
+      "AVAILABILITY_REQUEST": 13,
+      "PRICE": 6,
+      "DELIVERY": 9,
+      "PURCHASE": 8
+    },
+    "by_drug": {
+      "ozempic": 9,
+      "saxenda": 4,
+      "keppra": 7,
+      "wegovy": 5,
+      "mounjaro": 7,
+      "tirzetta": 5,
+      "sedzharo": 2
+    },
+    "errors": [
+      {
+        "id": "t062",
+        "group": "negative_elsewhere",
+        "expected": "PURCHASE",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      }
+    ]
+  },
+  "ru": {
+    "tp": 12,
+    "fp": 0,
+    "fn": 0,
+    "tn": 12,
+    "precision_pct": 100.0,
+    "recall_pct": 100.0,
+    "f1_pct": 100.0,
+    "category_accuracy_on_gold_demand_pct": 91.67,
+    "exact_drug_set_on_gold_demand_pct": 100.0,
+    "posts_in_report": 12,
+    "by_category": {
+      "PRICE": 2,
+      "AVAILABILITY_REQUEST": 5,
+      "DELIVERY": 3,
+      "PURCHASE": 2
+    },
+    "by_drug": {
+      "ozempic": 2,
+      "mounjaro": 2,
+      "tirzetta": 3,
+      "sedzharo": 2,
+      "keppra": 2,
+      "wegovy": 1,
+      "saxenda": 1
+    }
+  },
+  "ka": {
+    "tp": 12,
+    "fp": 0,
+    "fn": 0,
+    "tn": 12,
+    "precision_pct": 100.0,
+    "recall_pct": 100.0,
+    "f1_pct": 100.0,
+    "category_accuracy_on_gold_demand_pct": 100.0,
+    "exact_drug_set_on_gold_demand_pct": 100.0,
+    "posts_in_report": 12,
+    "by_category": {
+      "AVAILABILITY_REQUEST": 4,
+      "PRICE": 2,
+      "PURCHASE": 3,
+      "DELIVERY": 3
+    },
+    "by_drug": {
+      "ozempic": 4,
+      "saxenda": 1,
+      "mounjaro": 2,
+      "keppra": 3,
+      "wegovy": 2,
+      "tirzetta": 1
+    }
+  },
+  "en": {
+    "tp": 12,
+    "fp": 0,
+    "fn": 0,
+    "tn": 12,
+    "precision_pct": 100.0,
+    "recall_pct": 100.0,
+    "f1_pct": 100.0,
+    "category_accuracy_on_gold_demand_pct": 100.0,
+    "exact_drug_set_on_gold_demand_pct": 100.0,
+    "posts_in_report": 12,
+    "by_category": {
+      "DELIVERY": 3,
+      "AVAILABILITY_REQUEST": 4,
+      "PRICE": 2,
+      "PURCHASE": 3
+    },
+    "by_drug": {
+      "keppra": 2,
+      "wegovy": 2,
+      "mounjaro": 3,
+      "ozempic": 3,
+      "saxenda": 2,
+      "tirzetta": 1
+    }
+  }
+}
