@@ -1,0 +1,11 @@
+[Unit]
+Description=KGM: check the temporary /etc/hosts pin 4 times a day
+
+[Timer]
+# 17:30 UTC is 30 minutes before the daily Turkey bot pass (~18:00 UTC).
+OnCalendar=*-*-* 05,11,17,23:30:00 UTC
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
