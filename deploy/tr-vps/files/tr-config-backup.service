@@ -1,0 +1,6 @@
+[Unit]
+Description=Backup of the tr-fines-vps configuration (no private keys, no tokens)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /opt/tr-vps/backup-configs.sh
