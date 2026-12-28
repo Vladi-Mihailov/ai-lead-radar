@@ -64,7 +64,10 @@ class PoliceGeSession:
         обращения сюда, когда circuit breaker уже OPEN."""
         if self._circuit_breaker is None:
             return True
-        return self._circuit_breaker.allow_request()
+        # would_allow(), а НЕ allow_request(): проверка доступности не должна
+        # забирать пробный half-open билет у самого запроса (инцидент
+        # 2026-12-23 — см. докстрок PoliceGeCircuitBreaker).
+        return self._circuit_breaker.would_allow()
 
     def with_timeout(self, request_timeout: float) -> "PoliceGeSession":
         """Новая PoliceGeSession с тем же client/page_url/circuit_breaker,
