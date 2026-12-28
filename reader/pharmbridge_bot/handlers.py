@@ -29,9 +29,11 @@ def route_message(survey: PharmBridgeSurvey, *, chat_id: int, text: str | None, 
     value = (text or "").strip()
     if not value:
         return None
-    command = value.split()[0].split("@")[0].casefold()
+    parts = value.split()
+    command = parts[0].split("@")[0].casefold()
     if command in COMMANDS_START:
-        return survey.start(chat_id, username=username)
+        # t.me/<бот>?start=threads → «/start threads»: код канала из белого списка.
+        return survey.start(chat_id, username=username, source=parts[1] if len(parts) > 1 else None)
     if command == COMMAND_CANCEL:
         return survey.cancel(chat_id)
     if command == COMMAND_HELP:

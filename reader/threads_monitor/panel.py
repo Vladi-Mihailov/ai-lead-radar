@@ -345,6 +345,22 @@ class ThreadsPanelService:
             return "истёк"
         return f"действует ещё {record.days_left(now):.0f} дн."
 
+    # ---------------- очередь обсуждений для операторов ----------------
+
+    def operator_queue_enabled(self, d: DirectionConfig) -> bool:
+        q = self._cfg.operator_queue
+        return q.enabled and q.direction == d.id
+
+    def operators_text(self, d: DirectionConfig, period: Period) -> str:
+        if not self.operator_queue_enabled(d):
+            return "Очередь обсуждений для операторов выключена (operator_queue.enabled)."
+        from reader.threads_monitor.operator_queue import OperatorQueueStore, format_staff_stats
+        tz = self._repo.tz
+        start = datetime.combine(period.start, datetime.min.time(), tz).astimezone(timezone.utc)
+        end = datetime.combine(period.end + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc)
+        stats = OperatorQueueStore(self._repo.conn).stats(start, end, self._cfg.operator_queue.operators)
+        return format_staff_stats(stats, period.label)
+
     def settings_text(self, d: DirectionConfig) -> str:
         now = self._clock()
         status = self._planner.status(now)

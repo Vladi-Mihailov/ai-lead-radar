@@ -241,7 +241,7 @@ def direction_queries(cfg, direction_id: str) -> list[tuple[str, str]]:
     d = cfg.direction(direction_id)
     if d is None:
         raise SystemExit(f"Направление {direction_id} не найдено")
-    items = list(d.all_queries())
+    items = list(d.all_priority_queries()) + list(d.all_queries())
     if d.include_product_queries and d.lexicon_file:
         items += product_query_texts(load_lexicon(cfg.resolve(d.lexicon_file)))
     seen, out = set(), []

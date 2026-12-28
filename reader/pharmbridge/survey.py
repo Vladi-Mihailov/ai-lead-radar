@@ -88,6 +88,22 @@ class Reply:
     contact_id: int | None = None
 
 
+# Коды каналов для ссылок вида t.me/<бот>?start=threads — общий код канала
+# (НЕ код публикации или человека: связать заявку с конкретной публикацией
+# Threads нельзя). Неизвестный код игнорируется.
+START_SOURCES = {
+    "threads": "Threads",
+    "instagram": "Instagram",
+    "telegram": "Telegram",
+    "offline": "Офлайн / QR",
+}
+
+
+def parse_start_source(payload: str | None) -> str | None:
+    value = (payload or "").strip().casefold()
+    return value if value in START_SOURCES else None
+
+
 @dataclass
 class Session:
     nonce: str
@@ -100,6 +116,7 @@ class Session:
     survey_id: int | None = None
     contact: str | None = None
     contact_id: int | None = None
+    source: str | None = None      # код канала из /start (START_SOURCES)
 
 
 class PharmBridgeSurvey:
@@ -200,10 +217,12 @@ class PharmBridgeSurvey:
 
     # ---- вход ----
 
-    def start(self, chat_id: int, *, username: str | None = None, lang: str | None = None) -> Reply:
+    def start(self, chat_id: int, *, username: str | None = None, lang: str | None = None,
+              source: str | None = None) -> Reply:
         """Новый сеанс. username — @username из профиля Telegram (только для
-        кнопки «Использовать …» на шаге контакта; в БД не пишется)."""
-        s = Session(nonce=secrets.token_hex(3))
+        кнопки «Использовать …» на шаге контакта; в БД не пишется).
+        source — код канала из /start (только из START_SOURCES)."""
+        s = Session(nonce=secrets.token_hex(3), source=parse_start_source(source))
         if username:
             candidate = username if username.startswith("@") else "@" + username
             s.username = candidate if _USERNAME_RE.match(candidate) else None
@@ -249,7 +268,7 @@ class PharmBridgeSurvey:
             s.city = value
             if value == CITY_OTHER:
                 s.survey_id = self._store.add_survey(city=CITY_OTHER, drug=None, question=None, at=now,
-                                                     is_test=self._is_test, lang=s.lang)
+                                                     is_test=self._is_test, lang=s.lang, source=s.source)
                 self._bump(chat_id, "survey")
                 s.step = S_DONE
                 self._sessions.pop(chat_id, None)
@@ -262,7 +281,7 @@ class PharmBridgeSurvey:
         elif s.step == S_QUESTION and value in QUESTION_KEYS:
             s.question = value
             s.survey_id = self._store.add_survey(city=CITY_TBILISI, drug=s.drug, question=value, at=now,
-                                                 is_test=self._is_test, lang=s.lang)
+                                                 is_test=self._is_test, lang=s.lang, source=s.source)
             self._bump(chat_id, "survey")
             s.step = S_SAVED
         elif s.step == S_SAVED and value == "op":
@@ -289,7 +308,7 @@ class PharmBridgeSurvey:
         s.contact_id = self._store.add_contact(
             drug=s.drug, question=s.question, contact=s.contact, consent_version=self._consent_version,
             at=now, retention_days=self._retention, is_test=self._is_test, lang=s.lang,
-            cancel_hash=cancel_hash(token),
+            cancel_hash=cancel_hash(token), source=s.source,
         )
         self._bump(chat_id, "contact")
         s.step = S_DONE

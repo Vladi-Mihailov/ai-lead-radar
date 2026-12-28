@@ -247,7 +247,14 @@ class ThreadsCollectorJob(Job):
             self._repo.incr(day, "", "api_nonempty", 1)
         else:
             self._repo.incr(day, "", cov.C_EMPTY, 1)
-        self.access.observe([(p.id, getattr(p, "is_reply", None)) for p in result.posts], now)
+        # Свои публикации (в т.ч. только что опубликованные) не подтверждают
+        # публичный поиск и не входят в статистику спроса.
+        unsure = await self.access.sync_recent(result.posts, now, getattr(self._client, "own_posts_since", None))
+        self.access.observe(
+            [(p.id, None if str(p.id) in unsure else getattr(p, "is_reply", None)) for p in result.posts], now)
+        demand_posts = [p for p in result.posts if not self.access.is_own(p.id) and str(p.id) not in unsure]
+        if len(demand_posts) != len(result.posts):
+            self._repo.incr(day, "", cov.C_OWN_EXCLUDED, len(result.posts) - len(demand_posts))
         if self._alerts.current() not in (None, "ok"):
             await self._alerts.state("ok", "▶️ Threads: сбор возобновлён.")
 
@@ -256,7 +263,7 @@ class ThreadsCollectorJob(Job):
         for direction_id in spec.directions:
             if direction_id not in enabled:
                 continue
-            stats = await self._processors[direction_id].process(result.posts, query_key=spec.key, now=now)
+            stats = await self._processors[direction_id].process(demand_posts, query_key=spec.key, now=now)
             total.merge(stats)
         newest = max((int(p.timestamp.timestamp()) for p in result.posts), default=None)
         self._repo.record_query_run(
@@ -267,6 +274,10 @@ class ThreadsCollectorJob(Job):
             until = now + timedelta(minutes=30)
             self._planner.pause(until)
             logger.warning("threads: X-App-Usage %.0f%% — пауза 30 мин", result.usage_percent)
+
+
+STATE_TOKEN_REFRESH_FAILURES = "token_refresh_failures"
+STATE_TOKEN_REFRESHED_AT = "token_refreshed_at"
 
 
 class ThreadsTokenJob(Job):
@@ -308,10 +319,37 @@ class ThreadsTokenJob(Job):
             try:
                 token, expires_in = await self._client.refresh_long_lived_token(record.access_token)
             except ThreadsApiError as exc:
-                logger.warning("threads: refresh токена не удался (status=%s code=%s)", exc.status, exc.code)
+                failures = int(self._repo.get_state(STATE_TOKEN_REFRESH_FAILURES) or 0) + 1
+                self._repo.set_state(STATE_TOKEN_REFRESH_FAILURES, str(failures))
+                logger.warning("threads: refresh токена не удался (status=%s code=%s), попытка %d",
+                               exc.status, exc.code, failures)
+                if isinstance(exc, ThreadsTokenInvalid):
+                    await self._alerts.state(
+                        "token_refresh_invalid",
+                        "⛔ Threads: продлить токен нельзя — Meta считает его недействительным "
+                        f"(status={exc.status}, code={exc.code}). Нужна повторная авторизация "
+                        "(META_APP_SETUP.md, «OAuth / токен»). Сбор остановится, когда токен истечёт.",
+                    )
+                else:
+                    # одно уведомление в день, пока продление не восстановится
+                    await self._alerts.state(
+                        f"token_refresh_failed:{self._repo.local_day(now)}",
+                        f"⚠️ Threads: не удалось продлить токен (status={exc.status}, code={exc.code}), "
+                        f"попытка {failures}. Осталось {days_left:.1f} дн.; следующая попытка — через "
+                        f"{self._interval.total_seconds() / 3600:.0f} ч.",
+                    )
             else:
                 self._tokens.save(TokenRecord(token, now, now + timedelta(seconds=expires_in)))
+                self._repo.set_state(STATE_TOKEN_REFRESHED_AT, format_time(now))
+                failures = int(self._repo.get_state(STATE_TOKEN_REFRESH_FAILURES) or 0)
+                self._repo.set_state(STATE_TOKEN_REFRESH_FAILURES, "0")
                 logger.info("threads: токен обновлён, срок %.0f дн.", expires_in / 86400)
+                if failures:
+                    await self._alerts.state(
+                        f"token_refreshed:{format_time(now)[:10]}",
+                        f"✅ Threads: токен продлён после {failures} неудачных попыток, "
+                        f"новый срок — {expires_in / 86400:.0f} дн.",
+                    )
                 return
         if days_left <= self._cfg.api.token.warn_when_days_left:
             await self._alerts.state(

@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS fm_survey (
     drug TEXT,                   -- slug из списка | other | NULL (другой город)
     question TEXT,               -- availability | price | delivery | NULL
     is_test INTEGER NOT NULL DEFAULT 1,
-    lang TEXT                    -- ru | ka | en (v2)
+    lang TEXT,                   -- ru | ka | en (v2)
+    source TEXT                  -- канал по коду /start из белого списка (survey.START_SOURCES) | NULL
 );
 CREATE INDEX IF NOT EXISTS idx_fm_survey_day ON fm_survey (day);
 CREATE TABLE IF NOT EXISTS fm_contact (
@@ -55,7 +56,8 @@ CREATE TABLE IF NOT EXISTS fm_contact (
     manager_id INTEGER,          -- v2: Telegram id сотрудника
     updated_at TEXT,             -- v2
     cancel_hash TEXT,            -- v2: sha256 одноразового кода отзыва
-    day TEXT                     -- v2: локальная дата создания
+    day TEXT,                    -- v2: локальная дата создания
+    source TEXT                  -- канал по коду /start (общий код канала, не публикации) | NULL
 );
 CREATE TABLE IF NOT EXISTS fm_contact_log (
     id INTEGER PRIMARY KEY,
@@ -83,9 +85,9 @@ CREATE TABLE IF NOT EXISTS fm_state (key TEXT PRIMARY KEY, value TEXT);
 """
 
 _V2_COLUMNS = {
-    "fm_survey": (("lang", "TEXT"),),
+    "fm_survey": (("lang", "TEXT"), ("source", "TEXT")),
     "fm_contact": (("lang", "TEXT"), ("manager_id", "INTEGER"), ("updated_at", "TEXT"),
-                   ("cancel_hash", "TEXT"), ("day", "TEXT")),
+                   ("cancel_hash", "TEXT"), ("day", "TEXT"), ("source", "TEXT")),
 }
 
 # Статусы обращения.
@@ -231,11 +233,12 @@ class PharmBridgeStore:
     # ---- опрос ----
 
     def add_survey(self, *, city: str, drug: str | None, question: str | None, at: datetime,
-                   is_test: bool = True, lang: str | None = None) -> int:
+                   is_test: bool = True, lang: str | None = None, source: str | None = None) -> int:
         with self._conn:
             cur = self._conn.execute(
-                "INSERT INTO fm_survey (at, day, city, drug, question, is_test, lang) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (_iso(at), self._local_day(at), city, drug, question, int(is_test), lang),
+                "INSERT INTO fm_survey (at, day, city, drug, question, is_test, lang, source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (_iso(at), self._local_day(at), city, drug, question, int(is_test), lang, source),
             )
         return int(cur.lastrowid)
 
@@ -267,13 +270,14 @@ class PharmBridgeStore:
     def add_contact(
         self, *, drug: str, question: str, contact: str, consent_version: str, at: datetime,
         retention_days: int, is_test: bool = True, lang: str | None = None, cancel_hash: str | None = None,
+        source: str | None = None,
     ) -> int:
         with self._conn:
             cur = self._conn.execute(
                 "INSERT INTO fm_contact (at, drug, question, contact, consent_version, expires_at, is_test, lang, "
-                "updated_at, cancel_hash, day) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "updated_at, cancel_hash, day, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (_iso(at), drug, question, contact, consent_version, _iso(at + timedelta(days=retention_days)),
-                 int(is_test), lang, _iso(at), cancel_hash, self._local_day(at)),
+                 int(is_test), lang, _iso(at), cancel_hash, self._local_day(at), source),
             )
             contact_id = int(cur.lastrowid)
             self._log(contact_id, at, "client", "created", None)
@@ -316,6 +320,29 @@ class PharmBridgeStore:
             args.append(manager_id)
         sql = "SELECT COUNT(*) FROM fm_contact" + (" WHERE " + " AND ".join(where) if where else "")
         return int(self._conn.execute(sql, args).fetchone()[0])
+
+    def source_funnel(self, start: date, end: date) -> dict[str, dict[str, int]]:
+        """Канал (код /start) → опросы, обращения, обработанные обращения
+        (ответ дан / закрыто). Без канала — ключ «direct». Только счётчики."""
+        lo, hi = start.isoformat(), end.isoformat()
+        out: dict[str, dict[str, int]] = {}
+
+        def bucket(key):
+            return out.setdefault(key or "direct", {"surveys": 0, "contacts": 0, "answered": 0})
+
+        for source, n in self._conn.execute(
+            "SELECT source, COUNT(*) FROM fm_survey WHERE day BETWEEN ? AND ? GROUP BY source", (lo, hi),
+        ):
+            bucket(source)["surveys"] += int(n)
+        for source, status, n in self._conn.execute(
+            "SELECT source, status, COUNT(*) FROM fm_contact WHERE day BETWEEN ? AND ? AND status != ? "
+            "GROUP BY source, status", (lo, hi, DELETED),
+        ):
+            b = bucket(source)
+            b["contacts"] += int(n)
+            if status in (ANSWERED, CLOSED):
+                b["answered"] += int(n)
+        return out
 
     def status_counts(self) -> dict[str, int]:
         return dict(self._conn.execute("SELECT status, COUNT(*) FROM fm_contact GROUP BY status").fetchall())

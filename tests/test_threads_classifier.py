@@ -168,6 +168,54 @@ def test_classifier_examples(classifier, text, category, counted):
     assert result.counted is counted
 
 
+
+# Приоритетные формулировки владельца (лидогенерация, 28.12): класс
+# намерения определяется всегда, в учёт спроса попадает только Тбилиси.
+@pytest.mark.parametrize(
+    ("text", "category", "tbilisi_variant"),
+    [
+        ("Где купить Седжаро?", "PURCHASE_REQUEST", "Где купить Седжаро в Тбилиси?"),
+        ("Где найти Тирзетту?", "AVAILABILITY_REQUEST", "Где найти Тирзетту в Тбилиси?"),
+        ("Кто привезёт Оземпик из России?", "DELIVERY_REQUEST", "Кто привезет оземпик из России в Тбилиси?"),
+        ("В каких аптеках есть Семавик?", "AVAILABILITY_REQUEST", "В каких аптеках Тбилиси есть Семавик?"),
+        ("Нужна доставка лекарств из России.", "DELIVERY_REQUEST", "Нужна доставка лекарств из России в Тбилиси"),
+    ],
+)
+def test_priority_phrases_intent_and_tbilisi_only(classifier, text, category, tbilisi_variant):
+    without_city = classifier.classify_rules(text)
+    assert without_city.category == category
+    assert without_city.counted is False  # география не подтверждена
+    with_city = classifier.classify_rules(tbilisi_variant)
+    assert with_city.category == category
+    assert with_city.counted is True
+    assert with_city.geo == "TBILISI_CONFIRMED"
+
+
+@pytest.mark.parametrize(
+    ("text", "category", "product"),
+    [
+        ("Ищу Мунджаро в Тбилиси.", "AVAILABILITY_REQUEST", "Мунджаро"),
+        ("где купить сежаро тбилиси", "PURCHASE_REQUEST", "Седжаро"),
+        ("ищу монжаро тбилиси", "AVAILABILITY_REQUEST", "Мунджаро"),
+        ("аземпик тбилиси где взять", "AVAILABILITY_REQUEST", "Оземпик"),
+        ("sad vipovo ozempiki tbilisshi?", "AVAILABILITY_REQUEST", "Оземпик"),
+        ("სად ვიყიდო ოზემპიკი თბილისში?", "PURCHASE_REQUEST", "Оземпик"),
+        ("Where can I buy Mounjaro in Tbilisi?", "PURCHASE_REQUEST", "Мунджаро"),
+        ("Anyone bringing Ozempic from Russia to Tbilisi?", "DELIVERY_REQUEST", "Оземпик"),
+        ("Сколько стоит Тирзетта в Тбилиси?", "PRICE_REQUEST", "Тирзетта"),
+    ],
+)
+def test_priority_phrases_typos_translit_languages(classifier, text, category, product):
+    result = classifier.classify_rules(text)
+    assert result.category == category
+    assert result.counted is True
+    assert product in result.products
+
+
+def test_priority_phrases_seller_ads_and_experience_not_counted(classifier):
+    assert classifier.classify_rules("Продаю Мунджаро, Тбилиси, пишите в лс").category == "SELLER_AD"
+    assert classifier.classify_rules("Колю Семавик месяц, минус 4 кг").counted is False
+
 def test_classifier_result_json_shape(classifier):
     data = classifier.classify_rules("Где в Тбилиси купить Оземпик?").to_dict()
     for key in ("category", "relevance_score", "city", "geo_confidence", "products", "language", "demand_type"):

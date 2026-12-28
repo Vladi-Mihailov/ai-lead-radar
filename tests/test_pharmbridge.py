@@ -143,7 +143,8 @@ def test_survey_saved_anonymously_without_contact(flow, store):
     assert "записан анонимно" in r.text and "Мунджаро" in r.text and "доставка" in r.text
     assert store.survey_count() == 1 and store.contact_count(date(2026, 12, 1), date(2026, 12, 31)) == 0
     cols = {row[1] for row in store._conn.execute("PRAGMA table_info(fm_survey)")}
-    assert cols == {"id", "at", "day", "city", "drug", "question", "is_test", "lang"}
+    # source — код канала из белого списка (survey.START_SOURCES), не данные человека
+    assert cols == {"id", "at", "day", "city", "drug", "question", "is_test", "lang", "source"}
     assert all(str(CHAT) not in str(v) for _, v in _db_values(store))
 
 
@@ -526,3 +527,40 @@ def test_erased_contacts_do_not_remain_in_db_files(tmp_path):
         assert all(store.get_contact(i).contact == "" for i in ids)
     finally:
         store.close()
+
+
+# ---------------- канал привлечения по коду /start ----------------
+
+def test_start_source_whitelisted_and_counted_in_funnel(flow, store, clock):
+    from reader.pharmbridge_bot.handlers import route_message
+    # «/start threads» из ссылки t.me/<бот>?start=threads
+    r = route_message(flow, chat_id=CHAT, text="/start threads", has_media=False, username=None)
+    r = _press(flow, r, dict(i18n.LANG_BUTTONS)["ru"])
+    r = _press(flow, r, t("btn_start", "ru"))
+    r = _press(flow, r, t("btn_tbilisi", "ru"))
+    r = _press(flow, r, "Мунджаро")
+    r = _press(flow, r, "Доставка")
+    r = _press(flow, r, t("btn_operator", "ru"))
+    r = _press(flow, r, t("btn_agree", "ru"))
+    r = flow.text(CHAT, "+995 555 12 34 56")
+    _press(flow, r, t("btn_send", "ru"))
+    # неизвестный код и его отсутствие — «без кода», произвольная строка в БД не попадает
+    _walk_to_saved(flow, chat=CHAT + 1)
+    route_message(flow, chat_id=CHAT + 2, text="/start post_DAbc123_ivan", has_media=False, username=None)
+    assert flow._sessions[CHAT + 2].source is None
+    day = NOW.date()
+    funnel = store.source_funnel(day, day)
+    assert funnel["threads"] == {"surveys": 1, "contacts": 1, "answered": 0}
+    assert funnel["direct"]["surveys"] == 1
+    values = {v for _t, v in _db_values(store) if isinstance(v, str)}
+    assert "post_DAbc123_ivan" not in values
+    contact = store.contacts()[0]
+    assert store.set_status(contact.id, st.IN_PROGRESS, by=1, at=NOW)
+    assert store.set_status(contact.id, st.ANSWERED, by=1, at=NOW)
+    assert store.source_funnel(day, day)["threads"]["answered"] == 1
+
+
+def test_parse_start_source():
+    assert fm.parse_start_source("Threads") == "threads"
+    for bad in (None, "", "threads2", "post_123", "../x", "threads instagram"):
+        assert fm.parse_start_source(bad) is None

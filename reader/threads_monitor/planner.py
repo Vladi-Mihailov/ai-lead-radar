@@ -45,6 +45,7 @@ class QuerySpec:
     directions: tuple[str, ...]
     search_type: str
     min_interval_minutes: int
+    priority: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -92,21 +93,25 @@ def build_query_specs(directions: list[DirectionConfig], lexicons: dict[str, Lex
     направлений выполняется ОДИН раз (результат обрабатывают все)."""
     merged: dict[str, dict] = {}
     for d in directions:
-        items = list(d.all_queries())
+        prio = {(lang, text.strip().casefold()) for lang, text in d.all_priority_queries()}
+        items = list(d.all_priority_queries()) + list(d.all_queries())
         if d.include_product_queries and d.id in lexicons:
             items += product_query_texts(lexicons[d.id])
         for lang, text in items:
             key = query_key(text, lang, d.search_type)
             entry = merged.setdefault(key, {
                 "text": text, "language": lang, "directions": set(), "search_type": d.search_type,
-                "interval": d.poll_interval_minutes,
+                "interval": d.poll_interval_minutes, "priority": 1.0,
             })
+            if (lang, text.strip().casefold()) in prio:
+                entry["priority"] = max(entry["priority"], d.priority_weight)
             entry["directions"].add(d.id)
             entry["interval"] = min(entry["interval"], d.poll_interval_minutes)
     return [
         QuerySpec(
             key=key, text=e["text"], language=e["language"], directions=tuple(sorted(e["directions"])),
             search_type=e["search_type"], min_interval_minutes=e["interval"],
+            priority=e["priority"],
         )
         for key, e in merged.items()
     ]
@@ -183,7 +188,7 @@ class QueryPlanner:
                     continue
                 due = elapsed / interval
                 prior = 0.3 if state.runs < 3 else state.yield_ewma
-                score = due * (0.5 + 2.0 * prior)
+                score = due * (0.5 + 2.0 * prior) * spec.priority
             if best is None or score > best[0]:
                 best = (score, spec)
         return best[1] if best else None

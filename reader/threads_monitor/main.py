@@ -63,6 +63,12 @@ class Runtime:
         self.http = http
         self.lexicons = {}
         self.processors: dict[str, DirectionProcessor] = {}
+        self.queue_store = None
+        queue_intake = None
+        if cfg.operator_queue.enabled:
+            from reader.threads_monitor.operator_queue import OperatorQueueStore, QueueIntake
+            self.queue_store = OperatorQueueStore(self.repo.conn)
+            queue_intake = QueueIntake(self.queue_store, cfg.operator_queue)
         for d in cfg.enabled_directions():
             lexicon = build_lexicon(cfg, d)
             self.lexicons[d.id] = lexicon
@@ -74,6 +80,7 @@ class Runtime:
                 near_duplicate_window=NEAR_DUPLICATE_WINDOW,
                 near_duplicate_max_distance=cfg.storage.near_duplicate_max_distance,
                 unknown_reveal_at=lexicon.unknown_min_occurrences,
+                queue_intake=queue_intake if d.id == cfg.operator_queue.direction else None,
             )
         self.specs = build_query_specs(cfg.enabled_directions(), self.lexicons)
         self.planner = QueryPlanner(self.repo, cfg.api.budget)
@@ -105,7 +112,9 @@ class Runtime:
         # Клиент строится всегда: токен читается при каждом запросе, поэтому
         # токен, полученный через oauth_cli при работающем сервисе,
         # подхватывается без перезапуска (сбор ждёт его появления).
-        client = ThreadsApiClient(self.http, self.cfg.api, self.tokens.current_token) if self.http is not None else None
+        client = ThreadsApiClient(
+            self.http, self.cfg.api, self.tokens.current_token, with_permalink=self.cfg.operator_queue.enabled,
+        ) if self.http is not None else None
         if self.tokens.load() is None:
             logger.warning("threads: токен не настроен — сбор ждёт oauth_cli exchange")
         min_terms = {d: lex.unknown_min_occurrences for d, lex in self.lexicons.items()}

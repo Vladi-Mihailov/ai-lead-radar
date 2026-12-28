@@ -126,6 +126,37 @@ def _build_threads_panel(state_repository, is_trusted):
     return ThreadsController(panel, state_repository, is_trusted=is_trusted), repository
 
 
+def _build_operator_queue_store():
+    """(OperatorQueueConfig, OperatorQueueStore, closable) или (None, None, None).
+
+    Только при operator_queue.enabled в config/threads_directions.yaml
+    (по умолчанию выключено). Ошибка — режима просто нет, бот работает."""
+    if not THREADS_CONFIG_PATH.exists():
+        return None, None, None
+    try:
+        from reader.threads_monitor.config import load_threads_config
+        from reader.threads_monitor.operator_queue import OperatorQueueStore
+        from reader.threads_monitor.storage import ThreadsRepository
+        cfg = load_threads_config(THREADS_CONFIG_PATH, root=PROJECT_ROOT)
+        if not cfg.operator_queue.enabled:
+            return None, None, None
+        repository = ThreadsRepository(cfg.resolve(cfg.storage.db_file), timezone_name=cfg.timezone)
+        store = OperatorQueueStore(repository.conn)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Очередь обсуждений для операторов не подключена: %s", type(exc).__name__)
+        return None, None, None
+    logger.info("✔ Очередь обсуждений для операторов: %d оператор(ов)", len(cfg.operator_queue.operators))
+    return cfg.operator_queue, store, repository
+
+
+def _inline_buttons(rows):
+    """[(подпись, bytes callback | str https-ссылка)] → кнопки Telethon."""
+    return [
+        [Button.url(label, data) if isinstance(data, str) else Button.inline(label, data) for label, data in row]
+        for row in rows
+    ] or None
+
+
 def _build_pharmbridge_panel(state_repository, is_trusted, trusted_ids):
     """(PharmBridgeController, PharmBridgePanel, closables) или (None, None, []).
 
@@ -246,7 +277,20 @@ async def run() -> None:
     )
 
     client = TelegramClient(str(_SESSION_PATH), settings.telegram.api_id, settings.telegram.api_hash)
-    register(client, controller)
+    queue_cfg, queue_store, queue_repository = _build_operator_queue_store()
+    operator_queue = None
+    if queue_store is not None:
+        from reader.threads_monitor.operator_queue import OperatorQueueDispatcher
+
+        async def queue_send(chat_id: int, text: str, rows) -> int:
+            message = await client.send_message(chat_id, text, buttons=_inline_buttons(rows), link_preview=False)
+            return message.id
+
+        async def queue_edit(chat_id: int, message_id: int, text: str, rows) -> None:
+            await client.edit_message(chat_id, message_id, text, buttons=_inline_buttons(rows), link_preview=False)
+
+        operator_queue = OperatorQueueDispatcher(queue_store, queue_cfg, queue_send, queue_edit)
+    register(client, controller, operator_queue=operator_queue)
 
     async def send_to_operator(operator_id: int, reply) -> None:
         buttons = [[Button.inline(label, data) for label, data in row] for row in reply.inline_rows or []] or None
@@ -270,18 +314,25 @@ async def run() -> None:
         )
     notifier_task = None
     pharmbridge_task = None
+    queue_task = None
     try:
         await client.start(bot_token=token)
         logger.info("✔ Inviter admin bot подключён")
         notifier_task = asyncio.create_task(notifier.run_forever())
         if pharmbridge_notifier is not None:
             pharmbridge_task = asyncio.create_task(pharmbridge_notifier.run_forever())
+        if operator_queue is not None:
+            queue_task = asyncio.create_task(operator_queue.run_forever())
         await client.run_until_disconnected()
     finally:
         if notifier_task is not None:
             notifier_task.cancel()
         if pharmbridge_task is not None:
             pharmbridge_task.cancel()
+        if queue_task is not None:
+            queue_task.cancel()
+        if queue_repository is not None:
+            queue_repository.close()
         for closable in pharmbridge_closables:
             closable.close()
         dm_outreach_repository.close()

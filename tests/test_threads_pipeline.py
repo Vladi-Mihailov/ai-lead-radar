@@ -370,6 +370,44 @@ def test_query_specs_cover_three_languages(runtime):
     assert all(s.search_type == "RECENT" for s in runtime.specs)
 
 
+# ---------------- приоритетные запросы (лидогенерация) ----------------
+
+def test_priority_queries_loaded_and_polled_first(runtime):
+    d = runtime.cfg.direction("medicine_tbilisi")
+    texts = {q for _, q in d.all_priority_queries()}
+    for name in ("Седжаро", "Тирзетта", "Оземпик", "Мунджаро", "Семавик", "доставка лекарств из России"):
+        assert name in texts
+    assert {"ru", "en", "ka"} <= set(d.priority_queries)
+    prio = [s for s in runtime.specs if s.priority > 1.0]
+    assert prio and all(s.priority == d.priority_weight for s in prio)
+    # пока ни один запрос не выполнялся, первым идёт приоритетный
+    first = runtime.planner.next_query(NOW, runtime.specs, {"medicine_tbilisi"})
+    assert first is not None and first.priority > 1.0
+
+
+def test_priority_spec_outranks_equally_due_regular_spec(runtime):
+    prio = next(s for s in runtime.specs if s.priority > 1.0)
+    regular = next(s for s in runtime.specs if s.priority == 1.0)
+    last = NOW - timedelta(hours=3)
+    for spec in runtime.specs:
+        runtime.repo.record_query_run(spec.key, at=NOW - timedelta(minutes=1), results=0, relevant=0, last_post_ts=None)
+    for spec in (prio, regular):
+        runtime.repo.record_query_run(spec.key, at=last, results=0, relevant=0, last_post_ts=None)
+    chosen = runtime.planner.next_query(NOW, [regular, prio], {"medicine_tbilisi"})
+    assert chosen == prio
+
+
+@pytest.mark.parametrize("weight", ["0.5", "25", "много"])
+def test_config_rejects_bad_priority_weight(tmp_path, weight):
+    raw = CONFIG.read_text(encoding="utf-8")
+    original = "priority_weight: 3.0"
+    assert original in raw
+    bad = tmp_path / "threads.yaml"
+    bad.write_text(raw.replace(original, f"priority_weight: {weight}"), encoding="utf-8")
+    with pytest.raises(ThreadsConfigError):
+        load_threads_config(bad, root=PROJECT_ROOT)
+
+
 # ---------------- задачи ----------------
 
 class _FakeClient:
@@ -446,6 +484,60 @@ async def test_token_job_warns_before_expiry_without_secret(runtime):
     assert len(notifier.sent) == 1
     assert "SECRETTOKEN" not in notifier.sent[0][1]
     assert not await job.should_run(NOW + timedelta(hours=1))
+
+
+class _RefreshClient:
+    def __init__(self, exc=None):
+        self.exc = exc
+        self.calls = 0
+
+    async def refresh_long_lived_token(self, token):
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        return "REFRESHED-TOKEN-0987654321", 60 * 86400
+
+
+async def test_token_refresh_failure_alerts_admin_once_a_day_then_recovery(runtime):
+    notifier = LogNotifier()
+    runtime.tokens.save(TokenRecord("SECRETTOKEN-1234567890", NOW - timedelta(days=50), NOW + timedelta(days=9)))
+    client = _RefreshClient(exc=ThreadsApiError("boom", status=500, code=2))
+    job = ThreadsTokenJob(runtime.cfg, runtime.repo, runtime.tokens, client, notifier, clock=lambda: NOW)
+    await job.run()
+    assert client.calls == 1 and len(notifier.sent) >= 1
+    first = notifier.sent[-1][1]
+    assert "не удалось продлить" in first and "SECRETTOKEN" not in first and "status=500" in first
+    # тот же день, следующая попытка через 6 ч — без повторного уведомления
+    later = NOW + timedelta(hours=6)
+    job._clock = lambda: later
+    sent = len(notifier.sent)
+    await job.run()
+    assert client.calls == 2 and len(notifier.sent) == sent
+    # восстановилось — токен сохранён, администратор узнаёт об этом
+    client.exc = None
+    much_later = NOW + timedelta(hours=12)
+    job._clock = lambda: much_later
+    await job.run()
+    assert runtime.tokens.load(much_later).access_token == "REFRESHED-TOKEN-0987654321"
+    assert "продлён" in notifier.sent[-1][1] and "REFRESHED" not in notifier.sent[-1][1]
+
+
+async def test_token_refresh_invalid_token_asks_for_reauthorization(runtime):
+    notifier = LogNotifier()
+    runtime.tokens.save(TokenRecord("SECRETTOKEN-1234567890", NOW - timedelta(days=50), NOW + timedelta(days=9)))
+    client = _RefreshClient(exc=ThreadsTokenInvalid("bad", status=400, code=190))
+    job = ThreadsTokenJob(runtime.cfg, runtime.repo, runtime.tokens, client, notifier, clock=lambda: NOW)
+    await job.run()
+    assert "повторная авторизация" in notifier.sent[-1][1]
+
+
+async def test_token_not_refreshed_before_24h_or_far_from_expiry(runtime):
+    notifier = LogNotifier()
+    client = _RefreshClient()
+    runtime.tokens.save(TokenRecord("SECRETTOKEN-1234567890", NOW - timedelta(hours=2), NOW + timedelta(days=60)))
+    job = ThreadsTokenJob(runtime.cfg, runtime.repo, runtime.tokens, client, notifier, clock=lambda: NOW)
+    await job.run()
+    assert client.calls == 0 and notifier.sent == []
 
 
 async def test_daily_report_at_0900_tbilisi_once(runtime):

@@ -48,7 +48,13 @@ from reader.inviter_admin_bot.texts import ACCESS_DENIED_TEXT
 logger = logging.getLogger(__name__)
 
 
-def register(client: TelegramClient, controller: AdminBotController) -> None:
+QUEUE_CALLBACK_PREFIX = b"thq_"
+QUEUE_DISABLED_TEXT = "Очередь обсуждений выключена."
+
+
+def register(client: TelegramClient, controller: AdminBotController, *, operator_queue=None) -> None:
+    """operator_queue — OperatorQueueDispatcher (reader/threads_monitor/
+    operator_queue.py) или None, если режим выключен."""
     global _MAIN_MENU_EXTRA
     # Кнопки разделов Threads-аналитики в главном меню (пусто, если раздел
     # не подключён — меню прежнее).
@@ -66,6 +72,16 @@ def register(client: TelegramClient, controller: AdminBotController) -> None:
     @client.on(events.CallbackQuery(func=lambda e: e.is_private))
     async def _on_callback(event: events.CallbackQuery.Event) -> None:
         data = event.data
+
+        # Очередь обсуждений для операторов — namespace thq_: доступ
+        # (список операторов) и атомарное взятие проверяет диспетчер.
+        if data and data.startswith(QUEUE_CALLBACK_PREFIX):
+            if operator_queue is None:
+                await event.answer(QUEUE_DISABLED_TEXT)
+                return
+            result = await operator_queue.handle_callback(data, event.sender_id)
+            await event.answer(result.toast, alert=not result.ok)
+            return
 
         # "✅ Да, отправить" — реальная отправка ЛС (Telegram RPC, может
         # занять несколько секунд): сначала answer, потом результат.

@@ -243,6 +243,88 @@ async def test_own_post_ids_never_written_to_db(runtime):
             assert not any(isinstance(v, str) and "own900" in v for v in row), table
 
 
+class _Fresh(_Client):
+    """Своя публикация появилась ПОСЛЕ суточного чтения /me/threads."""
+
+    def __init__(self, posts, *, own, new_own=(), since_fails=False, since_supported=True):
+        super().__init__(posts, own=own)
+        self.new_own = set(new_own)
+        self.since_calls = []
+        self.since_fails = since_fails
+        if since_supported:
+            self.own_posts_since = self._since
+
+    async def _since(self, since):
+        self.since_calls.append(since)
+        if self.since_fails:
+            raise RuntimeError("network")
+        return set(self.new_own), True
+
+
+async def test_fresh_own_post_after_daily_refresh_is_not_foreign_and_not_counted(runtime):
+    spec = runtime.specs[0]
+    client = _Fresh([], own={"own9001"})
+    job = _job(runtime, client)
+    await _run(job, spec)                      # суточное чтение своих: own9001
+    later = NOW + timedelta(hours=2)
+    client.feed = [_post("own9002", -119)]     # опубликована нами минуту назад (относительно later)
+    client.new_own = {"own9002"}
+    job._clock = lambda: later
+    await _run(job, spec, now=later)
+    assert client.since_calls, "свежая публикация должна запустить дочитывание своих"
+    assert cov.rights(runtime.repo, later) != cov.RIGHTS_PUBLIC
+    assert job.last_stats.counted == 0
+    day = runtime.repo.local_day(later)
+    assert runtime.repo.counters("", day, day).get(cov.C_OWN_EXCLUDED) == 1
+
+
+async def test_fresh_foreign_post_confirms_public_after_own_sync(runtime):
+    spec = runtime.specs[0]
+    client = _Fresh([], own={"own9001"})
+    job = _job(runtime, client)
+    await _run(job, spec)
+    later = NOW + timedelta(hours=2)
+    client.feed = [_post("f77", -119)]
+    job._clock = lambda: later
+    await _run(job, spec, now=later)
+    assert cov.rights(runtime.repo, later) == cov.RIGHTS_PUBLIC
+    assert job.last_stats.counted == 1
+
+
+@pytest.mark.parametrize("kwargs", [dict(since_fails=True), dict(since_supported=False)])
+async def test_unverifiable_fresh_post_is_neither_foreign_nor_counted(runtime, kwargs):
+    spec = runtime.specs[0]
+    client = _Fresh([], own={"own9001"}, **kwargs)
+    job = _job(runtime, client)
+    await _run(job, spec)
+    later = NOW + timedelta(hours=2)
+    client.feed = [_post("x55", -119)]         # своя или чужая — проверить не удалось
+    job._clock = lambda: later
+    await _run(job, spec, now=later)
+    assert cov.rights(runtime.repo, later) != cov.RIGHTS_PUBLIC
+    assert job.last_stats.counted == 0
+
+
+async def test_own_list_failure_is_retried_soon_not_next_day(runtime):
+    calls = []
+
+    class _Flaky(_Client):
+        async def own_posts_scan(self, max_pages=20):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("temporary")
+            return {"own9001"}, True
+
+    spec = runtime.specs[0]
+    client = _Flaky([], own={"own9001"})
+    job = _job(runtime, client)
+    await _run(job, spec)
+    soon = NOW + timedelta(minutes=11)
+    job._clock = lambda: soon
+    await _run(job, spec, now=soon)
+    assert len(calls) == 2
+
+
 async def test_own_ids_fetched_at_most_daily(runtime):
     calls = []
 

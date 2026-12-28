@@ -222,6 +222,11 @@ class ThreadsRepository:
     def close(self) -> None:
         self._conn.close()
 
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """То же соединение для thr_opq_* (operator_queue.py)."""
+        return self._conn
+
     def local_day(self, moment: datetime) -> str:
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=timezone.utc)

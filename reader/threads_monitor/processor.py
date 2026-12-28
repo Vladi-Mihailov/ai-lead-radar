@@ -12,7 +12,7 @@
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from reader.threads_monitor.classifier import UNCERTAIN, DemandClassifier
@@ -32,6 +32,9 @@ class ThreadsPost:
     # True/False из поля is_reply; None — поле не пришло (тогда публикация
     # не может подтвердить права на чужие публикации).
     is_reply: bool | None = None
+    # Только в режиме очереди операторов (operator_queue.enabled): ссылка
+    # живёт в памяти и попадает в очередь лишь для спроса в Тбилиси.
+    permalink: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -44,6 +47,7 @@ class ProcessStats:
     counted: int = 0
     seller_ads: int = 0
     ai_calls: int = 0
+    queued: int = 0
 
     def merge(self, other: "ProcessStats") -> None:
         for name in self.__dataclass_fields__:
@@ -62,6 +66,7 @@ class DirectionProcessor:
         near_duplicate_window: timedelta = timedelta(hours=72),
         near_duplicate_max_distance: int = 3,
         unknown_reveal_at: int = 3,
+        queue_intake=None,
     ):
         self.direction_id = direction_id
         self._classifier = classifier
@@ -71,6 +76,7 @@ class DirectionProcessor:
         self._window = near_duplicate_window
         self._max_distance = near_duplicate_max_distance
         self._reveal_at = max(1, unknown_reveal_at)
+        self._queue = queue_intake
 
     async def process(self, posts: list[ThreadsPost], *, query_key: str | None, now: datetime | None = None) -> ProcessStats:
         now = now or datetime.now(timezone.utc)
@@ -104,6 +110,14 @@ class DirectionProcessor:
                 stats.counted += 1
             if result.category == "SELLER_AD":
                 stats.seller_ads += 1
+            if self._queue is not None:
+                # Сбой очереди операторов не должен ломать аналитику.
+                try:
+                    if self._queue.offer(self.direction_id, fp, post, result, now):
+                        stats.queued += 1
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("threads[%s]: очередь операторов недоступна (%s)", self.direction_id,
+                                   type(exc).__name__)
             if result.stage == "ai":
                 stats.ai_calls += 1
                 self._repo.incr(today, self.direction_id, "ai_calls", 1)

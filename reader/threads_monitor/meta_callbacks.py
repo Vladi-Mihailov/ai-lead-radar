@@ -21,7 +21,10 @@ Meta — и формат запроса Deauthorize. Поэтому подпис
 вызова удаляют токен и сбрасывают признак прав; в журнал удалений пишется
 только код подтверждения, время и статус — без user_id.
 
-Пути (GET, кроме двух POST):
+Пути (GET, кроме POST-вызовов Meta и формы поиска ревьюера):
+    /, /threads                          — описание приложения (docs/threads/legal/index.html)
+    /threads/terms                       — условия использования
+    /threads/review                      — страница для проверяющего Meta (review_demo.py; поиск — POST)
     /threads/privacy                     — политика конфиденциальности (docs/threads/legal)
     /threads/data-deletion-instructions  — инструкция по удалению данных
     /threads/oauth/callback              — redirect URI окна авторизации (код → data/threads/oauth_code.txt)
@@ -40,7 +43,7 @@ import json
 import os
 import secrets
 import string
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
@@ -97,12 +100,16 @@ class Response:
 
 
 LEGAL_DIR = Path(__file__).resolve().parent.parent.parent / "docs" / "threads" / "legal"
-LEGAL_PAGES = {"privacy": "privacy.html", "data-deletion-instructions": "data-deletion.html"}
+LEGAL_PAGES = {
+    "privacy": "privacy.html", "data-deletion-instructions": "data-deletion.html", "terms": "terms.html",
+    "home": "index.html",
+}
 
 
 class MetaCallbackHandler:
     def __init__(self, *, app_secrets: list[bytes], token_file: Path, deletion_log: Path, status_base_url: str,
-                 on_revoke=None, clock=lambda: datetime.now(timezone.utc), legal_dir: Path = LEGAL_DIR):
+                 on_revoke=None, clock=lambda: datetime.now(timezone.utc), legal_dir: Path = LEGAL_DIR,
+                 is_review_state=None):
         self._secrets = [s for s in app_secrets if s]
         self._token_file = Path(token_file)
         self._log = Path(deletion_log)
@@ -118,6 +125,9 @@ class MetaCallbackHandler:
         # доступа ДРУГИМ пользователем приложения (тестировщик, проверяющий
         # Meta) не должен стирать токен оператора.
         self._owner_file = self._token_file.parent / "token_owner"
+        # Авторизация со страницы ревьюера (review_demo.ReviewDemo.is_review_state):
+        # код проверяющего не сохраняется и не обменивается.
+        self._is_review_state = is_review_state
 
     def legal_page(self, name: str) -> Response:
         """Публичные страницы для App Review: политика и инструкция по удалению."""
@@ -137,6 +147,11 @@ class MetaCallbackHandler:
                 "Authorization cancelled", "No access was granted to Lead Radar. You can close this page."))
         code = (params.get("code") or [""])[0].split("#", 1)[0].strip()
         state = (params.get("state") or [""])[0].split("#", 1)[0].strip()
+        if code and self._is_review_state is not None and self._is_review_state(state):
+            return Response(200, "text/html; charset=utf-8", _page(
+                "Threads account connected (review)",
+                "Authorization completed. For this demo the authorization code is not stored or exchanged. "
+                "Return to /threads/review to continue."))
         expected = self._state_file.read_text(encoding="utf-8").strip() if self._state_file.exists() else ""
         if not code or not expected or not hmac.compare_digest(state.encode(), expected.encode()) \
                 or len(code) > 2048:
@@ -229,7 +244,7 @@ def _page(title: str, text: str) -> str:
             f"<body><h1>{escape(title)}</h1><p>{escape(text)}</p></body></html>")
 
 
-def handler_from_env(root: Path, *, on_revoke=None) -> MetaCallbackHandler:
+def handler_from_env(root: Path, *, on_revoke=None, is_review_state=None) -> MetaCallbackHandler:
     """Секреты — только из окружения (THREADS_APP_SECRET и, на случай если
     вызовы подписаны секретом приложения Meta, META_APP_SECRET)."""
     secrets_list = [os.environ.get(name, "").encode("utf-8") for name in ("THREADS_APP_SECRET", "META_APP_SECRET")]
@@ -237,10 +252,11 @@ def handler_from_env(root: Path, *, on_revoke=None) -> MetaCallbackHandler:
         app_secrets=secrets_list, token_file=root / "data" / "threads" / "token.json",
         deletion_log=root / "data" / "threads" / "deletion_requests.jsonl",
         status_base_url=os.environ.get("THREADS_CALLBACK_BASE_URL", "http://127.0.0.1:8099"), on_revoke=on_revoke,
+        is_review_state=is_review_state,
     )
 
 
-def serve(handler: MetaCallbackHandler, port: int) -> None:  # pragma: no cover — ручная локальная проверка
+def serve(handler: MetaCallbackHandler, port: int, review=None) -> None:  # pragma: no cover — ручная проверка
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlparse
 
@@ -264,6 +280,10 @@ def serve(handler: MetaCallbackHandler, port: int) -> None:  # pragma: no cover 
                 self._reply(handler.deauthorize(body))
             elif path == "/threads/data-deletion":
                 self._reply(handler.data_deletion(body))
+            elif path == "/threads/review" and review is not None:
+                import asyncio
+                status, html = asyncio.run(review.submit(body))
+                self._reply(Response(status, "text/html; charset=utf-8", html))
             else:
                 self._reply(Response(404, "text/plain", "not found"))
 
@@ -274,6 +294,11 @@ def serve(handler: MetaCallbackHandler, port: int) -> None:  # pragma: no cover 
                 self._reply(handler.status_page((parse_qs(parsed.query).get("code") or [""])[0]))
             elif path == "/threads/oauth/callback":
                 self._reply(handler.oauth_callback(parsed.query))
+            elif path == "/threads/review" and review is not None:
+                status, html = review.page()
+                self._reply(Response(status, "text/html; charset=utf-8", html))
+            elif path in ("", "/threads"):
+                self._reply(handler.legal_page("home"))
             elif path.startswith("/threads/") and path.removeprefix("/threads/") in LEGAL_PAGES:
                 self._reply(handler.legal_page(path.removeprefix("/threads/")))
             else:
@@ -292,7 +317,34 @@ def main() -> None:  # pragma: no cover
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent.parent
     if args.serve:
-        serve(handler_from_env(root, on_revoke=_revoke_rights(root)), args.port)
+        review = review_from_env(root)
+        handler = handler_from_env(root, on_revoke=_revoke_rights(root),
+                                   is_review_state=review.is_review_state)
+        serve(handler, args.port, review=review)
+
+
+def review_from_env(root: Path):  # pragma: no cover — обвязка процесса
+    """Страница ревьюера: поиск — токеном бизнес-аккаунта из data/threads/token.json,
+    только при заданном THREADS_REVIEW_ACCESS_CODE."""
+    from reader.threads_monitor.review_demo import ReviewDemo
+
+    async def search(query: str) -> list:
+        import httpx
+        from reader.threads_monitor.api_client import ThreadsApiClient
+        from reader.threads_monitor.config import load_threads_config
+        from reader.threads_monitor.token_store import TokenStore
+        cfg = load_threads_config(root / "config" / "threads_directions.yaml", root=root)
+        tokens = TokenStore(cfg.resolve(cfg.api.token.file), env_var=cfg.api.token.env_var,
+                            expires_env_var=cfg.api.token.expires_at_env_var)
+        async with httpx.AsyncClient() as http:
+            client = ThreadsApiClient(http, replace(cfg.api, max_pages_per_query=1), tokens.current_token,
+                                      with_permalink=True)
+            return (await client.keyword_search(query, search_type="TOP", limit=25)).posts
+
+    return ReviewDemo(
+        search=search, access_code=os.environ.get("THREADS_REVIEW_ACCESS_CODE", ""),
+        app_id=os.environ.get("THREADS_APP_ID", ""), redirect_uri=os.environ.get("THREADS_REDIRECT_URI", ""),
+    )
 
 
 def _revoke_rights(root: Path):  # pragma: no cover — обвязка процесса

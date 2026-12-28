@@ -81,9 +81,13 @@ C_TRUNCATED = "query_truncated"
 C_MISSED_RATE_LIMIT = "slots_missed_rate_limit"
 C_MISSED_ERROR = "slots_missed_error"
 C_RATE_LIMITED = "api_rate_limited"
+C_OWN_EXCLUDED = "own_posts_excluded"   # свои / неотличимые от своих — вне статистики спроса
 
 
 # ---------------- права доступа ----------------
+
+OWN_RETRY = timedelta(minutes=10)        # повтор чтения своих после ошибки
+OWN_SINCE_MARGIN = timedelta(minutes=2)  # запас на расхождение часов при дочитывании свежих своих
 
 class AccessTracker:
     """Права на чужие публикации — по факту выдачи (см. модуль)."""
@@ -93,7 +97,8 @@ class AccessTracker:
         self._refresh = refresh
         self._own: frozenset[str] | None = None
         self._own_complete = False
-        self._own_at: datetime | None = None
+        self._full_at: datetime | None = None   # последнее полное чтение (раз в refresh)
+        self._own_at: datetime | None = None    # список своих точен до этого момента
 
     async def refresh_own(self, fetch: Callable[[], Awaitable[Iterable[str]]] | None, now: datetime, *,
                           scan: Callable[[], Awaitable[tuple[Iterable[str], bool]]] | None = None) -> None:
@@ -101,9 +106,9 @@ class AccessTracker:
         id (старый интерфейс): полнота тогда считается подтверждённой."""
         if fetch is None and scan is None:
             return
-        if self._own_at is not None and now - self._own_at < self._refresh:
+        if self._full_at is not None and now - self._full_at < self._refresh:
             return
-        self._own_at = now
+        self._full_at = now
         try:
             if scan is not None:
                 ids, complete = await scan()
@@ -111,13 +116,46 @@ class AccessTracker:
                 ids, complete = await fetch(), True
             self._own = frozenset(str(x) for x in ids)
             self._own_complete = bool(complete)
+            self._own_at = now
         except Exception:  # noqa: BLE001 — без своих id права просто остаются неизвестными
             self._own = None
             self._own_complete = False
+            # повторить через OWN_RETRY, а не через сутки
+            self._own_at = None
+            self._full_at = now - self._refresh + OWN_RETRY
 
     @property
     def has_own_ids(self) -> bool:
         return self._own is not None
+
+    def is_own(self, post_id: str) -> bool:
+        return self._own is not None and str(post_id) in self._own
+
+    async def sync_recent(self, posts: Iterable, now: datetime,
+                          since_fetch: Callable[[int], Awaitable[tuple[Iterable[str], bool]]] | None) -> set[str]:
+        """Свежие публикации выдачи, которых нет в списке своих, могли быть
+        опубликованы нами ПОСЛЕ последнего чтения списка. Дочитываем свои
+        публикации с этого момента (лёгкий вызов). Возвращает id, которые
+        так и не удалось отличить от своих (дочитать не вышло) — их нельзя
+        ни считать чужими, ни учитывать в статистике."""
+        if self._own is None or self._own_at is None:
+            return set()
+        edge = self._own_at - OWN_SINCE_MARGIN
+        fresh = {str(p.id) for p in posts
+                 if str(p.id) not in self._own and getattr(p, "timestamp", None) is not None and p.timestamp >= edge}
+        if not fresh:
+            return set()
+        if since_fetch is None:
+            return fresh
+        try:
+            ids, complete = await since_fetch(int(edge.timestamp()))
+        except Exception:  # noqa: BLE001 — не вышло: свежие остаются неотличимыми
+            return fresh
+        self._own = self._own | frozenset(str(x) for x in ids)
+        if not complete:
+            return {pid for pid in fresh if pid not in self._own}
+        self._own_at = now
+        return set()
 
     def observe(self, posts: Iterable, now: datetime) -> str:
         """posts — пары (id, is_reply) или просто id (is_reply неизвестен).

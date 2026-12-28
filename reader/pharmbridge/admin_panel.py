@@ -244,6 +244,14 @@ class PharmBridgePanel:
             "",
             "ℹ️ Источники считают разное — публикации, ответы, наблюдения — и не суммируются.",
         ]
+        funnel = self._store.source_funnel(period.start, period.end)
+        if funnel:
+            from reader.pharmbridge.survey import START_SOURCES
+            lines += ["", "🔗 Каналы привлечения (код ссылки /start): опросы · заявки · обработано"]
+            for key in sorted(funnel, key=lambda k: -funnel[k]["contacts"]):
+                f = funnel[key]
+                label = START_SOURCES.get(key, "без кода" if key == "direct" else key)
+                lines.append(f"  {label}: {f['surveys']} · {f['contacts']} · {f['answered']}")
         if self.cfg.test_mode:
             lines.append("🧪 Опрос и обращения в тестовом режиме.")
         return "\n".join(lines)

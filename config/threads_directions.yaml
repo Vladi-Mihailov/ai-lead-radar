@@ -108,6 +108,26 @@ admin_panel:
   # отдельным решением (docs/threads/META_APP_SETUP.md, шаг 7).
   enabled: false
 
+operator_queue:
+  # Карточки публичных обсуждений спроса (только Тбилиси) авторизованным
+  # операторам в админ-боте: 🔗 открыть публикацию → ответить ВРУЧНУЮ от
+  # аккаунта бренда → отметить результат. Никаких автоматических сообщений.
+  # Выключено: публичный поиск возможен только после одобрения
+  # threads_keyword_search (App Review), включение — отдельное решение
+  # владельца (docs/threads/OPERATOR_QUEUE.md).
+  enabled: false
+  direction: medicine_tbilisi
+  # numeric Telegram user_id → подпись для статистики (без фамилий).
+  operators: {}
+  categories: [PURCHASE_REQUEST, AVAILABILITY_REQUEST, DELIVERY_REQUEST, PRICE_REQUEST]
+  geo: [TBILISI_CONFIRMED]
+  max_post_age_hours: 48      # более старые обсуждения в очередь не попадают
+  take_timeout_minutes: 120   # взято и не закрыто — возвращается в очередь
+  link_ttl_hours: 72          # незакрытая карточка истекает, ссылка стирается
+  poll_seconds: 20
+  stats_retention_days: 180   # строки очереди без ссылок — для статистики сотрудников
+  reply_account: "@pharmmosttbilisi"
+
 geo_file: config/threads/geo.yaml
 
 directions:
@@ -132,6 +152,55 @@ directions:
     budget_share: 1.0
     search_type: RECENT
     include_product_queries: true
+    # Приоритет владельца (29.12): Седжаро, Тирзетта, Оземпик, Мунджаро, Семавик,
+    # доставка из России. Поиск Threads не исправляет опечатки и не склоняет:
+    # частые опечатки, латиница и грузинская запись — отдельными запросами.
+    # Намерение (купить / наличие / цена / доставка / обсуждение / реклама)
+    # определяет классификатор, география — только Тбилиси (geo.count_in_main_stats).
+    priority_weight: 3.0
+    priority_queries:
+      ru:
+        - Седжаро
+        - Тирзетта
+        - Оземпик
+        - Мунджаро
+        - Семавик
+        - Седжаро Тбилиси
+        - Тирзетта Тбилиси
+        - Оземпик Тбилиси
+        - Мунджаро Тбилиси
+        - Семавик Тбилиси
+        - Оземпик из России
+        - Мунджаро из России
+        - доставка лекарств из России
+        - привезти лекарства из России
+        - сежаро
+        - седжара
+        - тирзета
+        - аземпик
+        - оземпек
+        - монжаро
+        - манджаро
+        - мунжаро
+        - семавек
+      en:
+        - sedzharo
+        - sejaro
+        - tirzetta
+        - semavik
+        - ozempik
+        - munjaro
+        - ozempic Tbilisi
+        - mounjaro Tbilisi
+      ka:
+        - ოზემპიკი
+        - მონჯარო
+        - მუნჯარო
+        - სემავიკი
+        - ტირზეტა
+        - სეჯარო
+        - ოზემპიკი თბილისში
+        - მაუნჯარო თბილისში
     queries:
       ru:
         - лекарства Тбилиси

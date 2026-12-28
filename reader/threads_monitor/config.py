@@ -121,6 +121,13 @@ class DirectionConfig:
     daily_report_time: str
     daily_report_recipients: tuple[int, ...]
     alert_recipients: tuple[int, ...]
+    # Приоритетные запросы (конкретные препараты, срочный спрос): опрашиваются
+    # чаще — вес умножает приоритет в планировщике.
+    priority_queries: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    priority_weight: float = 3.0
+
+    def all_priority_queries(self) -> list[tuple[str, str]]:
+        return [(lang, q) for lang, items in self.priority_queries.items() for q in items]
 
     def all_queries(self) -> list[tuple[str, str]]:
         """[(язык, запрос)] из конфигурации (без запросов по препаратам)."""
@@ -129,6 +136,40 @@ class DirectionConfig:
             for q in items:
                 out.append((lang, q))
         return out
+
+
+# Режим «обсуждения для операторов»: только эти категории спроса (никогда —
+# объявления продавцов, опыт применения, медицинские обсуждения).
+QUEUE_CATEGORIES = ("PURCHASE_REQUEST", "AVAILABILITY_REQUEST", "DELIVERY_REQUEST", "PRICE_REQUEST")
+QUEUE_GEO = ("TBILISI_CONFIRMED",)
+_OPERATOR_LABEL_RE = re.compile(r"^[\w .\-№#]{1,32}$")
+
+
+@dataclass(frozen=True)
+class OperatorQueueConfig:
+    """Карточки публичных обсуждений для авторизованных операторов
+    (reader/threads_monitor/operator_queue.py). Выключено по умолчанию:
+    нужны одобренный публичный поиск и отдельное решение владельца."""
+    enabled: bool = False
+    direction: str = ""
+    operators: tuple[tuple[int, str], ...] = ()
+    categories: tuple[str, ...] = QUEUE_CATEGORIES
+    geo: tuple[str, ...] = QUEUE_GEO
+    max_post_age_hours: int = 48
+    take_timeout_minutes: int = 120
+    link_ttl_hours: int = 72
+    poll_seconds: int = 20
+    stats_retention_days: int = 180
+    reply_account: str = ""
+
+    def operator_ids(self) -> tuple[int, ...]:
+        return tuple(uid for uid, _ in self.operators)
+
+    def operator_label(self, uid: int) -> str | None:
+        for oid, label in self.operators:
+            if oid == uid:
+                return label
+        return None
 
 
 @dataclass(frozen=True)
@@ -143,6 +184,7 @@ class ThreadsMonitorConfig:
     admin_panel_enabled: bool
     directions: tuple[DirectionConfig, ...]
     root: Path
+    operator_queue: OperatorQueueConfig = field(default_factory=OperatorQueueConfig)
 
     def direction(self, direction_id: str) -> DirectionConfig | None:
         for d in self.directions:
@@ -212,6 +254,16 @@ def _direction(raw: dict, allowed: tuple[int, ...]) -> DirectionConfig:
         str(lang): tuple(str(q).strip() for q in (items or []) if str(q).strip())
         for lang, items in (raw.get("queries") or {}).items()
     }
+    priority_queries = {
+        str(lang): tuple(str(q).strip() for q in (items or []) if str(q).strip())
+        for lang, items in (raw.get("priority_queries") or {}).items()
+    }
+    try:
+        priority_weight = float(raw.get("priority_weight", 3.0))
+    except (TypeError, ValueError) as exc:
+        raise ThreadsConfigError(f"{did}: priority_weight должен быть числом") from exc
+    if not 1.0 <= priority_weight <= 20.0:
+        raise ThreadsConfigError(f"{did}: priority_weight — от 1 до 20")
     return DirectionConfig(
         id=did,
         title=str(raw.get("title") or did),
@@ -232,6 +284,8 @@ def _direction(raw: dict, allowed: tuple[int, ...]) -> DirectionConfig:
         daily_report_time=time_str,
         daily_report_recipients=daily_recipients,
         alert_recipients=alert_recipients,
+        priority_queries=priority_queries,
+        priority_weight=priority_weight,
     )
 
 
@@ -330,6 +384,8 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
     if share > 1.0 + 1e-9:
         raise ThreadsConfigError(f"Сумма budget_share включённых направлений {share:.2f} > 1")
 
+    operator_queue = _operator_queue(raw.get("operator_queue") or {}, directions)
+
     scheduler = raw.get("scheduler") or {}
     return ThreadsMonitorConfig(
         api=api,
@@ -342,4 +398,63 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
         admin_panel_enabled=bool((raw.get("admin_panel") or {}).get("enabled", False)),
         directions=directions,
         root=root,
+        operator_queue=operator_queue,
     )
+
+
+def _int_in(raw: dict, key: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(raw.get(key, default))
+    except (TypeError, ValueError) as exc:
+        raise ThreadsConfigError(f"operator_queue.{key} должен быть целым числом") from exc
+    if not low <= value <= high:
+        raise ThreadsConfigError(f"operator_queue.{key}: от {low} до {high}")
+    return value
+
+
+def _operator_queue(raw: dict, directions: tuple[DirectionConfig, ...]) -> OperatorQueueConfig:
+    enabled = bool(raw.get("enabled", False))
+    operators: list[tuple[int, str]] = []
+    ops_raw = raw.get("operators") or {}
+    if not isinstance(ops_raw, dict):
+        raise ThreadsConfigError("operator_queue.operators: словарь {numeric user_id: подпись}")
+    for key, label in ops_raw.items():
+        try:
+            uid = int(key)
+        except (TypeError, ValueError) as exc:
+            raise ThreadsConfigError(f"operator_queue.operators: id должен быть числом: {key!r}") from exc
+        text = str(label or "").strip() or f"Оператор {len(operators) + 1}"
+        if not _OPERATOR_LABEL_RE.match(text):
+            raise ThreadsConfigError(f"operator_queue.operators[{uid}]: подпись — до 32 букв/цифр")
+        operators.append((uid, text))
+    categories = tuple(str(c) for c in (raw.get("categories") or QUEUE_CATEGORIES))
+    bad = sorted(set(categories) - set(QUEUE_CATEGORIES))
+    if bad:
+        raise ThreadsConfigError(f"operator_queue.categories: только категории спроса {list(QUEUE_CATEGORIES)}, лишние: {bad}")
+    geo = tuple(str(g) for g in (raw.get("geo") or QUEUE_GEO))
+    if set(geo) - set(QUEUE_GEO):
+        raise ThreadsConfigError("operator_queue.geo: только TBILISI_CONFIRMED (география — только Тбилиси)")
+    direction = str(raw.get("direction") or "")
+    reply_account = str(raw.get("reply_account") or "").strip()
+    if reply_account and not re.fullmatch(r"@[A-Za-z0-9._]{1,30}", reply_account):
+        raise ThreadsConfigError("operator_queue.reply_account: @username аккаунта бренда")
+    cfg = OperatorQueueConfig(
+        enabled=enabled,
+        direction=direction,
+        operators=tuple(operators),
+        categories=categories,
+        geo=geo,
+        max_post_age_hours=_int_in(raw, "max_post_age_hours", 48, 1, 168),
+        take_timeout_minutes=_int_in(raw, "take_timeout_minutes", 120, 10, 24 * 60),
+        link_ttl_hours=_int_in(raw, "link_ttl_hours", 72, 1, 168),
+        poll_seconds=_int_in(raw, "poll_seconds", 20, 5, 600),
+        stats_retention_days=_int_in(raw, "stats_retention_days", 180, 7, 730),
+        reply_account=reply_account,
+    )
+    if enabled:
+        if not operators:
+            raise ThreadsConfigError("operator_queue.enabled: нужен хотя бы один оператор")
+        d = next((x for x in directions if x.id == direction), None)
+        if d is None or not d.enabled:
+            raise ThreadsConfigError("operator_queue.direction: включённое направление из directions")
+    return cfg

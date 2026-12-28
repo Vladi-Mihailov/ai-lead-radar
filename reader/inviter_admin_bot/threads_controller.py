@@ -169,6 +169,8 @@ class ThreadsController:
         rows: InlineRows = [
             [(label, cb.view(d.id, code)) for label, code in row] for row in MENU_ITEMS
         ]
+        if self._panel.operator_queue_enabled(d):
+            rows.append([("🙋 Операторы", cb.view(d.id, cb.VIEW_OPERATORS))])
         return BotReply(text=f"{d.title}\n{state}\n\nВыберите отчёт:", inline_rows=rows)
 
     def _period_rows(self, d: DirectionConfig, view_code: str, current: str) -> InlineRows:
@@ -202,6 +204,7 @@ class ThreadsController:
                 cb.VIEW_PRODUCTS: panel.products_text,
                 cb.VIEW_DELIVERY: panel.delivery_text,
                 cb.VIEW_STATS: panel.stats_text,
+                cb.VIEW_OPERATORS: panel.operators_text,
             }[view_code]
             return BotReply(text=_with_prefix(prefix, render(d, period)), inline_rows=rows)
 

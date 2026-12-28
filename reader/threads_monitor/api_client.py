@@ -175,11 +175,15 @@ class ThreadsApiClient:
         token_provider: Callable[[], str | None],
         *,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        with_permalink: bool = False,
     ):
         self._http = http
         self._cfg = cfg
         self._token = token_provider
         self._sleep = sleep
+        # Только режим очереди операторов: поле permalink в keyword_search
+        # (в обычном режиме ссылки не запрашиваются вовсе).
+        self._with_permalink = with_permalink
 
     @property
     def base(self) -> str:
@@ -245,7 +249,7 @@ class ThreadsApiClient:
             "q": query,
             "search_type": search_type,
             "search_mode": "KEYWORD",
-            "fields": ",".join(self._cfg.fields),
+            "fields": ",".join(self._cfg.fields + (("permalink",) if self._with_permalink else ())),
             "limit": str(page_limit),
         }
         if since is not None:
@@ -278,9 +282,11 @@ class ThreadsApiClient:
                     result.skipped += 1
                     continue
                 reply = item.get("is_reply")
+                link = item.get("permalink") if self._with_permalink else None
                 result.posts.append(ThreadsPost(
                     id=post_id, text=text, timestamp=timestamp, media_type=item.get("media_type"),
                     is_reply=reply if isinstance(reply, bool) else None,
+                    permalink=link if isinstance(link, str) else None,
                 ))
             paging = payload.get("paging") if isinstance(payload, dict) else None
             after = None
@@ -305,6 +311,26 @@ class ThreadsApiClient:
         Ответы (replies) в /me/threads не входят."""
         url = f"{self.base}/me/threads"
         params = {"fields": "id", "limit": "100"}
+        out: set[str] = set()
+        for _ in range(max_pages):
+            response = await self._get(url, params)
+            payload = response.json() if response.content else {}
+            for item in (payload.get("data") if isinstance(payload, dict) else None) or []:
+                if isinstance(item, dict) and item.get("id"):
+                    out.add(str(item["id"]))
+            paging = payload.get("paging") if isinstance(payload, dict) else None
+            after = ((paging or {}).get("cursors") or {}).get("after") if isinstance(paging, dict) else None
+            if not after:
+                return out, True
+            params = dict(params, after=str(after))
+        return out, False
+
+    async def own_posts_since(self, since: int, *, max_pages: int = 3) -> tuple[set[str], bool]:
+        """Свои публикации верхнего уровня новее since (unix): 1–3 лёгких
+        вызова /me/threads. Нужен, чтобы своя свежая публикация в выдаче не
+        была принята за чужую (полный список читается раз в сутки)."""
+        url = f"{self.base}/me/threads"
+        params = {"fields": "id", "limit": "100", "since": str(int(since))}
         out: set[str] = set()
         for _ in range(max_pages):
             response = await self._get(url, params)
