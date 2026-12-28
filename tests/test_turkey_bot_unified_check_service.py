@@ -656,7 +656,7 @@ async def test_rendered_unified_result_contains_translated_text():
     )
 
     result = await service.check("A123AA123")
-    rendered = texts.format_unified_check_result(result)
+    rendered = texts.format_unified_check_details(result)  # строки штрафов — в «📋 Подробнее»
 
     assert "Стамбул" in rendered
     assert "Превышение скорости" in rendered

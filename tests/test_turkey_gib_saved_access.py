@@ -42,6 +42,19 @@ _OWNER = 101
 _STRANGER = 202
 _TRUSTED = 909
 
+# Экран результата (задача 28.12.2026): штрафы — категория «👮 Штрафы ГИБДД
+# Турции»; сохранённый результат GİB — с моментом той проверки («· данные на
+# …», дата — если не сегодня), без сохранённых данных — «нет данных».
+_FINES = "👮 Штрафы ГИБДД Турции"
+_SAVED_3000 = f"{_FINES} — 3 000 ₺ · данные на"
+# Своих данных нет, своего мониторинга нет (не 0 ₺ и не чужие данные).
+_NO_SAVED_LINE = f"{_FINES} — нет данных · нужен мониторинг"
+
+
+def _fines_line(reply):
+    [line] = [line for line in reply.text.split("\n") if line.startswith(_FINES)]
+    return line
+
 
 def _controller(repos, service, *, trusted=frozenset()):
     return ConversationController(
@@ -74,14 +87,21 @@ async def test_a_stranger_who_adds_the_plate_sees_no_foreign_saved_gib_and_no_fo
     controller = _controller(repos, service)
 
     reply = await controller.handle_car_action("check", car.id, chat_id=_STRANGER, telegram_user_id=_STRANGER)
-    assert "❔ сохранённых данных нет" in reply.text
+    assert _fines_line(reply) == _NO_SAVED_LINE
     assert "3 000" not in reply.text and "28.11" not in reply.text
+    # И в «📋 Подробнее» той же проверки — ни чужой суммы, ни даты.
+    details = await controller.handle_result_action(
+        "details", car.id, reply.result_screen.run_id, chat_id=_STRANGER, telegram_user_id=_STRANGER,
+    )
+    assert "данных о штрафах нет" in details.text
+    assert "3 000" not in details.text and "28.11" not in details.text
     assert _seen_ids(repos.runs, _STRANGER, _PLATE) == []
 
     history = await controller.handle_car_action("history", car.id, chat_id=_STRANGER, telegram_user_id=_STRANGER)
     text = "\n".join((history.text, *history.extra_texts))
     assert "3 000" not in text and "28.11" not in text  # чужой проверки владельца в истории нет
-    assert "без GİB (не запрашивался)" in text  # только своя ручная проверка
+    [own] = text.split("\n")[2:]  # только своя ручная проверка
+    assert own.endswith(" — ✅ задолженностей нет · штрафы не проверялись")
 
 
 async def test_the_owner_sees_the_own_saved_gib_and_it_counts_as_seen(tmp_path):
@@ -90,11 +110,19 @@ async def test_the_owner_sees_the_own_saved_gib_and_it_counts_as_seen(tmp_path):
     controller = _controller(repos, service)
 
     reply = await controller.handle_car_action("check", car.id, chat_id=_OWNER, telegram_user_id=_OWNER)
-    assert "3 000 ₺ (данные на 28.11.2026 21:00)" in reply.text
+    assert _fines_line(reply) == f"{_SAVED_3000} 28.11 21:00"
     assert len(_seen_ids(repos.runs, _OWNER, _PLATE)) == 1
+    details = await controller.handle_result_action(
+        "details", car.id, reply.result_screen.run_id, chat_id=_OWNER, telegram_user_id=_OWNER,
+    )
+    assert (
+        "ℹ️ В этой проверке штрафы не запрашивались: показан результат последней проверки штрафов — "
+        "28.11.2026 21:00. Мониторинг выключен — штрафы больше не обновляются. Включите мониторинг автомобиля."
+    ) in details.text.split("\n")
+    assert len(_seen_ids(repos.runs, _OWNER, _PLATE)) == 1  # «Подробнее» ничего не отмечает повторно
 
     history = await controller.handle_car_action("history", car.id, chat_id=_OWNER, telegram_user_id=_OWNER)
-    assert "28.11 21:00 — 3 000 ₺" in history.text
+    assert "28.11 21:00 — 🔴 3 000 ₺ · проверялись только штрафы" in history.text.split("\n")
 
 
 async def test_a_manager_sees_saved_gib_of_any_owner(tmp_path):
@@ -103,7 +131,7 @@ async def test_a_manager_sees_saved_gib_of_any_owner(tmp_path):
     controller = _controller(repos, service, trusted={_TRUSTED})
 
     reply = await controller.handle_car_action("check", car.id, chat_id=_TRUSTED, telegram_user_id=_TRUSTED)
-    assert "3 000 ₺ (данные на 28.11.2026 21:00)" in reply.text
+    assert _fines_line(reply) == f"{_SAVED_3000} 28.11 21:00"
 
 
 async def test_a_linked_client_sees_the_saved_gib_of_the_manager_car(tmp_path):
@@ -122,7 +150,8 @@ async def test_a_linked_client_sees_the_saved_gib_of_the_manager_car(tmp_path):
         fx.check.results.append(_linked_result(ProviderStatus.NO_DEBT, Decimal(0), _LINK_T0))
 
         reply = await controller.handle_car_action("check", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT)
-        assert "🚔 GİB (Штрафы) — 3 000 ₺ (данные на" in reply.text
+        # Проверка менеджера — 20.11 09:00 по Стамбулу, ручная — в тот же день.
+        assert _fines_line(reply) == f"{_SAVED_3000} 09:00"
     finally:
         fx.close()
 
@@ -144,7 +173,7 @@ async def _enable_after_manual_check(tmp_path, *, gib_answer, check_first):
         repos = _Repos(tmp_path)
         controller = _controller(repos, fx.service)
         reply = await controller.handle_car_action("check", car.id, chat_id=_OWNER, telegram_user_id=_OWNER)
-        assert "3 000 ₺ (данные на" in reply.text
+        assert _fines_line(reply).startswith(_SAVED_3000)
     fx.subscribe(_OWNER, _PLATE)
     await fx.run_day()
     return fx
@@ -191,7 +220,7 @@ async def test_a_linked_client_who_saw_the_saved_debt_does_not_get_it_after_unmu
         )
         fx.check.results.append(_linked_result(ProviderStatus.NO_DEBT, Decimal(0), _LINK_T0 + timedelta(hours=2)))
         reply = await controller.handle_car_action("check", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT)
-        assert "3 000 ₺ (данные на" in reply.text
+        assert _fines_line(reply).startswith(_SAVED_3000)
 
         fx.service.set_client_muted(telegram_user_id=_CLIENT, plate=_LINK_PLATE, muted=False)
         subscription = fx.subscriptions.get(telegram_user_id=_MANAGER, plate=_LINK_PLATE)
@@ -226,7 +255,8 @@ async def test_after_unlinking_the_client_no_longer_sees_the_manager_checks(tmp_
         fx.check.results.append(_linked_result(ProviderStatus.NO_DEBT, Decimal(0), _LINK_T0))
 
         reply = await controller.handle_car_action("check", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT)
-        assert "❔ сохранённых данных нет" in reply.text
+        assert _fines_line(reply) == _NO_SAVED_LINE
+        assert "500 ₺" not in reply.text  # долг GİB машины менеджера
         history = await controller.handle_car_action("history", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT)
         assert "500" not in "\n".join((history.text, *history.extra_texts))
     finally:
@@ -246,7 +276,8 @@ async def test_an_opened_but_unconfirmed_invite_gives_no_access(tmp_path):
         reply = await _gib_controller(fx).handle_car_action(
             "check", client_car.id, chat_id=_CLIENT, telegram_user_id=_CLIENT,
         )
-        assert "❔ сохранённых данных нет" in reply.text
+        assert _fines_line(reply) == _NO_SAVED_LINE
+        assert "500 ₺" not in reply.text  # долг GİB машины менеджера
     finally:
         fx.close()
 
@@ -289,4 +320,4 @@ async def test_a_failed_seen_mark_still_answers_the_user(tmp_path):
 
     repos.runs.mark_seen = broken
     reply = await _controller(repos, service).handle_car_action("check", car.id, chat_id=_OWNER, telegram_user_id=_OWNER)
-    assert "3 000 ₺ (данные на" in reply.text
+    assert _fines_line(reply).startswith(_SAVED_3000)

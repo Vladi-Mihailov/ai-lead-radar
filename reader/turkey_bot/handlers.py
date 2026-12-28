@@ -37,6 +37,7 @@ from reader.turkey_bot.keyboards import (
     debt_report_keyboard,
     decode_car_action_callback,
     decode_car_open_by_plate_callback,
+    decode_result_action_callback,
     decode_car_open_callback,
     decode_client_link_answer_callback,
     decode_client_link_callback,
@@ -58,6 +59,7 @@ from reader.turkey_bot.keyboards import (
     help_menu_keyboard,
     help_section_keyboard,
     main_menu_keyboard,
+    result_screen_keyboard,
     manager_car_detail_keyboard,
     manager_cars_page_keyboard,
     monitoring_offer_row,
@@ -196,6 +198,26 @@ def register(
                 return
             await event.answer()
             await _send_reply(event, reply, is_trusted=is_trusted, is_admin=is_admin, prefer_edit=True)
+            return
+
+        result_action = decode_result_action_callback(event.data)
+        if result_action is not None:
+            # «📋 Подробнее» / «⬅️ Назад» к результату: та же сохранённая
+            # проверка, без запроса к сайтам — правим сообщение на месте.
+            # Длинные подробности (несколько сообщений) — новыми сообщениями:
+            # экран результата остаётся, обрывков не будет.
+            action, car_id, run_id = result_action
+            reply = await controller.handle_result_action(
+                action, car_id, run_id, chat_id=event.chat_id, telegram_user_id=event.sender_id,
+            )
+            if reply is None:
+                await event.answer(UNKNOWN_BUTTON_TEXT, alert=True)
+                return
+            await event.answer()
+            await _send_reply(
+                event, reply, is_trusted=is_trusted, is_admin=is_admin,
+                prefer_edit=len(_split_telegram_text(reply.text)) == 1,
+            )
             return
 
         car_action = decode_car_action_callback(event.data)
@@ -545,6 +567,12 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
         return add_car_confirmation_keyboard(
             reply.check_now_confirmation_car_id, offer_client_link=reply.offer_client_link,
             offer_monitoring=reply.offer_monitoring_car_id is not None,
+        )
+    if reply.result_screen is not None and not has_extra:
+        screen = reply.result_screen
+        return result_screen_keyboard(
+            car_id=screen.car_id, run_id=screen.run_id, has_debt=screen.has_debt, details=screen.details,
+            cta_buttons=reply.cta_buttons, offer_monitoring_car_id=reply.offer_monitoring_car_id,
         )
     if reply.cta_buttons and not has_extra:
         return [[Button.url(label, url) for label, url in reply.cta_buttons], *_car_result_rows(reply)]

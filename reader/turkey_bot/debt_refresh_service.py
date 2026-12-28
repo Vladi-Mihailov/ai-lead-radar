@@ -55,7 +55,7 @@ from datetime import datetime
 
 from reader.turkey_bot.statistics_service import TurkeyDebtRow, TurkeyStatisticsService
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService
-from reader.turkey_bot.unified.models import OverallStatus, ProviderStatus
+from reader.turkey_bot.unified.models import OverallStatus, ProviderStatus, is_switched_off
 from reader.turkey_bot.unified.run_repository import TurkeyCheckRunRepository
 from reader.turkey_bot.user_cars_repository import TurkeyUserCarsRepository
 
@@ -238,8 +238,12 @@ class TurkeyDebtRefreshService:
                 elif result.overall_status == OverallStatus.PARTIAL:
                     partial_plates += 1
                     partial_car_numbers.append(plate)
+                    # Выключенный источник (Avrasya, TURKEY_AVRASYA_CHECKS) — не
+                    # «не ответил»: в сводку не попадает (см. unified/models.py::
+                    # is_switched_off).
                     partial_failed_providers.append(tuple(
-                        p.provider for p in result.providers if p.status == ProviderStatus.ERROR
+                        p.provider for p in result.providers
+                        if p.status == ProviderStatus.ERROR and not is_switched_off(p)
                     ))
                 else:
                     successful_plates += 1

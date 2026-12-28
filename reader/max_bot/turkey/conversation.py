@@ -221,7 +221,7 @@ class MaxTurkeyBot:
 
     def _check_reply(self, car: MaxTrCar, view: ManualCheckView) -> Reply:
         return Reply(
-            text=tr_texts.format_unified_check_result(
+            text=tr_texts.format_unified_check_full(
                 view.result, gib_not_requested=True, saved_gib=view.saved_gib, gib_state=view.gib_state,
                 next_pass=view.next_pass, last_known=view.last_known,
             ),

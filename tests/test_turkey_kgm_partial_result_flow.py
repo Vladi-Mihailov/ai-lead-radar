@@ -33,6 +33,7 @@ from reader.turkey_bot.texts import (
     _format_debt_provider_state,
     _format_try_amount,
     format_debt_refresh_summary,
+    format_unified_check_details,
     format_unified_check_result,
 )
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService, _kgm_outcome_to_result
@@ -389,22 +390,23 @@ async def test_manager_refresh_counts_partial_kgm_as_incomplete_and_keeps_known_
 # ---- texts.py: ответ пользователю ----
 
 def test_unified_text_shows_checked_debts_and_unchecked_section():
-    text = format_unified_check_result(_partial_run("40", "40"))
+    run = _partial_run("40", "40")
+    lines = format_unified_check_result(run).split("\n")
 
-    assert "Итоговая сумма может быть неполной" in text
-    assert (
-        f"🛣 KGM (Платные дороги, включая тунели) — ⚠️ проверено частично: по проверенным дорогам "
-        f"{_format_try_amount(Decimal(80))}; не проверено: Aydın-Denizli Otoyolu"
-    ) in text
-    assert "🛣 KGM (Платные дороги, включая тунели) (проверено частично, не проверено: Aydın-Denizli Otoyolu)" in text
+    assert f"🛣 Платные дороги и мосты — ⚠️ проверены не все дороги · найдено {_format_try_amount(Decimal(80))}" in lines
+    assert "🚇 Евразийский тоннель — 0 ₺" in lines  # раздел тоннеля ответил
+    assert f"💰 Итого к оплате — не менее {_format_try_amount(Decimal(80))}" in lines
+    details = format_unified_check_details(run)
+    assert "Не ответили: Aydın-Denizli Otoyolu." in details
+    assert details.count("GEBZE → İZMİT") == 2
 
 
 def test_unified_text_never_says_kgm_has_no_debt_when_a_section_is_unchecked():
     text = format_unified_check_result(_partial_run())
 
-    assert "по проверенным дорогам задолженностей нет; не проверено: Aydın-Denizli Otoyolu" in text
-    assert "🛣 KGM (Платные дороги, включая тунели) — задолженностей нет" not in text
-    assert "Итого:" not in text
+    assert "🛣 Платные дороги и мосты — ⚠️ проверены не все дороги" in text.split("\n")
+    assert "🛣 Платные дороги и мосты — 0 ₺" not in text
+    assert "💰 Итого к оплате — 0 ₺" not in text
 
 
 def test_unchecked_kgm_operator_section_is_named_in_full():
@@ -415,7 +417,9 @@ def test_unchecked_kgm_operator_section_is_named_in_full():
     )
     run = _unified(_provider("gib", ProviderStatus.NO_DEBT), _kgm_outcome_to_result(outcome, checked_at=_NOW))
 
-    text = format_unified_check_result(run)
+    details = format_unified_check_details(run)
 
-    assert "не проверено: Karayolları Genel Müdürlüğü" in text
-    assert "не проверено: KGM" not in text
+    assert "Не ответили: Государственные дороги и мосты (KGM)." in details
+    assert "Не ответили: KGM." not in details
+
+

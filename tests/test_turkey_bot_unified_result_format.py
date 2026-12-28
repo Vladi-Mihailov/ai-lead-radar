@@ -109,36 +109,40 @@ def test_overall_total_excludes_avrasya_matching_task_example():
 
 # ---- 2. Summary shows translated provider names with the exact labels ----
 
-def test_summary_shows_provider_labels_in_parentheses():
-    result = _build_example_result()
-    rendered = texts.format_unified_check_result(result)
+def test_main_screen_shows_three_categories_and_the_total():
+    """Тоннель — раздел KGM (в примере строк тоннеля нет): прямая проверка
+    Avrasya в итог не добавляется — итог 2 740 ₺, как сохранённый
+    total_amount, без задвоения."""
+    lines = texts.format_unified_check_result(_build_example_result()).split("\n")
 
-    assert "GİB (Штрафы)" in rendered
-    assert "Avrasya (Тунели)" in rendered
-    assert "KGM (Платные дороги, включая тунели)" in rendered
-    assert "Итого: 2 740 ₺" in rendered
+    assert lines[2] == texts.RESULT_STATUS_HAS_DEBT
+    assert lines[4:7] == [
+        "👮 Штрафы ГИБДД Турции — 80 ₺", "🚇 Евразийский тоннель — 0 ₺", "🛣 Платные дороги и мосты — 2 660 ₺",
+    ]
+    assert "💰 Итого к оплате — 2 740 ₺" in lines
+    assert not any("5 320" in line for line in lines)
 
 
 # ---- 3. "Детализация:" section is present ----
 
-def test_detail_section_header_present():
+def test_details_screen_has_its_header_and_the_main_screen_has_no_rows():
     result = _build_example_result()
-    rendered = texts.format_unified_check_result(result)
 
-    assert "Детализация:" in rendered
+    assert texts.format_unified_check_details(result).startswith(texts.DETAILS_HEADER)
+    main = texts.format_unified_check_result(result)
+    assert "Стоимость" not in main and "Сумма:" not in main
 
 
 def test_detail_section_absent_when_nothing_to_detail():
-    """Явное дополнение — если ни у одного provider'а нет items (все
-    NO_DEBT/ERROR), раздел "Детализация:" вообще не должен появляться."""
+    """Ни у одного провайдера нет строк — в «Подробнее» только категории."""
     result = _unified(
         _provider_result("gib", ProviderStatus.NO_DEBT),
         _provider_result("avrasya", ProviderStatus.NO_DEBT),
         _provider_result("kgm", ProviderStatus.ERROR, error_type="transport_error"),
     )
-    rendered = texts.format_unified_check_result(result)
+    details = texts.format_unified_check_details(result)
 
-    assert "Детализация:" not in rendered
+    assert "📅" not in details and "Стоимость" not in details
 
 
 # ---- 4. KGM structured item shows date/time, route, Стоимость, К оплате,
@@ -157,6 +161,7 @@ def test_kgm_item_detail_shows_all_structured_fields_when_present():
         "09.10.2025 13:41\n"
         "DİLİSKELESİ → LİMAN SGS\n"
         "Стоимость: 32 ₺\n"
+        "Штраф: 128 ₺\n"
         "К оплате: 160 ₺\n"
         "Без штрафа до: 18.11.2025"
     )
@@ -176,26 +181,26 @@ def test_kgm_item_detail_omits_deadline_when_absent_never_invents_it():
 
 def test_multiple_kgm_items_all_shown_in_detail_section():
     result = _build_example_result()
-    rendered = texts.format_unified_check_result(result)
+    details = texts.format_unified_check_details(result)
 
-    assert "09.10.2025 13:41" in rendered
-    assert "DİLİSKELESİ → LİMAN SGS" in rendered
-    assert "Без штрафа до: 18.11.2025" in rendered
-    assert "31.08.2026 15:44" in rendered
-    assert "GEREDE → TOPAĞAÇ SGS" in rendered
-    assert "Без штрафа до: 15.09.2026" in rendered
+    for expected in (
+        "📅 09.10.2025 13:41", "DİLİSKELESİ → LİMAN SGS", "Оплатить без штрафа до: 18.11.2025",
+        "📅 31.08.2026 15:44", "GEREDE → TOPAĞAÇ SGS", "Оплатить без штрафа до: 15.09.2026",
+    ):
+        assert expected in details
+        assert expected not in texts.format_unified_check_result(result)
 
 
 # ---- 5. Avrasya is not lost from the detail section despite being
 # excluded from the overall total ----
 
-def test_avrasya_still_appears_in_detail_section_despite_exclusion_from_total():
+def test_a_different_direct_avrasya_answer_is_explained_but_never_added_to_the_total():
     result = _build_example_result()
-    rendered = texts.format_unified_check_result(result)
+    details = texts.format_unified_check_details(result)
 
-    assert "Avrasya (Тунели)" in rendered
-    assert "HGS" in rendered
-    assert "2 580 ₺" in rendered  # собственная сумма Avrasya видна как есть
+    assert texts.TUNNEL_SOURCES_DIFFER_NOTE.format(amount="2 580 ₺") in details
+    assert "💰 Итого к оплате — 2 740 ₺" in details
+    assert "5 320" not in details
 
 
 def test_avrasya_provider_result_keeps_its_own_total_amount_unchanged():
@@ -218,12 +223,14 @@ def test_partial_formatting_still_safe_with_new_layout():
             items=(DebtItem(reference=None, amount=Decimal(160), description="09.10.2025 13:41\nA → B\nСтоимость: 32 ₺\nК оплате: 160 ₺"),),
         ),
     )
-    rendered = texts.format_unified_check_result(result)
+    lines = texts.format_unified_check_result(result).split("\n")
 
-    assert "Итого: 160" not in rendered
-    assert "Итоговая сумма может быть неполной" in rendered
-    assert "GİB (Штрафы) — ⚠️ временно не удалось проверить" in rendered
-    assert "Детализация:" in rendered  # KGM всё ещё детализирован, несмотря на PARTIAL
+    assert f"👮 Штрафы ГИБДД Турции — {texts.CATEGORY_UNAVAILABLE_TEXT}" in lines
+    assert "💰 Итого к оплате — не менее 160 ₺" in lines
+    assert texts.RESULT_INCOMPLETE_WARNING in lines
+    details = texts.format_unified_check_details(result)
+    assert "📅 09.10.2025 13:41" in details  # KGM всё ещё детализирован
+    assert "Причина: сайт не пропустил автоматическую проверку." in details
 
 
 def test_error_formatting_still_safe_with_new_layout():
@@ -234,9 +241,11 @@ def test_error_formatting_still_safe_with_new_layout():
     )
     rendered = texts.format_unified_check_result(result)
 
-    assert "Итого:" not in rendered
-    assert "Итоговая сумма не определена" in rendered
-    assert "Детализация:" not in rendered
+    assert texts.RESULT_STATUS_FAILED in rendered
+    assert "💰 Итого к оплате — не определено" in rendered
+    assert "🕐 Попытка проверки" in rendered
+    assert "0 ₺" not in rendered
+    assert "Стоимость" not in texts.format_unified_check_details(result)
 
 
 # ---- Cross-check: production formula must never re-introduce GIB +

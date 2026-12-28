@@ -263,7 +263,11 @@ class MaxTurkeyMonitoringHook:
                 if provider_result.provider not in changed:
                     self._repository.set_seen(subscription.id, provider_result)
             messages.extend(
-                (format_change_notification(current.plate, change), by_provider[change.provider]) for change in changes
+                (
+                    format_change_notification(current.plate, change, current=by_provider[change.provider]),
+                    by_provider[change.provider],
+                )
+                for change in changes
             )
 
         sent = failed = 0

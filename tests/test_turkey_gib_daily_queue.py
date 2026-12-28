@@ -42,7 +42,14 @@ from reader.turkey_bot.monitoring.subscription_repository import (  # noqa: E402
     TurkeyMonitoringSubscriptionRepository,
 )
 from reader.turkey_bot.statistics_service import TurkeyStatisticsService  # noqa: E402
-from reader.turkey_bot.texts import format_debt_refresh_summary, format_history_messages  # noqa: E402
+from reader.turkey_bot.texts import (  # noqa: E402
+    RESULT_FINES_NO_DATA_WARNING,
+    RESULT_STATUS_HAS_DEBT,
+    RESULT_STATUS_INCOMPLETE,
+    RESULT_STATUS_NO_DEBT,
+    format_debt_refresh_summary,
+    format_history_messages,
+)
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService  # noqa: E402
 from reader.turkey_bot.unified.models import (  # noqa: E402
     OverallStatus,
@@ -733,10 +740,23 @@ async def test_manual_check_does_not_contact_gib_and_shows_the_saved_result_with
 
     assert gib.factory_calls == 0 and gib.submits == [] and budget.used_today() == 0
     assert avrasya.submits == [_PLATE] and kgm.submits == [_PLATE]
-    assert "🚔 GİB (Штрафы) — 3 000 ₺ (данные на 28.11.2026 21:07)" in reply.text
-    assert "последняя успешная проверка GİB — 28.11.2026 21:07" in reply.text
-    assert "не обновлялись в реальном времени" in reply.text
-    assert "Итого: 3 150 ₺" in reply.text
+    lines = reply.text.split("\n")
+    # Сохранённые штрафы — с моментом той проверки и входят в итог.
+    assert lines[2] == RESULT_STATUS_HAS_DEBT
+    assert lines[4:7] == [
+        "👮 Штрафы ГИБДД Турции — 3 000 ₺ · данные на 28.11 21:07",
+        "🚇 Евразийский тоннель — 0 ₺",
+        "🛣 Платные дороги и мосты — 150 ₺",
+    ]
+    assert "💰 Итого к оплате — 3 150 ₺" in lines
+    details = await _controller(repos, service).handle_result_action(
+        "details", car.id, reply.result_screen.run_id, chat_id=7, telegram_user_id=7,
+    )
+    assert (
+        "ℹ️ В этой проверке штрафы не запрашивались: показан результат последней проверки штрафов — "
+        "28.11.2026 21:07. Мониторинг выключен — штрафы больше не обновляются. Включите мониторинг автомобиля."
+    ) in details.text.split("\n")
+    assert gib.factory_calls == 0 and budget.used_today() == 0  # «Подробнее» GİB тоже не запрашивает
     assert reply.cta_buttons  # долг GİB по сохранённым данным — кнопки оплаты
     saved_run = repos.runs.get_latest_for_owner(plate=_PLATE, telegram_user_id=7)
     assert saved_run.provider_result("gib") is None  # ручная проверка не пишет результат GİB
@@ -752,10 +772,16 @@ async def test_manual_check_without_saved_gib_says_so_honestly(tmp_path):
     reply = await _controller(repos, service).handle_car_action("check", car.id, chat_id=7, telegram_user_id=7)
 
     assert gib.factory_calls == 0
-    assert "🚔 GİB (Штрафы) — ❔ сохранённых данных нет" in reply.text
-    assert "сохранённых данных GİB нет" in reply.text
-    assert "Итоговая сумма может быть неполной" in reply.text
-    assert "задолженностей нет" not in reply.text.split("🚇")[0]
+    lines = reply.text.split("\n")
+    # Нет данных о штрафах — не «долга нет» и не 0 ₺: итог не определён.
+    assert lines[2] == RESULT_STATUS_INCOMPLETE
+    assert lines[4] == "👮 Штрафы ГИБДД Турции — нет данных · нужен мониторинг"
+    assert lines[-4:-2] == ["💰 Итого к оплате — не определено", RESULT_FINES_NO_DATA_WARNING]
+    assert RESULT_STATUS_NO_DEBT not in lines and "💰 Итого к оплате — 0 ₺" not in lines
+    details = await _controller(repos, service).handle_result_action(
+        "details", car.id, reply.result_screen.run_id, chat_id=7, telegram_user_id=7,
+    )
+    assert "Мониторинг этого автомобиля выключен, поэтому данных о штрафах нет." in details.text
 
 
 async def test_mass_refresh_uses_no_gib_quota_and_keeps_known_gib_debts(tmp_path):
@@ -791,7 +817,7 @@ def test_history_marks_checks_without_gib():
     run = UnifiedCheckResult(plate=_PLATE, started_at=at, finished_at=at, overall_status=OverallStatus.NO_DEBT,
                              total_amount=Decimal(0), providers=(kgm,))
     text = format_history_messages(_PLATE, [run])[0]
-    assert "без GİB (не запрашивался): задолженностей не найдено" in text
+    assert text.split("\n")[-1] == "29.11 21:00 — ✅ задолженностей нет · штрафы не проверялись"
 
 
 # ---- Тестовый клон и разработческие скрипты не обращаются к GİB ----

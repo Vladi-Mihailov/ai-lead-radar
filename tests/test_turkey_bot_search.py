@@ -470,10 +470,11 @@ async def test_search_shows_gib_avrasya_kgm_and_authoritative_total(fx):
 
     reply = await _search(fx, "M295YB196")
 
-    assert "GİB" in reply.text
-    assert "Avrasya" in reply.text or "Тунели" in reply.text
-    assert "KGM" in reply.text or "Дороги" in reply.text
-    assert "2 740" in reply.text or "2740" in reply.text
+    lines = reply.text.split("\n")
+    assert "👮 Штрафы ГИБДД Турции — 80 ₺" in lines
+    assert "🚇 Евразийский тоннель — 0 ₺" in lines  # тоннель — раздел KGM
+    assert "🛣 Платные дороги и мосты — 2 660 ₺" in lines
+    assert "💰 Итого к оплате — 2 740 ₺" in lines
     assert "5 320" not in reply.text and "5320" not in reply.text  # НЕ задвоено
 
 
@@ -494,7 +495,8 @@ async def test_search_partial_shows_partial_not_definitive_total(fx):
 
     reply = await _search(fx, "M295YB196")
 
-    assert "может быть неполной" in reply.text
+    assert texts.RESULT_INCOMPLETE_WARNING in reply.text
+    assert "💰 Итого к оплате — не менее 80 ₺" in reply.text
 
 
 # ---- 20. ERROR does not become 0 ----
@@ -514,8 +516,8 @@ async def test_search_error_does_not_become_zero(fx):
 
     reply = await _search(fx, "M295YB196")
 
-    assert "Итоговая сумма не определена" in reply.text
-    assert "Итого: 0" not in reply.text
+    assert "💰 Итого к оплате — не определено" in reply.text
+    assert "Итого к оплате — 0 ₺" not in reply.text
 
 
 async def test_search_never_checked_shows_honest_placeholder_not_zero(fx):

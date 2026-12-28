@@ -134,6 +134,10 @@ async def test_client_linked_to_two_owners_gets_one_message(fx):
 
 # ---- #5: часть сообщений не доставлена ----
 
+# Заголовок уведомления KGM (monitoring/notification_texts.py).
+_KGM_NOTICE = "Платные дороги, мосты и Евразийский тоннель"
+
+
 async def test_partial_delivery_resends_only_what_failed(fx):
     car, _ = await fx.manager_car()
     await fx.link_client(car)
@@ -145,7 +149,7 @@ async def test_partial_delivery_resends_only_what_failed(fx):
             self.sent = []
 
         async def send(self, *, telegram_chat_id, text):
-            if telegram_chat_id == _CLIENT and "KGM" in text:
+            if telegram_chat_id == _CLIENT and _KGM_NOTICE in text:
                 raise RuntimeError("blocked")
             self.sent.append((telegram_chat_id, text))
 
@@ -154,7 +158,7 @@ async def test_partial_delivery_resends_only_what_failed(fx):
     fx.check.results.append(result)
     await fx.monitoring.run_scheduled_batch("21:00")
     client_first = [text for chat, text in flaky.sent if chat == _CLIENT]
-    assert len(client_first) == 1 and "KGM" not in client_first[0]
+    assert len(client_first) == 1 and _KGM_NOTICE not in client_first[0]
 
     fx.monitoring._notifier = fx.notifier
     _due_again(fx)
@@ -162,7 +166,7 @@ async def test_partial_delivery_resends_only_what_failed(fx):
     fx.check.results.append(_multi(_provider("gib", Decimal(800), later), _provider("kgm", Decimal(70), later), at=later))
     await fx.monitoring.run_scheduled_batch("21:00")
     client_second = [text for chat, text in fx.notifier.sent if chat == _CLIENT]
-    assert len(client_second) == 1 and "KGM" in client_second[0]  # только недоставленное, без повтора GİB
+    assert len(client_second) == 1 and _KGM_NOTICE in client_second[0]  # только недоставленное, без повтора GİB
 
 
 # ---- #7, #8: экран подтверждения ----

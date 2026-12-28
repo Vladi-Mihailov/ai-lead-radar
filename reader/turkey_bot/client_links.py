@@ -804,7 +804,9 @@ class TurkeyLinkedClientNotifier:
         failed: set[str] = set()
         for change in detect_changes(previous, result):
             try:
-                await notifier.send(telegram_chat_id=client, text=format_change_notification(plate, change))
+                await notifier.send(telegram_chat_id=client, text=format_change_notification(
+                    plate, change, current=result.provider_result(change.provider),
+                ))
             except Exception:
                 failed.add(change.provider)
                 logger.exception("Turkey linked client: не удалось отправить уведомление (link_id=%s)", link.id)
