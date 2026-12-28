@@ -142,12 +142,20 @@ operator_queue:
   # numeric Telegram user_id → {name: подпись без фамилии, role: admin|operator}.
   # admin — весь раздел (статистика, Excel, словарь, сбор, состав операторов)
   # и уведомления о зависшей очереди; operator — очередь, история, свои
-  # уведомления. Все перечисленные получают карточки (каждый может выключить
-  # уведомления в ⚙️). id сверены с users.db проекта 28.12.2026.
+  # уведомления, только в направлении «💊 Медицина | Тбилиси» (не доверенные
+  # администраторы админ-бота: остальные разделы им недоступны).
+  # Уведомления ленты получают те из LEAD_FORWARD_TO, у кого здесь есть роль
+  # (каждый может выключить их в ⚙️). Владимир и Автострахование не входят в
+  # LEAD_FORWARD_TO: им — раздел, статистика, отчёты и сигналы о зависшей
+  # очереди, а не лента.
   operators:
     685137235: {name: Владимир, role: admin}
     7603387662: {name: Автострахование, role: admin}
-    410811386: {name: Алёна, role: operator}
+    # Получатели Telegram-лидов (LEAD_FORWARD_TO), решение владельца 29.12.
+    8779341985: {name: alog7575, role: operator}
+    6557324579: {name: ao777oa777, role: operator}   # id из кэша сессии reader — сверить при первом входе
+    410811386: {name: Алёна, role: operator}         # @alenaogir
+    8847286898: {name: bdlapq, role: operator}
   categories: [PURCHASE_REQUEST, AVAILABILITY_REQUEST, DELIVERY_REQUEST, PRICE_REQUEST]
   geo: [TBILISI_CONFIRMED]
   max_post_age_hours: 48      # более старые обсуждения в очередь не попадают
