@@ -141,6 +141,13 @@ _SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS thr_opq_log_at ON thr_opq_log (at)",
+    # Служебные отметки (heartbeat диспетчера админ-бота для контроля здоровья).
+    """
+    CREATE TABLE IF NOT EXISTS thr_opq_meta (
+        key         TEXT PRIMARY KEY,
+        value       TEXT NOT NULL
+    )
+    """,
     # Настройка сотрудника: присылать ли новые карточки (по умолчанию — да).
     """
     CREATE TABLE IF NOT EXISTS thr_opq_prefs (
@@ -577,6 +584,23 @@ class OperatorQueueStore:
         ).fetchall()
         return [_item(r) for r in rows]
 
+    def stale_count(self, now: datetime, older_than: timedelta) -> int:
+        return int(self._conn.execute(
+            "SELECT COUNT(*) FROM thr_opq_items WHERE status = 'new' AND created_at < ?",
+            (_fmt(now - older_than),),
+        ).fetchone()[0])
+
+    def heartbeat(self, now: datetime) -> None:
+        self._conn.execute(
+            "INSERT INTO thr_opq_meta (key, value) VALUES ('dispatcher_at', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (_fmt(now),),
+        )
+        self._conn.commit()
+
+    def heartbeat_at(self) -> datetime | None:
+        row = self._conn.execute("SELECT value FROM thr_opq_meta WHERE key = 'dispatcher_at'").fetchone()
+        return _parse(row[0]) if row else None
+
     def mark_alerted(self, item_ids: list[int], now: datetime) -> None:
         for item_id in item_ids:
             self._conn.execute("UPDATE thr_opq_items SET alerted_at = ? WHERE id = ?", (_fmt(now), item_id))
@@ -976,6 +1000,7 @@ class OperatorQueueDispatcher:
                     for admin_id in self._admins():
                         await self._safe_send(admin_id, text, self._back or [])
                     self._store.mark_alerted([i.id for i in stale], now)
+            self._store.heartbeat(now)
             self.last_check_at = now
             return sent
 

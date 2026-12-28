@@ -41,6 +41,7 @@ from reader.threads_monitor.jobs import (  # noqa: E402
     ThreadsMaintenanceJob,
     ThreadsTokenJob,
 )
+from reader.threads_monitor.health import ThreadsHealthJob  # noqa: E402
 from reader.threads_monitor.notifier import BotApiNotifier, LogNotifier  # noqa: E402
 from reader.threads_monitor.planner import QueryPlanner, build_query_specs  # noqa: E402
 from reader.threads_monitor.processor import DirectionProcessor, ThreadsPost  # noqa: E402
@@ -125,6 +126,7 @@ class Runtime:
                 self.cfg, self.repo, notifier, min_term_occurrences=min_terms, token_store=self.tokens, specs=self.specs,
             ),
             ThreadsMaintenanceJob(self.cfg, self.repo, text_window=NEAR_DUPLICATE_WINDOW),
+            ThreadsHealthJob(self.cfg, self.repo, self.tokens, notifier),
         ]
 
 
