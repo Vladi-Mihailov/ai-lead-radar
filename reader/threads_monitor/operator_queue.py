@@ -200,7 +200,7 @@ def _parse(value: str | None) -> datetime | None:
 
 
 # Демонстрация и тесты на синтетике: домен .invalid (RFC 2606) никогда не
-# ведёт к реальному аккаунту; демо-бот (scripts/threads_operator_demo_bot.py)
+# ведёт к реальному аккаунту; демо-режим админ-бота (threads_monitor/demo_mode.py)
 # ведёт на страницу бренда с ?demo=N. Принимается только у хранилища с demo=True.
 DEMO_LINK_RE = re.compile(
     r"^(?:https://threads\.demo\.invalid/post/[A-Z0-9-]{3,32}"

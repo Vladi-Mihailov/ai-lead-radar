@@ -86,11 +86,17 @@ class ThreadsController:
         *,
         is_trusted: Callable[[int], bool],
         trusted_ids: tuple[int, ...] = (),
+        demo_available: bool = False,
     ):
         self._panel = panel
         self._states = state_repository
         self._is_trusted = is_trusted
         self._trusted_ids = tuple(trusted_ids)
+        self._demo_available = demo_available
+
+    @property
+    def panel(self) -> ThreadsPanelService:
+        return self._panel
 
     # ---- доступ ----
 
@@ -173,7 +179,7 @@ class ThreadsController:
         role = self.role(telegram_user_id, direction.id)
         if role is None:
             return _denied()
-        admin_only = parsed.kind in ("toggle", "term", "intake") or (
+        admin_only = parsed.kind in ("toggle", "term", "intake", "demo") or (
             parsed.kind == "view" and parsed.view in ADMIN_VIEWS
         )
         if admin_only and role != ROLE_ADMIN:
@@ -187,6 +193,8 @@ class ThreadsController:
     def _dispatch(self, parsed: cb.ThreadsCallback, d: DirectionConfig, role: str, *, chat_id: int,
                   telegram_user_id: int) -> BotReply:
         uid = telegram_user_id
+        if parsed.kind == "demo":   # обрабатывает ThreadsDemoUI (асинхронно); сюда — только если демо нет
+            return BotReply(text="🧪 Демо-режим недоступен.", inline_rows=[[(BACK_BUTTON_LABEL, cb.home(d.id))]])
         if parsed.kind == "home":
             self._states.clear(chat_id)
             return self._home(d, uid)
@@ -393,6 +401,8 @@ class ThreadsController:
             if admin:
                 enabled = panel.is_enabled(d)
                 rows.append([("⚪ Выключить сбор" if enabled else "🟢 Включить сбор", cb.toggle(d.id, not enabled))])
+                if self._demo_available:
+                    rows.append([("🧪 Демо-режим (ТЕСТ)", cb.demo(d.id, "menu"))])
                 text = panel.settings_text(d)
             else:
                 text = f"{d.title}\n⚙️ Настройки"

@@ -374,6 +374,10 @@ class ThreadsPanelService:
     def queue_config(self):
         return self._cfg.operator_queue
 
+    @property
+    def cfg(self):
+        return self._cfg
+
     def role(self, user_id: int, direction_id: str | None = None) -> str | None:
         """Роль в разделе по config (admin | operator) или None. Роли
         operator_queue действуют только в направлении очереди

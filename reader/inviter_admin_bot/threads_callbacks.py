@@ -55,7 +55,7 @@ _REF_RE = re.compile(r"^[0-9a-f]{10}$")
 
 @dataclass(frozen=True)
 class ThreadsCallback:
-    kind: str  # home | view | toggle | term | intake | page | notify
+    kind: str  # home | view | toggle | term | intake | page | notify | demo
     direction: str
     view: str | None = None
     period: str | None = None
@@ -128,6 +128,22 @@ def notify(direction: str, enabled: bool) -> bytes:
     return _pack(f"{_PREFIX}n:{direction}:{int(enabled)}")
 
 
+DEMO_ACTIONS = ("menu", "on", "more", "reset", "off")
+_DEMO_PREFIX = f"{_PREFIX}d:"
+
+
+def demo(direction: str, action: str) -> bytes:
+    """Демо-режим раздела (только администраторам): экран и действия."""
+    _check_direction(direction)
+    if action not in DEMO_ACTIONS:
+        raise ValueError(action)
+    return _pack(f"{_DEMO_PREFIX}{direction}:{action}")
+
+
+def is_demo_callback(data: bytes | None) -> bool:
+    return bool(data) and data.startswith(_DEMO_PREFIX.encode("ascii"))
+
+
 def decode(data: bytes | None) -> ThreadsCallback | None:
     """None — не наш или повреждённый callback."""
     if not is_threads_callback(data):
@@ -161,4 +177,6 @@ def decode(data: bytes | None) -> ThreadsCallback | None:
         return ThreadsCallback("page", direction, view=args[1], page=int(args[2]))
     if kind == "n" and len(args) == 2 and args[1] in ("0", "1"):
         return ThreadsCallback("notify", direction, enabled=args[1] == "1")
+    if kind == "d" and len(args) == 2 and args[1] in DEMO_ACTIONS:
+        return ThreadsCallback("demo", direction, ref=args[1])
     return None

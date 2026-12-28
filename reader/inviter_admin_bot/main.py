@@ -127,7 +127,27 @@ def _build_threads_panel(state_repository, is_trusted, trusted_ids=(), inbound=N
         return None, None
     panel = ThreadsPanelService(cfg, repository, min_term_occurrences=min_terms, inbound=inbound)
     logger.info("✔ Раздел Threads-аналитики подключён: %s", ", ".join(d.id for d in panel.directions()))
-    return ThreadsController(panel, state_repository, is_trusted=is_trusted, trusted_ids=tuple(trusted_ids)), repository
+    controller = ThreadsController(panel, state_repository, is_trusted=is_trusted, trusted_ids=tuple(trusted_ids),
+                                   demo_available=cfg.admin_panel_demo)
+    return controller, repository
+
+
+def _build_threads_demo(threads_controller, send, edit, is_trusted):
+    """Демо-режим раздела (ThreadsDemoUI) или None. Своя БД
+    data/threads_operator_demo/demo.db; ошибка — демо просто нет."""
+    if threads_controller is None or not threads_controller.panel.cfg.admin_panel_demo:
+        return None
+    try:
+        from reader.inviter_admin_bot import threads_callbacks
+        from reader.inviter_admin_bot.threads_demo import ThreadsDemoUI
+        from reader.threads_monitor.demo_mode import DIRECTION, DemoMode
+        demo = DemoMode(threads_controller.panel.cfg, PROJECT_ROOT / "data" / "threads_operator_demo", send, edit,
+                        back_row=[("⬅️ В раздел", threads_callbacks.home(DIRECTION))])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Демо-режим раздела Threads не подключён: %s", type(exc).__name__)
+        return None
+    logger.info("✔ Демо-режим раздела Threads доступен администраторам")
+    return ThreadsDemoUI(demo, is_trusted=is_trusted)
 
 
 def _threads_inbound(pharmbridge_panel):
@@ -310,7 +330,16 @@ async def run() -> None:
             queue_store, queue_cfg, queue_send, queue_edit,
             back_row=[("⬅️ В раздел", threads_callbacks.home(queue_cfg.direction))],
         )
-    register(client, controller, operator_queue=operator_queue)
+
+    async def demo_send(chat_id: int, text: str, rows) -> int:
+        message = await client.send_message(chat_id, text, buttons=_inline_buttons(rows), link_preview=False)
+        return message.id
+
+    async def demo_edit(chat_id: int, message_id: int, text: str, rows) -> None:
+        await client.edit_message(chat_id, message_id, text, buttons=_inline_buttons(rows), link_preview=False)
+
+    threads_demo = _build_threads_demo(threads_controller, demo_send, demo_edit, service.is_trusted)
+    register(client, controller, operator_queue=operator_queue, threads_demo=threads_demo)
 
     async def send_to_operator(operator_id: int, reply) -> None:
         buttons = [[Button.inline(label, data) for label, data in row] for row in reply.inline_rows or []] or None
@@ -335,6 +364,7 @@ async def run() -> None:
     notifier_task = None
     pharmbridge_task = None
     queue_task = None
+    demo_task = None
     try:
         await client.start(bot_token=token)
         logger.info("✔ Inviter admin bot подключён")
@@ -343,6 +373,8 @@ async def run() -> None:
             pharmbridge_task = asyncio.create_task(pharmbridge_notifier.run_forever())
         if operator_queue is not None:
             queue_task = asyncio.create_task(operator_queue.run_forever())
+        if threads_demo is not None:
+            demo_task = asyncio.create_task(threads_demo.demo.run_forever())
         await client.run_until_disconnected()
     finally:
         if notifier_task is not None:
@@ -351,6 +383,10 @@ async def run() -> None:
             pharmbridge_task.cancel()
         if queue_task is not None:
             queue_task.cancel()
+        if demo_task is not None:
+            demo_task.cancel()
+        if threads_demo is not None:
+            threads_demo.demo.close()
         if queue_repository is not None:
             queue_repository.close()
         for closable in pharmbridge_closables:

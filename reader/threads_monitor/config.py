@@ -210,6 +210,8 @@ class ThreadsMonitorConfig:
     directions: tuple[DirectionConfig, ...]
     root: Path
     operator_queue: OperatorQueueConfig = field(default_factory=OperatorQueueConfig)
+    # Демо-режим раздела в админ-боте (только администраторам, карточки «🧪 ТЕСТ»).
+    admin_panel_demo: bool = False
 
     def direction(self, direction_id: str) -> DirectionConfig | None:
         for d in self.directions:
@@ -421,6 +423,7 @@ def load_threads_config(path: Path | str, *, root: Path | None = None) -> Thread
         tick_seconds=float(scheduler.get("tick_seconds", 30)),
         geo_file=Path(raw.get("geo_file") or "config/threads/geo.yaml"),
         admin_panel_enabled=bool((raw.get("admin_panel") or {}).get("enabled", False)),
+        admin_panel_demo=bool((raw.get("admin_panel") or {}).get("demo_mode", False)),
         directions=directions,
         root=root,
         operator_queue=operator_queue,

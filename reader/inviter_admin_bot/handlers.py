@@ -50,11 +50,16 @@ logger = logging.getLogger(__name__)
 
 QUEUE_CALLBACK_PREFIX = b"thq_"
 QUEUE_DISABLED_TEXT = "Очередь обсуждений выключена."
+DEMO_CARD_PREFIX = b"thd_"
+DEMO_SCREEN_PREFIX = b"thr_d:"
+DEMO_DISABLED_TEXT = "🧪 Демо-режим недоступен."
 
 
-def register(client: TelegramClient, controller: AdminBotController, *, operator_queue=None) -> None:
+def register(client: TelegramClient, controller: AdminBotController, *, operator_queue=None,
+             threads_demo=None) -> None:
     """operator_queue — OperatorQueueDispatcher (reader/threads_monitor/
-    operator_queue.py) или None, если режим выключен."""
+    operator_queue.py) или None, если режим выключен; threads_demo —
+    ThreadsDemoUI (демо-режим раздела, только администраторам) или None."""
     global _MAIN_MENU_EXTRA
     # Кнопки разделов Threads-аналитики в главном меню (пусто, если раздел
     # не подключён — меню прежнее).
@@ -73,15 +78,31 @@ def register(client: TelegramClient, controller: AdminBotController, *, operator
     async def _on_callback(event: events.CallbackQuery.Event) -> None:
         data = event.data
 
+        # Демо-режим раздела Threads: экран (thr_d:) и тестовые карточки (thd_).
+        if data and data.startswith(DEMO_SCREEN_PREFIX):
+            if threads_demo is not None:
+                demo_reply = await threads_demo.handle_screen(data, event.sender_id)
+                if demo_reply is not None:
+                    await _answer_and_send(event, demo_reply)
+                    return
+        is_demo_card = bool(data) and data.startswith(DEMO_CARD_PREFIX)
         # Очередь обсуждений для операторов — namespace thq_: доступ
         # (список операторов) и атомарное взятие проверяет диспетчер.
-        if data and data.startswith(QUEUE_CALLBACK_PREFIX):
-            if operator_queue is None:
+        if data and (data.startswith(QUEUE_CALLBACK_PREFIX) or is_demo_card):
+            if is_demo_card:
+                if threads_demo is None:
+                    await event.answer(DEMO_DISABLED_TEXT)
+                    return
+                result = await threads_demo.handle_card(
+                    data, event.sender_id, message_id=getattr(event, "message_id", None),
+                )
+            elif operator_queue is None:
                 await event.answer(QUEUE_DISABLED_TEXT)
                 return
-            result = await operator_queue.handle_callback(
-                data, event.sender_id, message_id=getattr(event, "message_id", None),
-            )
+            else:
+                result = await operator_queue.handle_callback(
+                    data, event.sender_id, message_id=getattr(event, "message_id", None),
+                )
             await event.answer(result.toast or None, alert=not result.ok)
             if result.text is not None:
                 # Карточка, открытая из списка, или предупреждение: само
