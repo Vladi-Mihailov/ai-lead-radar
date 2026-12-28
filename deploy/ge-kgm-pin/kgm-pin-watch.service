@@ -1,0 +1,23 @@
+# kgm-pin-watch on DE: end-to-end check of the KGM pin on the GE relay, notifies the
+# administrator through the Turkish bot (deploy/ge-kgm-pin/README.md). Changes nothing.
+[Unit]
+Description=Watch the KGM hosts pin on the GE relay (public DNS + relay session) and notify the admin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=leadradar
+Group=leadradar
+WorkingDirectory=/home/leadradar/ai-lead-radar
+# The bot's relay route settings (URL, network, HMAC secret), the same file the bot uses.
+EnvironmentFile=/etc/ai-lead-radar/turkeybot-kgm-relay.env
+# KGM_PIN_EXPECTED_IP (the address pinned on GE) and KGM_PIN_NOTIFY_CHAT_IDS.
+EnvironmentFile=/etc/ai-lead-radar/kgm-pin-watch.env
+StateDirectory=kgm-pin-watch
+ExecStart=/home/leadradar/.venv/bin/python -I /usr/local/lib/kgm-pin-watch/kgm_pin_watch.py
+SuccessExitStatus=1
+TimeoutStartSec=240
+MemoryMax=512M
+PrivateTmp=true
+NoNewPrivileges=true

@@ -91,8 +91,65 @@ systemctl start kgm-hosts-pin-check.service; journalctl -u kgm-hosts-pin-check -
 
 Код 2 переводит юнит в failed: его видно в `systemctl --failed` и в
 infra-monitor (секция `[[timer]] kgm-hosts-pin` в `probe.ge.example.toml`).
-Пока бот мониторинга не развёрнут, уведомлений об этом нет: статус смотрят вручную
-через `cat /var/lib/kgm-hosts-pin/last-check`.
+Последний статус на GE: `cat /var/lib/kgm-hosts-pin/last-check`. Сам таймер на GE
+никого не уведомляет: токена бота на этом сервере нет. Уведомления шлёт
+сторож на DE (следующий раздел).
+
+## Сторож на DE с уведомлением администратору (`kgm_pin_watch.py`)
+
+Работает на DE, где живёт @ProtocolTRbot и его токен, и проверяет то же, что
+видит бот:
+
+1. публичный DNS (Google, Quad9, OpenDNS, AdGuard): не меньше 3 из 4 дают один и
+   тот же адрес, и он совпадает с ожидаемым `KGM_PIN_EXPECTED_IP`;
+2. Cloudflare 1.1.1.1 по-прежнему не отвечает (иначе запись на GE можно удалять);
+3. настоящий старт сессии KGM через relay кодом бота (`RelayKgmSession.start`,
+   маршрут и ключ из `turkeybot-kgm-relay.env`). Это одна загрузка страницы
+   с CAPTCHA, без отправки номера.
+
+Статус: OK; WARNING, если нет согласия DNS, адрес сменился или Cloudflare снова
+отвечает; CRITICAL, если relay не открывает сессию. Скрипт **ничего не меняет
+сам**: при смене адреса он только сообщает, а `rollback` и `apply` на GE
+выполняет человек после проверки.
+
+Уведомление уходит в Telegram от @ProtocolTRbot на ID из `KGM_PIN_NOTIFY_CHAT_IDS`:
+
+- при смене статуса (первый запуск с OK молчит);
+- повторно раз в 20 ч, пока статус не OK;
+- при возврате в OK, с пометкой «восстановлено».
+
+Если отправить не удалось, прежний статус сохраняется, и следующий запуск
+пробует снова. Состояние хранится в `/var/lib/kgm-pin-watch/state.json`.
+Коды выхода: 0 OK, 1 WARNING (юнит не падает), 2 CRITICAL (юнит failed).
+
+Таймер: 05:30, 11:30, 17:30 и 23:30 UTC, со случайной задержкой до 3 минут.
+
+Установка на DE (от root):
+
+```bash
+install -d -m 0755 /usr/local/lib/kgm-pin-watch
+install -m 0644 kgm_pin_watch.py /usr/local/lib/kgm-pin-watch/
+install -m 0600 /dev/null /etc/ai-lead-radar/kgm-pin-watch.env
+# в файл: KGM_PIN_EXPECTED_IP=<адрес из публичного DNS>
+#         KGM_PIN_NOTIFY_CHAT_IDS=<Telegram ID администратора, через запятую>
+install -m 0644 kgm-pin-watch.service kgm-pin-watch.timer /etc/systemd/system/
+systemctl daemon-reload
+sudo -u leadradar /home/leadradar/.venv/bin/python -I \
+  /usr/local/lib/kgm-pin-watch/kgm_pin_watch.py --dry-run         # без отправки
+# --test-message отправляет пробное сообщение администратору
+systemctl enable --now kgm-pin-watch.timer
+```
+
+Для `--dry-run` вручную нужны переменные обоих env-файлов, например
+`set -a; . /etc/ai-lead-radar/turkeybot-kgm-relay.env; . /etc/ai-lead-radar/kgm-pin-watch.env; set +a`.
+
+После того как запись на GE заменена новым адресом, нужно поправить
+`KGM_PIN_EXPECTED_IP` в env-файле. Перезапуск не нужен: юнит oneshot.
+
+Удаление: `systemctl disable --now kgm-pin-watch.timer`, затем удалить
+`/etc/systemd/system/kgm-pin-watch.{service,timer}`, `/usr/local/lib/kgm-pin-watch`,
+`/etc/ai-lead-radar/kgm-pin-watch.env`, `/var/lib/kgm-pin-watch` и выполнить
+`systemctl daemon-reload`.
 
 ## Когда удалять запись
 

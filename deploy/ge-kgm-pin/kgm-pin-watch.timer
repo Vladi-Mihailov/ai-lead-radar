@@ -1,0 +1,11 @@
+[Unit]
+Description=kgm-pin-watch four times a day, 30 minutes before the Turkish pass among them
+
+[Timer]
+# 17:30 UTC = 30 minutes before the Turkish monitoring pass (21:00 Istanbul).
+OnCalendar=*-*-* 05,11,17,23:30:00 UTC
+RandomizedDelaySec=3min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
