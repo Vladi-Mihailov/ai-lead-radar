@@ -1,0 +1,7 @@
+[Unit]
+Description=Watchdog: alert if the infrastructure monitor stopped polling this host
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/infra-probe/watchdog.env
+ExecStart=/usr/bin/python3 -I /opt/infra-probe/watchdog.py

@@ -1,0 +1,13 @@
+# /etc/wireguard/wg-tr.conf on DE prod (0600) — a NEW interface; the existing wg0 (DE <-> GE) is not touched.
+# AllowedIPs is only the TR tunnel address: no route to KGM or anything else changes on DE.
+# __DE_TR_PRIVATE_KEY__ is generated ON DE (wg genkey), never copied anywhere.
+[Interface]
+Address = 10.60.0.1/30
+PrivateKey = __DE_TR_PRIVATE_KEY__
+
+[Peer]
+# tr-fines-vps (Netlen, Istanbul)
+PublicKey = __TR_PUBLIC_KEY__
+Endpoint = __TR_PUBLIC_IP__:51820
+AllowedIPs = 10.60.0.2/32
+PersistentKeepalive = 25

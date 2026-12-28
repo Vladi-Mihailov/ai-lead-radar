@@ -1,0 +1,153 @@
+# Infrastructure monitor. Copy to /etc/infra-monitor/monitor.toml.
+# Placement (recommended 28.12): on tr-fines-vps (Netlen, Istanbul) — a different provider, country and DC than DE
+# (Hetzner) and GE (REDNET), so it keeps working when either of them is down. Who watches the TR box itself:
+#   * the watchdog on DE (infra-watchdog.timer, INFRA_WATCHDOG_PEER=<TR IP>:22) — "TR down" vs "monitor stopped";
+#   * the dead-man switch (deadman_url) — a third party that alerts when the pings stop.
+# The bot token is NOT stored here: it comes from the environment (EnvironmentFile=/etc/infra-monitor/env).
+
+[monitor]
+state_db = "/var/lib/infra-monitor/state.db"
+tick = "1m"
+daily_report = "09:00"                  # Tbilisi time
+# Dead-man switch (healthchecks.io or similar): pinged every tick; if pings stop, that service alerts you.
+deadman_url = ""                        # e.g. "https://hc-ping.com/<uuid>" — FILL IN
+
+[telegram]
+token_env = "INFRA_MONITOR_BOT_TOKEN"   # a NEW bot used only for monitoring
+chat_id = 0                             # the admin's personal chat id — FILL IN
+
+# ------------------------------------------------------------------ the monitor's own connectivity
+[[check]]
+id = "net.monitor"
+type = "internet"
+title = "Интернет сервера мониторинга"
+kind = "network"
+group = "Мониторинг"
+
+# ------------------------------------------------------------------ servers
+[[check]]
+id = "server.de"
+type = "tcp"
+title = "DE prod (Hetzner)"
+kind = "server"
+group = "DE"
+host = "<DE_IP>"   # FILL IN
+port = 22
+depends_on = ["net.monitor"]
+affects = ["ProtocolGEbot", "ProtocolTRbot", "ai-lead-radar", "инвайтер", "рент-бот @RentalTbilisiBot",
+           "OSAGO24GEbot", "OSAGOTRbot", "osagogo24.ru", "football-bot"]
+
+[[check]]
+id = "server.ge"
+type = "tcp"
+title = "REDNET Georgia"
+kind = "server"
+group = "GE"
+host = "<GE_IP>"   # FILL IN
+port = 22
+depends_on = ["net.monitor"]
+affects = ["ProtocolGEbot (коллектор police.ge)", "KGM (ProtocolTRbot)", "SS.ge (рент-бот)",
+           "резервные копии рент-бота"]
+
+# ------------------------------------------------------------------ web, certificates, DNS
+[[check]]
+id = "http.osagogo24"
+type = "http"
+title = "osagogo24.ru"
+kind = "service"
+group = "Страхование"
+url = "https://osagogo24.ru/"
+expect_status = [200]
+depends_on = ["server.de"]
+
+[[check]]
+id = "tls.osagogo24"
+type = "tls"
+title = "osagogo24.ru (сертификат на DE)"
+kind = "cert"
+group = "Страхование"
+host = "osagogo24.ru"
+address = "<DE_IP>"                     # FILL IN: check the certificate on OUR server even while DNS points elsewhere
+every = "6h"
+warn_days = 21
+crit_days = 7
+fail_threshold = 1
+recover_threshold = 1
+depends_on = ["server.de"]
+
+[[check]]
+id = "dns.osagogo24"
+type = "resolves_to"
+title = "osagogo24.ru → DE"
+kind = "domain"
+group = "Страхование"
+name = "osagogo24.ru"
+expected_ip = "<DE_IP>"   # FILL IN
+every = "1h"
+fail_threshold = 1
+
+# ------------------------------------------------------------------ hosts with the SSH probe
+[[host]]
+id = "de"
+title = "DE prod"
+address = "<DE_IP>"   # FILL IN
+ssh_user = "infraprobe"
+ssh_key = "/etc/infra-monitor/probe_ed25519"
+known_hosts = "/etc/infra-monitor/known_hosts"
+every = "2m"
+
+[[host]]
+id = "ge"
+title = "REDNET Georgia"
+address = "<GE_IP>"   # FILL IN
+ssh_user = "infraprobe"
+ssh_key = "/etc/infra-monitor/probe_ed25519"
+known_hosts = "/etc/infra-monitor/known_hosts"
+every = "2m"
+
+# The monitor's own box: the same probe, called over ssh to loopback (forced command, from="127.0.0.1").
+# No "server.tr" TCP check here: a box cannot report its own death — the DE watchdog does.
+[[host]]
+id = "tr"
+title = "TR Netlen (tr-fines-vps)"
+address = "127.0.0.1"
+ssh_user = "infraprobe"
+ssh_key = "/etc/infra-monitor/probe_ed25519"
+known_hosts = "/etc/infra-monitor/known_hosts"
+every = "2m"
+
+# ------------------------------------------------------------------ payments (manual dates; /paid moves them)
+# Reminders 7, 3 and 1 day before `due` (owner 28.12), then a red reminder every day after it (09:00–21:00 Tbilisi).
+# `stages` can be set per item, e.g. stages = [14, 7, 3, 1, 0].
+[[payment]]
+id = "rednet"
+title = "REDNET Georgia"
+due = 2027-01-25
+period_months = 1
+stages = [7, 3, 1]
+where = "личный кабинет REDNET"
+
+# Uncomment after the Netlen order is paid: `due` = the "paid until" date from the Netlen panel.
+# [[payment]]
+# id = "netlen"
+# title = "Netlen Cloud-2 (tr-fines-vps, Istanbul)"
+# due = 2027-01-28                      # FILL IN from Müşteri Paneli → Hizmetlerim
+# period_months = 1
+# stages = [7, 3, 1]
+# amount = "$5.49 (KDV dahil)"
+# where = "netlen.com.tr → Müşteri Paneli → Faturalar"
+
+# [[payment]]
+# id = "osagogo24-domain"
+# title = "Домен osagogo24.ru"
+# due = 2027-XX-XX                      # FILL IN from the registrar (.ru has no RDAP, so no automatic date)
+# period_months = 12
+# kind = "domain"
+# where = "регистратор домена"
+
+# [[payment]]
+# id = "hetzner"
+# title = "Hetzner DE (CX33)"
+# due = 2027-01-XX                      # card auto-charge; keep only if you want a reminder to check the card
+# period_months = 1
+# where = "console.hetzner.com → Billing"

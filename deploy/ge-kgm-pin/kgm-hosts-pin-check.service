@@ -1,0 +1,24 @@
+[Unit]
+Description=KGM: check the temporary /etc/hosts pin (kgm-hosts-pin check)
+After=network-online.target
+Wants=network-online.target
+
+# Read-only: compares the pinned address with four public resolvers, verifies
+# TLS to it and checks that kgm-relay sees it. One status line goes to the
+# journal and to /var/lib/kgm-hosts-pin/last-check.
+#   exit 0 OK
+#   exit 1 WARNING (the pin can be removed, or public DNS cannot confirm it):
+#          logged, the unit stays green
+#   exit 2 CRITICAL (stale pin, TLS fails, the relay does not see it, or no pin
+#          and the name does not resolve): the unit fails -> systemctl --failed
+#          and the infra monitor see it.
+# Runs as root: it enters the relay's mount namespace (nsenter) and drops to
+# the relay's user (setpriv) to resolve the name exactly as the service does.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kgm-hosts-pin check
+SuccessExitStatus=1
+StateDirectory=kgm-hosts-pin
+TimeoutStartSec=180
+Nice=10
+PrivateTmp=yes

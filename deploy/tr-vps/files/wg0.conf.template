@@ -1,0 +1,11 @@
+# /etc/wireguard/wg0.conf on tr-fines-vps (0600). The tunnel carries only DE prod <-> this box (10.60.0.0/30).
+# __TR_PRIVATE_KEY__ is generated ON THIS BOX by bootstrap.sh and never leaves it; only the public key is copied to DE.
+[Interface]
+Address = 10.60.0.2/30
+ListenPort = 51820
+PrivateKey = __TR_PRIVATE_KEY__
+
+[Peer]
+# DE prod (it connects to us: no Endpoint here; ufw admits 51820/udp only from TR_DE_IP)
+PublicKey = __DE_PUBLIC_KEY__
+AllowedIPs = 10.60.0.1/32

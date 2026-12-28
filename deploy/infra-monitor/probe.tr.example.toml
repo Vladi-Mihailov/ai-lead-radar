@@ -1,0 +1,94 @@
+# Probe config for tr-fines-vps (Netlen Cloud-2, Istanbul). Copy to /etc/infra-probe/probe.toml (root:root 0600).
+# The monitor runs on this same box and calls this probe over ssh to 127.0.0.1 (same forced command as on DE/GE).
+# If this box dies, the DE watchdog (INFRA_WATCHDOG_PEER=<TR IP>:22) and the dead-man switch report it.
+
+host = "tr"
+title = "TR Netlen (tr-fines-vps)"
+stamp_file = "/var/lib/infra-probe/last_call"
+cache_file = "/var/lib/infra-probe/cache.json"
+
+[resources]
+disk = [{ path = "/", warn_pct = 80, crit_pct = 90 }]   # 25 GB SSD
+mem_warn_pct = 85                                       # 2 GB RAM
+mem_crit_pct = 95
+load_warn_per_cpu = 2.0
+load_crit_per_cpu = 4.0
+failed_units_ignore = ["fwupd.service", "fwupd-refresh.service"]
+reboot_required = true
+
+[[unit]]
+id = "tinyproxy"
+unit = "tinyproxy.service"
+title = "Прокси KGM (tinyproxy)"
+group = "Штрафы TR"
+affects = ["ProtocolTRbot: KGM и Otoyol"]
+
+[[unit]]
+id = "wg"
+unit = "wg-quick@wg0.service"
+title = "WireGuard wg0 (служба)"
+group = "TR Netlen"
+ok_substates = ["exited"]
+affects = ["ProtocolTRbot: KGM и Otoyol"]
+
+[[unit]]
+id = "infra-monitor"
+unit = "infra-monitor.service"
+title = "Мониторинг (infra-monitor)"
+group = "Мониторинг"
+
+[[unit]]
+id = "unattended"
+unit = "unattended-upgrades.service"
+title = "Автообновления безопасности"
+group = "TR Netlen"
+fail_threshold = 3
+
+[[timer]]
+id = "apt-upgrade"
+service = "apt-daily-upgrade.service"
+title = "Установка обновлений безопасности"
+group = "TR Netlen"
+max_age = "50h"
+fail_severity = 1
+
+[[wireguard]]
+id = "wg0"
+interface = "wg0"
+title = "Туннель TR ↔ DE"
+group = "TR Netlen"
+max_handshake_age = "5m"                # DE keeps the tunnel alive (PersistentKeepalive 25 s)
+affects = ["ProtocolTRbot: KGM и Otoyol"]
+
+# The proxy resolves KGM with THIS box's resolver (Quad9 + Google): compare it with public DNS.
+[[resolve]]
+id = "kgm"
+name = "webihlaltakip.kgm.gov.tr"
+title = "DNS на TR: KGM"
+group = "Штрафы TR"
+compare_with = ["9.9.9.9", "8.8.8.8"]
+affects = ["ProtocolTRbot: KGM и Otoyol"]
+
+# TCP connect only (no HTTP request, no plate): does KGM still accept connections from the Turkish IP?
+[[tcp]]
+id = "kgm-443"
+host = "webihlaltakip.kgm.gov.tr"
+port = 443
+title = "KGM принимает соединения с турецкого IP"
+group = "Штрафы TR"
+every = "30m"
+affects = ["ProtocolTRbot: KGM и Otoyol"]
+
+[[journal_errors]]
+id = "proxy-denied"
+unit = "tinyproxy"
+title = "Прокси KGM: отказы"
+group = "Штрафы TR"
+# NOTICE-level lines of tinyproxy 1.11 (LogLevel Notice). "Refused CONNECT method on port" is logged at INFO and
+# never reaches the journal; the DE TCP check's "closed socket before read" errors are not counted.
+pattern = "(refused on filtered|Unauthorized connection)"
+label = "отказов прокси"
+window = "1h"
+warn_at = 5
+crit_at = 50
+hint = "кто-то обращается к прокси не по белому списку или с чужого адреса"

@@ -1,0 +1,146 @@
+# Probe config for REDNET Georgia. Copy to /etc/infra-probe/probe.toml.
+
+host = "ge"
+title = "REDNET Georgia"
+stamp_file = "/var/lib/infra-probe/last_call"
+cache_file = "/var/lib/infra-probe/cache.json"
+
+[resources]
+disk = [{ path = "/", warn_pct = 80, crit_pct = 90 }]
+mem_warn_pct = 90                       # 960 MB box
+mem_crit_pct = 97
+load_warn_per_cpu = 2.0
+load_crit_per_cpu = 4.0
+failed_units_ignore = ["fwupd.service", "fwupd-refresh.service"]
+reboot_required = true
+
+[[unit]]
+id = "georgia-collector"
+unit = "georgia-collector.service"
+title = "Коллектор police.ge"
+group = "Штрафы GE"
+affects = ["ProtocolGEbot: новые штрафы из ленты police.ge"]
+
+[[unit]]
+id = "kgm-relay"
+unit = "kgm-relay.service"
+title = "KGM relay"
+group = "Штрафы TR"
+affects = ["ProtocolTRbot: KGM и Otoyol"]
+
+[[unit]]
+id = "ss-relay"
+unit = "ss-relay.service"
+title = "SS.ge relay"
+group = "Рент-бот"
+affects = ["Рент-бот: объявления SS.ge"]
+
+[[unit]]
+id = "wg"
+unit = "wg-quick@wg0.service"
+title = "WireGuard wg0 (служба)"
+group = "REDNET Georgia"
+ok_substates = ["exited"]
+
+[[timer]]
+id = "ss-relay-guard"
+service = "ss-relay-guard.service"
+title = "SS.ge relay: guard"
+group = "Рент-бот"
+max_age = "10m"
+
+[[timer]]
+id = "ra-de-uptime"
+service = "ra-de-uptime.service"
+title = "Рент-бот: проверка доступности DE с GE"
+group = "Рент-бот"
+max_age = "10m"
+fail_severity = 1
+
+# Uncomment once kgm-hosts-pin-check.timer is installed (deploy/ge-kgm-pin/README.md).
+# Exit 1 (WARNING: the pin can be removed) is SuccessExitStatus, so a failed run = CRITICAL.
+# [[timer]]
+# id = "kgm-hosts-pin"
+# service = "kgm-hosts-pin-check.service"
+# title = "KGM: актуальность записи в /etc/hosts"
+# group = "Штрафы TR"
+# max_age = "7h"                        # runs 4 times a day, longest gap 6 h
+
+[[wireguard]]
+id = "wg0"
+interface = "wg0"
+title = "Туннель GE ↔ DE"
+group = "REDNET Georgia"
+max_handshake_age = "5m"
+
+# The names the relays and the collector must resolve with THIS host's resolver.
+[[resolve]]
+id = "kgm"
+name = "webihlaltakip.kgm.gov.tr"
+title = "DNS на GE: KGM"
+group = "Штрафы TR"
+compare_with = ["9.9.9.9", "8.8.8.8"]   # also catches a stale /etc/hosts pin (deploy/ge-kgm-pin)
+# The GE relay is the ONLY KGM route until the TR proxy is live: both are critical.
+# After the switch to the TR proxy set both to 1 (the relay becomes the backup).
+severity = 2
+mismatch_severity = 2
+affects = ["ProtocolTRbot: KGM и Otoyol (relay на GE)"]
+
+[[resolve]]
+id = "police"
+name = "police.ge"
+title = "DNS на GE: police.ge"
+group = "Штрафы GE"
+
+[[resolve]]
+id = "ss"
+name = "home.ss.ge"
+title = "DNS на GE: SS.ge"
+group = "Рент-бот"
+
+[[freshness]]
+id = "collector-feed"
+title = "Коллектор police.ge: обработка ленты"
+group = "Штрафы GE"
+engine = "journal"
+unit = "georgia-collector"
+pattern = "feed poll finished"
+label = "последний проход ленты"
+warn_after = "11h"                      # runs at 09:00/15:00/21:00/23:55 Tbilisi: longest gap 9 h 05 min
+crit_after = "26h"
+window = "3d"
+
+[[freshness]]
+id = "backup-in"
+title = "Приём резервных копий рент-бота"
+group = "Рент-бот"
+kind = "backup"
+engine = "mtime"
+path = "/srv/rent-agency-backup/rent-*.dump.gpg"   # not the directory: a heartbeat file touches it every few minutes
+label = "последняя полученная копия"
+warn_after = "7h"
+crit_after = "13h"
+
+[[journal_errors]]
+id = "collector-recovery"
+unit = "georgia-collector"
+title = "Коллектор police.ge: восстановление не завершается"
+group = "Штрафы GE"
+pattern = "recovery could not reach rows"
+label = "неудачных циклов"
+window = "13h"
+warn_at = 1
+crit_at = 4
+hint = "каждый цикл перечитывает 300 страниц police.ge (≈1200 запросов в сутки); нужен GO на разовое решение"
+
+[[journal_errors]]
+id = "police-breaker"
+unit = "georgia-collector"
+title = "Коллектор police.ge: защитный автомат"
+group = "Штрафы GE"
+pattern = "circuit breaker open"
+label = "пропусков цикла"
+window = "12h"
+warn_at = 1
+crit_at = 3
+hint = "police.ge не отвечает или автомат завис (инцидент 23.12)"

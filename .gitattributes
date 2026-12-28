@@ -1,0 +1,5 @@
+infra_monitor/** text eol=lf
+deploy/infra-monitor/** text eol=lf
+tests/test_infra_monitor/** text eol=lf
+deploy/tr-vps/** text eol=lf
+deploy/ge-kgm-pin/** text eol=lf
