@@ -1,6 +1,7 @@
 # Размещение публичных страниц Lead Radar на DE-сервере (план, ничего не изменено)
 
-Дата: 28.12.2026. На сервере и в DNS **ничего не менялось**. Ниже —
+Дата: 28.12.2026, решение по адресу — 29.12.2026. На сервере и в DNS
+**ничего не менялось**. Ниже —
 результаты диагностики только чтением и готовые черновики. Каждый шаг
 внедрения — отдельный GO владельца.
 
@@ -49,9 +50,46 @@
 не указываю: её нужно уточнить у регистратора, а покупка — решение
 владельца.
 
-**Рекомендация:** B — для подачи App Review (вид и почта на домене). A —
-если нужно быстро и бесплатно проверить всё на публичном HTTPS до покупки
-домена.
+**Решение владельца 29.12: приоритет — A** (бесплатный технический адрес
+DE-сервера), если он соответствует требованиям Meta. B — только если
+сработает одно из условий ниже.
+
+### Проверка варианта A по документации Meta (29.12)
+
+Вердикт: **для App Settings, App Review и обратных вызовов Threads вариант A
+подходит.** Запрета на поддомены хостинга в документации нет.
+
+| Требование | Источник (просмотрено 29.12.2026) | Вариант A |
+|---|---|---|
+| Privacy Policy — «active, publicly available, easily accessible (including by our crawlers), and non-geoblocked URL», своя страница, явно названа политикой, описывает данные и удаление | Platform Terms §4.a (ред. 03.02.2026), developers.facebook.com/terms; …/docs/development/terms-and-policies/privacy-policy | ✅ при условии: 200 без логина, редиректов и гео-блокировки; краулер `facebookexternalhit` не блокируется; проверить в Sharing Debugger |
+| Terms of Service URL, Data Deletion — страница-инструкция или HTTPS-колбэк с JSON `{url, confirmation_code}` | …/create-an-app/app-dashboard/basic-settings, …/data-deletion-callback | ✅ реализовано (`/threads/terms`, `/threads/data-deletion`) |
+| App Domains — «Domains and subdomains of your app» | basic-settings | ✅ указывать весь хост `static.121.90.31.2.clients.your-server.de` |
+| Redirect URI — HTTPS, точное совпадение (с учётом `/` в конце), не localhost; Deauthorize и Data Deletion URL | …/threads/get-started/get-access-tokens-and-permissions; …/create-an-app/threads-use-case | ✅ ограничений по домену нет |
+| Public Suffix List (версия 23.12.2026) | publicsuffix.org | `your-server.de` в списке нет → eTLD+1 = `your-server.de` (домен Hetzner) |
+| Domain verification в Meta Business — только корневой домен (мета-тег, файл в корне или DNS TXT) | facebook.com/business/help/321167023127050 | ❌ невозможна (нет доступа к `your-server.de`). Для App Review не требуется |
+| Business Verification — сайт должен открываться по HTTPS; подтверждение: email, телефон, SMS, WhatsApp или domain verification; при email Meta может запросить владение доменом сайта | facebook.com/business/help/2058515294227817, …/159334372093366, …/2342133782492969 | ⚠️ остаются только телефон, SMS или WhatsApp; телефон должен совпадать с документами |
+
+Риски варианта A:
+
+- **BV.** Технический хост без реквизитов бизнеса может стать поводом для
+  отказа. Это предположение, а не правило Meta. Снижение риска: на landing
+  разместить юридическое название, адрес и телефон, те же, что в Business
+  Info.
+- **Имя привязано к IP.** При смене сервера или IP все URL в кабинете
+  ломаются. Имя контролирует Hetzner.
+- **Let's Encrypt.** Лимит 50 новых сертификатов за 7 дней общий для всех
+  `*.your-server.de`. Продления от лимита освобождены, сертификат уже
+  выпущен, поэтому риск низкий.
+- **Восприятие ревьюером.** Технический домен может выглядеть ненадёжно.
+  Это предположение, документально не подтверждено.
+
+Переход на B нужен, если:
+
+- в подтверждении компании нет способа «телефон / SMS / WhatsApp» или
+  телефон не совпадает с документами;
+- BV отклонена из-за сайта;
+- понадобится email на домене, верификация домена или Commerce;
+- планируется смена сервера или IP.
 
 ## 4. Готовые файлы (в репозитории, на сервере не установлены)
 
@@ -133,7 +171,10 @@
    Очередь карточек и раздел в админ-боте включаются отдельно
    (`operator_queue.enabled`, `admin_panel.enabled` в
    `config/threads_directions.yaml`) и требуют перезапуска админ-бота —
-   отдельное GO (бот рабочий, перезапуск — короткий простой).
+   отдельное GO (бот рабочий, перезапуск — короткий простой). Единая лента
+   уведомлений (`delivery: user_account`) стартует в `ai-lead-radar.service`
+   только при включённой очереди — её перезапуск тоже отдельное GO
+   ([TELEGRAM_INTEGRATION.md](TELEGRAM_INTEGRATION.md) §6).
 9. Первая проверка: `python -m reader.threads_monitor.health --external`,
    `systemctl list-timers 'ai-lead-radar-threads-*'`,
    `journalctl -u ai-lead-radar-threads-monitor -n 50`.
