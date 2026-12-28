@@ -134,7 +134,7 @@ def build_xlsx(sheets: list[tuple[str, list[list[Cell]]]]) -> bytes:
 def build_demand_workbook(
     title: str, summary: PeriodSummary, previous: PeriodSummary, trend_rows: list[dict],
     *, generated_at: datetime | None = None, source_rows: list[list[Cell]] | None = None,
-    compare_note: str | None = None,
+    compare_note: str | None = None, extra_sheets: list[tuple[str, list[list[Cell]]]] | None = None,
 ) -> bytes:
     """compare_note — периоды несопоставимы по полноте наблюдения: колонки
     «Предыдущий период» не выводятся, вместо них — строка с причиной."""
@@ -201,8 +201,8 @@ def build_demand_workbook(
     ]
     sheets = [
         ("Сводка", overview), ("По дням", by_day), ("Препараты", products), ("Категории", categories),
-        ("География", geo), ("Языки", langs), ("Новые термины", terms), ("Методика", method),
-    ]
+        ("География", geo), ("Языки", langs), ("Новые термины", terms),
+    ] + list(extra_sheets or []) + [("Методика", method)]
     if source_rows:
         sheets.insert(1, ("Источник", source_rows))
     return build_xlsx(sheets)

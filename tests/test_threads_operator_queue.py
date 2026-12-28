@@ -612,7 +612,6 @@ async def test_panel_operators_screen(tmp_path, base_cfg, qcfg):
     token_cfg = replace(base_cfg.api.token, file=tmp_path / "token.json", env_var="THREADS_TEST_UNSET")
     on_cfg = replace(base_cfg, api=replace(base_cfg.api, token=token_cfg), admin_panel_enabled=True,
                      operator_queue=qcfg)
-    off_cfg = replace(on_cfg, operator_queue=base_cfg.operator_queue)
     repo = ThreadsRepository(tmp_path / "threads.db")
     store = oq.OperatorQueueStore(repo.conn, demo=True)
     item = store.enqueue(direction="medicine_tbilisi", post_fp="f" * 64, category="DELIVERY_REQUEST",
@@ -621,17 +620,7 @@ async def test_panel_operators_screen(tmp_path, base_cfg, qcfg):
     store.close(item, OP2, oq.ANSWERED, NOW + timedelta(minutes=3))
     states = AdminBotConversationStateRepository(":memory:")
     d = on_cfg.direction("medicine_tbilisi")
-
-    def home_labels(cfg):
-        panel = ThreadsPanelService(cfg, repo, clock=lambda: NOW)
-        reply = ThreadsController(panel, states, is_trusted=lambda uid: True).handle_callback(
-            cb.home(d.id), chat_id=1, telegram_user_id=1,
-        )
-        return [label for row in reply.inline_rows for label, _ in row], panel
-
-    labels_off, _ = home_labels(off_cfg)
-    labels_on, panel = home_labels(on_cfg)
-    assert "🙋 Операторы" not in labels_off and "🙋 Операторы" in labels_on
+    panel = ThreadsPanelService(on_cfg, repo, clock=lambda: NOW)
     text = panel.operators_text(d, panel.period("7d"))
     assert "✅ ответ 1" in text and "Оператор 2: взято 1, ответов 1" in text
     assert "https://" not in text

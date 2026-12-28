@@ -6,7 +6,9 @@ inviter_admin_bot/threads_controller.py отвечает за доступ, кн
 агрегаты из thr_*: ни текстов публикаций, ни авторов, ни ссылок.
 
 Админка открывает ту же SQLite (WAL), что и процесс монитора; пишет только
-thr_direction_overrides, thr_unknown_terms.status и thr_intake.status.
+thr_direction_overrides, thr_unknown_terms.status, thr_intake.status и
+настройку уведомлений сотрудника (thr_opq_prefs). Действия с карточками
+очереди выполняет OperatorQueueDispatcher (operator_queue.py).
 """
 
 import hashlib
@@ -50,6 +52,8 @@ from reader.threads_monitor.token_store import TokenStore
 MAX_CUSTOM_DAYS = 366
 NEW_TERMS_LIMIT = 10
 INTAKE_LIMIT = 5
+LIST_PAGE = 8
+HISTORY_PAGE = 15
 _STOP_REASONS = {
     "token_invalid": "остановлен: токен недействителен — нужна повторная авторизация",
     "permission_missing": "остановлен: нет разрешения threads_keyword_search",
@@ -92,11 +96,16 @@ class ThreadsPanelService:
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         min_term_occurrences: dict[str, int] | None = None,
+        inbound: Callable[[date, date], dict | None] | None = None,
     ):
         self._cfg = cfg
         self._repo = repo
         self._clock = clock
         self._min_terms = min_term_occurrences or {}
+        # Счётчик добровольных обращений из Threads (ФармМост, /start threads):
+        # (начало, конец) → {"surveys", "contacts", "answered"} или None.
+        self._inbound = inbound
+        self._queue_store = None
         self._planner = QueryPlanner(repo, cfg.api.budget)
         self._tokens = TokenStore(
             cfg.resolve(cfg.api.token.file), env_var=cfg.api.token.env_var,
@@ -284,9 +293,11 @@ class ThreadsPanelService:
         filename = f"threads_{d.id}_{period.start:%Y%m%d}_{period.end:%Y%m%d}.xlsx"
         caption = f"{d.title}\n📤 Выгрузка — {period.label} ({period.start:%d.%m.%Y}–{period.end:%d.%m.%Y})"
         source_rows = self._source_rows(status, status.day)
+        queue_sheets = self._queue_sheets(d, period)
         if not status.market_allowed:
-            # Без подтверждённого доступа — только лист об источнике.
-            content = build_xlsx([("Источник", source_rows)])
+            # Без подтверждённого доступа — лист об источнике и (если включена)
+            # работа операторов; статистики рынка нет.
+            content = build_xlsx([("Источник", source_rows)] + queue_sheets)
             return ExcelFile(filename, content, caption + f"\n📡 {status.label}: статистика рынка не выгружается")
         current, previous = self._pair(d, period)
         prev_cov = self.coverage(period.previous())
@@ -297,6 +308,7 @@ class ThreadsPanelService:
         content = build_demand_workbook(
             d.title, current, previous, rows, generated_at=self._clock(), source_rows=source_rows,
             compare_note=None if compare else cov.not_comparable_reason(status.day, prev_cov),
+            extra_sheets=queue_sheets,
         )
         return ExcelFile(filename, content, caption + f"\n📡 {status.label}")
 
@@ -354,12 +366,141 @@ class ThreadsPanelService:
     def operators_text(self, d: DirectionConfig, period: Period) -> str:
         if not self.operator_queue_enabled(d):
             return "Очередь обсуждений для операторов выключена (operator_queue.enabled)."
-        from reader.threads_monitor.operator_queue import OperatorQueueStore, format_staff_stats
+        from reader.threads_monitor.operator_queue import format_staff_stats
+        return format_staff_stats(self._queue_stats(period), period.label)
+
+    # ---- роли, списки, история, уведомления ----
+
+    def queue_config(self):
+        return self._cfg.operator_queue
+
+    def role(self, user_id: int) -> str | None:
+        """Роль в разделе по config (admin | operator) или None."""
+        return self._cfg.operator_queue.role(user_id)
+
+    def queue_store(self):
+        if self._queue_store is None:
+            from reader.threads_monitor.operator_queue import OperatorQueueStore
+            self._queue_store = OperatorQueueStore(self._repo.conn)
+        return self._queue_store
+
+    def _utc_bounds(self, period: Period) -> tuple[datetime, datetime]:
         tz = self._repo.tz
         start = datetime.combine(period.start, datetime.min.time(), tz).astimezone(timezone.utc)
         end = datetime.combine(period.end + timedelta(days=1), datetime.min.time(), tz).astimezone(timezone.utc)
-        stats = OperatorQueueStore(self._repo.conn).stats(start, end, self._cfg.operator_queue.operators)
-        return format_staff_stats(stats, period.label)
+        return start, end
+
+    def _queue_stats(self, period: Period):
+        start, end = self._utc_bounds(period)
+        return self.queue_store().stats(start, end, self._cfg.operator_queue.operators)
+
+    def queue_counts(self, d: DirectionConfig, user_id: int):
+        from reader.threads_monitor.operator_queue import NEW, TAKEN
+        from reader.threads_monitor.queue_views import QueueCounts
+        if not self.operator_queue_enabled(d):
+            return None
+        store = self.queue_store()
+        return QueueCounts(store.count_items((NEW,)), store.count_items((TAKEN,)),
+                           store.count_items((TAKEN,), operator_id=user_id))
+
+    def notify_enabled(self, user_id: int) -> bool | None:
+        """None — сотрудник не получает карточек (не в списке операторов)."""
+        q = self._cfg.operator_queue
+        if not q.enabled or user_id not in q.operator_ids():
+            return None
+        return self.queue_store().notify_enabled(user_id)
+
+    def set_notify(self, user_id: int, enabled: bool) -> bool:
+        if self.notify_enabled(user_id) is None:
+            return False
+        self.queue_store().set_notify(user_id, enabled, self._clock())
+        return True
+
+    def queue_list(self, d: DirectionConfig, kind: str, page: int, viewer_id: int):
+        """(текст, карточки страницы, страница, страниц)."""
+        from reader.threads_monitor import queue_views as qv
+        from reader.threads_monitor.operator_queue import CLOSED_STATUSES, NEW, TAKEN
+        if not self.operator_queue_enabled(d):
+            return f"{d.title}\n{qv.LIST_TITLES[kind]}\n\n{qv.QUEUE_OFF}", [], 0, 1
+        statuses = {qv.LIST_NEW: (NEW,), qv.LIST_WORK: (TAKEN,), qv.LIST_DONE: CLOSED_STATUSES}[kind]
+        store = self.queue_store()
+        total = store.count_items(statuses)
+        pages = max(1, -(-total // LIST_PAGE))
+        page = min(max(0, page), pages - 1)
+        items = store.list_items(statuses, limit=LIST_PAGE, offset=page * LIST_PAGE,
+                                 newest_closed=kind == qv.LIST_DONE)
+        text = qv.format_list(kind, items, total, page, pages, self._cfg.operator_queue, viewer_id,
+                              self._clock(), self._repo.tz)
+        return f"{d.title}\n{text}", items, page, pages
+
+    def history(self, d: DirectionConfig, page: int):
+        from reader.threads_monitor import queue_views as qv
+        if not self.operator_queue_enabled(d):
+            return f"{d.title}\n📋 История действий\n\n{qv.QUEUE_OFF}", 0, 1
+        store = self.queue_store()
+        total = store.count_history()
+        pages = max(1, -(-total // HISTORY_PAGE))
+        page = min(max(0, page), pages - 1)
+        entries = store.history(limit=HISTORY_PAGE, offset=page * HISTORY_PAGE)
+        text = qv.format_history(entries, total, page, pages, self._cfg.operator_queue, self._repo.tz)
+        return f"{d.title}\n{text}", page, pages
+
+    def members_text(self, d: DirectionConfig, trusted_ids: tuple[int, ...] = ()) -> str:
+        from reader.threads_monitor import queue_views as qv
+        from reader.threads_monitor.operator_queue import TAKEN
+        q = self._cfg.operator_queue
+        notify, in_work = {}, {}
+        if q.enabled:
+            store = self.queue_store()
+            for uid in q.operator_ids():
+                notify[uid] = store.notify_enabled(uid)
+                in_work[uid] = store.count_items((TAKEN,), operator_id=uid)
+        extra = len([uid for uid in trusted_ids if uid not in q.operator_ids()])
+        text = qv.format_members(q, notify, in_work, extra)
+        if not q.enabled:
+            text += "\n\n" + qv.QUEUE_OFF
+        return f"{d.title}\n{text}"
+
+    def inbound(self, period: Period) -> dict | None:
+        if self._inbound is None:
+            return None
+        try:
+            return self._inbound(period.start, period.end)
+        except Exception:  # noqa: BLE001 — БД ФармМоста недоступна: показываем «не подключено»
+            return None
+
+    def stats_main_text(self, d: DirectionConfig, period: Period) -> str:
+        from reader.threads_monitor import queue_views as qv
+        status = self.source_status(period)
+        if status.market_allowed:
+            current = summarize(self._repo, d.id, period, min_term_occurrences=self._min_terms_for(d))
+            market = [
+                source_banner(status, status.day, self._repo.tz),
+                f"Найдено публикаций — {current.processed}",
+                f"Релевантных обсуждений (Тбилиси) — {current.demand_total}",
+                f"Исключено: продавцы/реклама — {current.seller_ads}, дубликаты — {current.duplicates}",
+            ]
+        else:
+            market = [f"📡 {status.label}: найденные публикации и релевантные обсуждения не считаются, "
+                      "пока публичный поиск не подтверждён"]
+        queue = self._queue_stats(period) if self.operator_queue_enabled(d) else None
+        return qv.format_stats_main(d.title, f"{period.label} ({period.start:%d.%m}–{period.end:%d.%m})",
+                                    market, queue, self.inbound(period))
+
+    def dictionary_text(self, d: DirectionConfig) -> str:
+        from reader.threads_monitor import queue_views as qv
+        lexicon = build_lexicon(self._cfg, d)
+        priority = [q for lang, q in d.all_priority_queries() if lang == "ru" and " " not in q.strip()]
+        new_terms = len(self.new_terms(d))
+        queries = sum(len(v) for v in d.queries.values()) + len(d.all_priority_queries())
+        return qv.format_dictionary(d.title, lexicon.products, priority, new_terms, queries)
+
+    def _queue_sheets(self, d: DirectionConfig, period: Period) -> list:
+        if not self.operator_queue_enabled(d):
+            return []
+        from reader.threads_monitor import queue_views as qv
+        stats = self._queue_stats(period)
+        return [("Очередь", qv.queue_sheet(stats, self.inbound(period))), ("Операторы", qv.staff_sheet(stats))]
 
     def settings_text(self, d: DirectionConfig) -> str:
         now = self._clock()

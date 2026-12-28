@@ -92,8 +92,12 @@ def _build_account_client_factory(settings: Settings):
     return factory
 
 
-def _build_threads_panel(state_repository, is_trusted):
+def _build_threads_panel(state_repository, is_trusted, trusted_ids=(), inbound=None):
     """(ThreadsController, ThreadsRepository) или (None, None).
+
+    inbound — счётчик добровольных обращений из Threads (раздел «ФармМост»)
+    для сводной статистики; trusted_ids — доверенные администраторы бота
+    (для экрана «👥 Операторы»).
 
     Подключается, только если есть config/threads_directions.yaml с
     admin_panel.enabled и хотя бы одним включённым направлением. Ошибка
@@ -121,9 +125,22 @@ def _build_threads_panel(state_repository, is_trusted):
     except Exception as exc:
         logger.warning("Раздел Threads-аналитики не подключён: %s", type(exc).__name__)
         return None, None
-    panel = ThreadsPanelService(cfg, repository, min_term_occurrences=min_terms)
+    panel = ThreadsPanelService(cfg, repository, min_term_occurrences=min_terms, inbound=inbound)
     logger.info("✔ Раздел Threads-аналитики подключён: %s", ", ".join(d.id for d in panel.directions()))
-    return ThreadsController(panel, state_repository, is_trusted=is_trusted), repository
+    return ThreadsController(panel, state_repository, is_trusted=is_trusted, trusted_ids=tuple(trusted_ids)), repository
+
+
+def _threads_inbound(pharmbridge_panel):
+    """Обращения «ФармМоста», пришедшие по ссылке из Threads (/start threads)."""
+    if pharmbridge_panel is None:
+        return None
+
+    def inbound(start, end):
+        return pharmbridge_panel.store.source_funnel(start, end).get(
+            "threads", {"surveys": 0, "contacts": 0, "answered": 0},
+        )
+
+    return inbound
 
 
 def _build_operator_queue_store():
@@ -151,10 +168,8 @@ def _build_operator_queue_store():
 
 def _inline_buttons(rows):
     """[(подпись, bytes callback | str https-ссылка)] → кнопки Telethon."""
-    return [
-        [Button.url(label, data) if isinstance(data, str) else Button.inline(label, data) for label, data in row]
-        for row in rows
-    ] or None
+    from reader.inviter_admin_bot.handlers import inline_buttons
+    return inline_buttons(rows)
 
 
 def _build_pharmbridge_panel(state_repository, is_trusted, trusted_ids):
@@ -262,11 +277,12 @@ async def run() -> None:
         groups_provider=lambda: load_groups(settings.app.groups_file),
         drafts=dm_drafts,
     )
-    threads_controller, threads_repository = _build_threads_panel(
-        conversation_state_repository, service.is_trusted,
-    )
     pharmbridge_controller, pharmbridge_panel, pharmbridge_closables = _build_pharmbridge_panel(
         conversation_state_repository, service.is_trusted, settings.inviter_admin_bot.trusted_admin_user_ids,
+    )
+    threads_controller, threads_repository = _build_threads_panel(
+        conversation_state_repository, service.is_trusted, settings.inviter_admin_bot.trusted_admin_user_ids,
+        inbound=_threads_inbound(pharmbridge_panel),
     )
     controller = AdminBotController(
         service, auth_coordinator, conversation_state_repository,
@@ -280,6 +296,7 @@ async def run() -> None:
     queue_cfg, queue_store, queue_repository = _build_operator_queue_store()
     operator_queue = None
     if queue_store is not None:
+        from reader.inviter_admin_bot import threads_callbacks
         from reader.threads_monitor.operator_queue import OperatorQueueDispatcher
 
         async def queue_send(chat_id: int, text: str, rows) -> int:
@@ -289,7 +306,10 @@ async def run() -> None:
         async def queue_edit(chat_id: int, message_id: int, text: str, rows) -> None:
             await client.edit_message(chat_id, message_id, text, buttons=_inline_buttons(rows), link_preview=False)
 
-        operator_queue = OperatorQueueDispatcher(queue_store, queue_cfg, queue_send, queue_edit)
+        operator_queue = OperatorQueueDispatcher(
+            queue_store, queue_cfg, queue_send, queue_edit,
+            back_row=[("⬅️ В раздел", threads_callbacks.home(queue_cfg.direction))],
+        )
     register(client, controller, operator_queue=operator_queue)
 
     async def send_to_operator(operator_id: int, reply) -> None:

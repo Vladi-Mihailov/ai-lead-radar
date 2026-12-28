@@ -79,8 +79,17 @@ def register(client: TelegramClient, controller: AdminBotController, *, operator
             if operator_queue is None:
                 await event.answer(QUEUE_DISABLED_TEXT)
                 return
-            result = await operator_queue.handle_callback(data, event.sender_id)
-            await event.answer(result.toast, alert=not result.ok)
+            result = await operator_queue.handle_callback(
+                data, event.sender_id, message_id=getattr(event, "message_id", None),
+            )
+            await event.answer(result.toast or None, alert=not result.ok)
+            if result.text is not None:
+                # Карточка, открытая из списка, или предупреждение: само
+                # нажатое сообщение показывает актуальный вид карточки.
+                try:
+                    await event.edit(result.text, buttons=inline_buttons(result.rows or []), link_preview=False)
+                except Exception:  # noqa: BLE001 — «сообщение не изменилось» и т. п.
+                    logger.info("очередь операторов: нажатое сообщение не обновлено")
             return
 
         # "✅ Да, отправить" — реальная отправка ЛС (Telegram RPC, может
@@ -253,6 +262,16 @@ def register(client: TelegramClient, controller: AdminBotController, *, operator
 _MAIN_MENU_EXTRA: tuple[str, ...] = ()
 
 
+def inline_buttons(rows):
+    """[(подпись, bytes callback | str https-ссылка)] → кнопки Telethon
+    (ссылка — только https: открыть публикацию Threads)."""
+    out = [
+        [Button.url(label, data) if isinstance(data, str) else Button.inline(label, data) for label, data in row]
+        for row in rows
+    ]
+    return out or None
+
+
 async def _answer_and_send(event, reply) -> None:
     await event.answer()
     await _send_reply(event, reply, prefer_edit=True)
@@ -261,10 +280,13 @@ async def _answer_and_send(event, reply) -> None:
 async def _send_reply(event, reply, *, prefer_edit: bool = False) -> None:
     buttons = None
     inline_rows = getattr(reply, "inline_rows", None)
+    member_menu = getattr(reply, "member_menu", None)
     if reply.show_main_menu:
         buttons = main_menu_keyboard(_MAIN_MENU_EXTRA)
+    elif member_menu is not None:
+        buttons = [[Button.text(label, resize=True)] for label in member_menu] or None
     elif inline_rows is not None:
-        buttons = [[Button.inline(label, data) for label, data in row] for row in inline_rows]
+        buttons = inline_buttons(inline_rows)
     elif reply.show_cancel_button:
         buttons = cancel_keyboard()
     elif reply.accounts_page_options is not None:

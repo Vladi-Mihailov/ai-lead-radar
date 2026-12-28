@@ -81,6 +81,9 @@ class BotReply:
     # Раздел Threads-аналитики: файл (имя, содержимое) — отправляется новым
     # сообщением с text в подписи (📤 Выгрузить Excel).
     document: tuple[str, bytes] | None = None
+    # Участник раздела, не входящий в доверенные администраторы бота:
+    # клавиатура только из кнопок разделов, к которым у него есть доступ.
+    member_menu: tuple[str, ...] | None = None
 
 
 def _looks_like_phone(text: str) -> bool:
@@ -168,6 +171,11 @@ class AdminBotController:
 
     async def handle_text(self, text: str, *, chat_id: int, telegram_user_id: int) -> BotReply:
         if not self.is_trusted(telegram_user_id):
+            # Операторы/администраторы раздела «💊 Медицина | Тбилиси», не
+            # входящие в доверенные администраторы бота, видят только свой
+            # раздел (роль из config/threads_directions.yaml).
+            if self._threads is not None and self._threads.is_member(telegram_user_id):
+                return self._threads.handle_member_text(text, chat_id=chat_id, telegram_user_id=telegram_user_id)
             return self._denied()
 
         stripped = text.strip()
