@@ -93,6 +93,8 @@ class _Mention:
     strength: str      # strong | weak | country
     origin: bool
     negated: bool
+    start: int = 0
+    present: bool = False   # «живу в X», «I'm in X», «X-ში ვცხოვრობ»
 
 
 def _norm_set(values) -> frozenset[str]:
@@ -147,6 +149,14 @@ class GeoClassifier:
         self._negation_after = _compile_all(raw.get("negation_after"), "negation_after")
         self._residence_before = _compile_all(raw.get("residence_before"), "residence_before")
         self._residence_after = _compile_all(raw.get("residence_after"), "residence_after")
+        # «аэропорт Тбилиси», «თბილისის აეროპორტში»: город как пересадка —
+        # такое упоминание считается слабым.
+        self._transit_before = _compile_all(raw.get("transit_before"), "transit_before")
+        self._transit_after = _compile_all(raw.get("transit_after"), "transit_after")
+        # «живу в Батуми», «I'm in Batumi», «ქუთაისში ვცხოვრობ» — где автор
+        # находится; решает спор двух городов, когда запрос его не решает.
+        self._presence_before = _compile_all(raw.get("presence_before"), "presence_before")
+        self._presence_after = _compile_all(raw.get("presence_after"), "presence_after")
         self._places: dict[str, PlaceSpec] = {k: _place(k, v, "city") for k, v in places.items()}
         self._others: dict[str, PlaceSpec] = {k: _place(k, v, "city") for k, v in others.items()}
         if target_place and target_place not in self._places:
@@ -241,6 +251,16 @@ class GeoClassifier:
                 return True
         return False
 
+    def _is_transit(self, text: str, start: int, end: int) -> bool:
+        before = text[max(0, start - 30):start]
+        after = text[end:end + 30]
+        return any(p.search(before) for p in self._transit_before) or any(p.search(after) for p in self._transit_after)
+
+    def _is_present(self, text: str, start: int, end: int) -> bool:
+        before = text[max(0, start - 30):start]
+        after = text[end:end + 20]
+        return any(p.search(before) for p in self._presence_before) or any(p.search(after) for p in self._presence_after)
+
     def _mentions(self, text: str) -> list[_Mention]:
         mentions: list[_Mention] = []
         spans = word_spans(text)
@@ -251,7 +271,7 @@ class GeoClassifier:
                     strength = "country" if spec.kind == "country" else "strong"
                     mentions.append(_Mention(
                         key, strength, self._is_origin(text, m.start(), phrase, m.end()),
-                        self._is_negated(text, m.start(), m.end()),
+                        self._is_negated(text, m.start(), m.end()), m.start(),
                     ))
         for token, start, end in spans:
             origin = None
@@ -260,21 +280,38 @@ class GeoClassifier:
                 if strength:
                     if spec.kind == "country":
                         strength = "country"
+                    elif strength == "strong" and self._is_transit(text, start, end):
+                        strength = "weak"
                     if origin is None:
                         origin = self._is_origin(text, start, token, end) or self._is_route_origin(text, end)
-                    mentions.append(_Mention(key, strength, origin, self._is_negated(text, start, end)))
+                    mentions.append(_Mention(
+                        key, strength, origin, self._is_negated(text, start, end), start,
+                        self._is_present(text, start, end),
+                    ))
             for key, spec in self._others.items():
                 if key in self._places:
                     continue
                 if self._token_is(token, spec) == "strong":
                     if origin is None:
                         origin = self._is_origin(text, start, token, end) or self._is_route_origin(text, end)
-                    mentions.append(_Mention(key, "strong", origin, self._is_negated(text, start, end)))
+                    mentions.append(_Mention(
+                        key, "strong", origin, self._is_negated(text, start, end), start,
+                        self._is_present(text, start, end),
+                    ))
         return mentions
 
     # ---- решение ----
 
-    def classify(self, text: str, *, normalized: bool = False) -> GeoResult:
+    def classify(
+        self, text: str, *, normalized: bool = False, focus: list[tuple[int, int]] | None = None,
+    ) -> GeoResult:
+        """focus — отрезки предложений с самим запросом (их находит
+        классификатор). Если место назначения — и Тбилиси, и другой город:
+        1) решает город из предложения с запросом («Говорят, в Тбилиси
+           есть. Где найти в Батуми?» → другой город);
+        2) если там оба или ни одного — решает, где автор находится
+           («живу в Кутаиси», «I'm in Batumi»);
+        3) иначе: оба в запросе — Тбилиси (80), ни одного — сомнительно."""
         norm = text if normalized else normalize_text(text)
         mentions = self._mentions(norm)
         target = self.target_place
@@ -290,8 +327,26 @@ class GeoClassifier:
         target_as_destination = [m for m in affirmed_target if not m.origin]
 
         if target_as_destination:
-            confidence = 100 if not others_dest else 80
-            return GeoResult(GEO_CONFIRMED, target_city, confidence)
+            if not others_dest:
+                return GeoResult(GEO_CONFIRMED, target_city, 100)
+            if focus is None:
+                return GeoResult(GEO_CONFIRMED, target_city, 80)
+
+            def in_focus(m: _Mention) -> bool:
+                return any(s <= m.start < e for s, e in focus)
+
+            target_in = any(in_focus(m) for m in target_as_destination)
+            other_in = [m for m in others_dest if in_focus(m)]
+            if target_in and not other_in:
+                return GeoResult(GEO_CONFIRMED, target_city, 80)
+            if other_in and not target_in:
+                return GeoResult(GEO_OTHER, "other", 85, other_city=other_in[0].place)
+            other_present = [m for m in others_dest if m.present]
+            if other_present and not any(m.present for m in target_as_destination):
+                return GeoResult(GEO_OTHER, "other", 80, other_city=other_present[0].place)
+            if target_in:
+                return GeoResult(GEO_CONFIRMED, target_city, 80)
+            return GeoResult(GEO_POSSIBLE, None, 45)
         if affirmed_target and not others_dest:
             # Тбилиси только как «откуда» и нет другого места назначения —
             # где нужен препарат, из текста не ясно: сомнительный случай,

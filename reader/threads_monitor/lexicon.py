@@ -192,6 +192,9 @@ class Lexicon:
     stopwords: frozenset[str] = frozenset()
     exclusions: list[ExclusionPattern] = field(default_factory=list)
     topic_locative: list[re.Pattern] = field(default_factory=list)
+    # Аксессуары и расходники (чехол, кейс, ჩანთა, sharps container): если
+    # просят их, а препарат только упомянут, — это не спрос на препарат.
+    accessories: list[re.Pattern] = field(default_factory=list)
     _form_index: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -381,4 +384,5 @@ def load_lexicon(path: Path | str) -> Lexicon:
         stopwords=frozenset(_norm_list(unknown.get("stopwords"))),
         exclusions=_load_exclusions(path, raw.get("exclusions") or {}),
         topic_locative=[_compile(path, "topic_locative", p) for p in raw.get("topic_locative") or []],
+        accessories=[_compile(path, "accessories", p) for p in raw.get("accessories") or []],
     )

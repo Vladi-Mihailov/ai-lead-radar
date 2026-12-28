@@ -30,6 +30,7 @@ from reader.threads_monitor.normalize import (
     sentence_spans,
     strip_quotes,
     tokenize,
+    word_spans,
 )
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,11 @@ class AiVerdict:
     cost_usd: float = 0.0
 
 
+_CONJUNCTIONS = frozenset({"и", "или", "а", "плюс", "and", "or", "plus", "also", "და", "ან"})
+# Между аксессуаром и препаратом: «для», «for», «под», «to fit» и до 3 слов.
+_FOR_GAP_RE = re.compile(r"^\s+(?:[\w-]+\s+){0,4}?(?:для|под|к|for|to\s+fit)\s+(?:[\w-]+\s+){0,2}?$")
+
+
 AiClassifyFn = Callable[[str, dict], Awaitable[AiVerdict | None]]
 
 
@@ -147,6 +153,23 @@ class DemandClassifier:
                 break
         return scores
 
+    def _demand_focus(self, norm: str, spans: list[tuple[int, int, bool]]) -> list[tuple[int, int]]:
+        """Предложения, в которых стоит сам запрос (шаблон категории спроса).
+        По ним решается спор «Тбилиси или другой город»."""
+        demand = set(self._lex.demand_categories)
+        out: list[tuple[int, int]] = []
+        for pattern in self._lex.intents:
+            if pattern.category not in demand:
+                continue
+            for match in pattern.regex.finditer(norm):
+                in_question = sentence_is_question(spans, match.start())
+                if (pattern.not_question and in_question) or (pattern.only_question and not in_question):
+                    continue
+                for start, end, _q in spans:
+                    if start <= match.start() < end and (start, end) not in out:
+                        out.append((start, end))
+        return out
+
     def _exclusion(self, norm: str, spans: list[tuple[int, int, bool]]) -> str | None:
         for ex in self._lex.exclusions:
             for match in ex.regex.finditer(norm):
@@ -156,6 +179,49 @@ class DemandClassifier:
                     continue
                 return ex.reason
         return None
+
+    def _accessory_object(self, norm: str, focus: list[tuple[int, int]]) -> bool:
+        """Просят аксессуар, а не препарат: в предложении с запросом есть
+        аксессуар (чехол, кейс, ჩანთა, sharps container), а препарат там
+        либо не стоит вовсе («Оземпик у меня есть. Ищу термочехол»), либо
+        только определяет аксессуар («covers for a Mounjaro pen»,
+        «მუნჯაროს კალმის ქეისი»). «Нужен Оземпик и иглы» — спрос на препарат."""
+        if not self._lex.accessories or not focus:
+            return False
+
+        def in_focus(pos: int) -> bool:
+            return any(s <= pos < e for s, e in focus)
+
+        acc = [m for p in self._lex.accessories for m in p.finditer(norm) if in_focus(m.start())]
+        if not acc:
+            return False
+        spans = word_spans(norm)
+        prods = [(i, s, e) for i, (t, s, e) in enumerate(spans) if in_focus(s) and self._lex.match_token(t)]
+        if not prods:
+            return True
+        acc_starts = [m.start() for m in acc]
+        for i, start, end in prods:
+            modifier = False
+            # препарат, затем до одного слова и аксессуар: «Mounjaro pen case»
+            for j in range(i + 1, min(i + 3, len(spans))):
+                gap = norm[end:spans[j][1]]
+                if "," in gap or spans[j][0] in _CONJUNCTIONS:
+                    break
+                if any(spans[j][1] <= a < spans[j][2] for a in acc_starts):
+                    modifier = True
+                    break
+            # аксессуар … для/for … препарат: «чехол для ручки Оземпика»
+            if not modifier:
+                for m in acc:
+                    if m.end() <= start and _FOR_GAP_RE.match(norm[m.end():start]):
+                        modifier = True
+                        break
+            # «მუნჯაროსთვის ჩანთა» / «ჩანთა მუნჯაროსთვის»
+            if not modifier and spans[i][0].endswith("სთვის"):
+                modifier = any(abs(a - start) <= 40 for a in acc_starts)
+            if not modifier:
+                return False
+        return True
 
     def _slot_has_product(self, norm: str, match: re.Match) -> bool:
         obj = match.groupdict().get("obj")
@@ -237,7 +303,6 @@ class DemandClassifier:
         norm = normalize_text(text)
         tokens = tokenize(norm)
         language = detect_language(text)
-        geo: GeoResult = self._geo.classify(norm, normalized=True)
         question = is_question(norm, self._lex.question_markers)
         products = self._products(tokens)
         # Намерения — по тексту без цитат и по предложениям.
@@ -245,6 +310,9 @@ class DemandClassifier:
         spans = sentence_spans(norm_i, self._lex.question_markers)
         topic = self._topic(norm_i)
         scores = self._intent_scores(norm_i, spans)
+        # strip_quotes сохраняет длину, позиции norm_i и norm совпадают.
+        focus = self._demand_focus(norm_i, spans)
+        geo: GeoResult = self._geo.classify(norm, normalized=True, focus=focus)
 
         def result(category: str, relevance: int, confidence: int, *, demand_type=None, unknown=(), reason=None) -> ClassificationResult:
             counted = bool(
@@ -291,6 +359,10 @@ class DemandClassifier:
         # про доставку, а не про наличие в аптеках.
         if demand_best == "AVAILABILITY_REQUEST" and scores.get("DELIVERY_REQUEST", 0) >= 3:
             demand_best = "DELIVERY_REQUEST"
+        # Явное намерение купить («хочу купить X, где взять?», «სად ვიყიდო»)
+        # — покупка, даже если вопрос «где» дал наличию больше баллов.
+        elif demand_best == "AVAILABILITY_REQUEST" and scores.get("PURCHASE_REQUEST", 0) >= 3:
+            demand_best = "PURCHASE_REQUEST"
         seller = scores.get(SELLER_AD, 0)
         other_best, other_score = None, 0
         for category in self._lex.other_categories:
@@ -309,6 +381,8 @@ class DemandClassifier:
         is_demand = demand_score >= 3 or (demand_score >= 2 and demand_score > other_score and other_score < 3)
         if is_demand and demand_best is not None:
             reason = self._exclusion(norm_i, spans)
+            if reason is None and self._accessory_object(norm_i, focus):
+                reason = "wrong_object"
             if reason == "resolved":
                 # Запрос был, но уже закрыт («уже купила, вопрос закрыт»).
                 return result("PERSONAL_EXPERIENCE", 10, 75, reason=reason)
