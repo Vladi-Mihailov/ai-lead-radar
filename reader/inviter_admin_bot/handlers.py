@@ -83,6 +83,14 @@ def register(client: TelegramClient, controller: AdminBotController) -> None:
             await _answer_and_send(event, dm_reply)
             return
 
+        # Раздел «ФармМост» — namespace pbr_ (pharmbridge_callbacks.py).
+        pharmbridge_reply = controller.handle_pharmbridge_callback(
+            data, chat_id=event.chat_id, telegram_user_id=event.sender_id,
+        )
+        if pharmbridge_reply is not None:
+            await _answer_and_send(event, pharmbridge_reply)
+            return
+
         # Раздел Threads-аналитики — namespace thr_ (threads_callbacks.py).
         threads_reply = controller.handle_threads_callback(
             data, chat_id=event.chat_id, telegram_user_id=event.sender_id,

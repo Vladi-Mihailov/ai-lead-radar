@@ -52,6 +52,8 @@ from reader.settings import ConfigError, Settings, load_settings
 CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
 # Раздел Threads-аналитики (reader/threads_monitor/) — необязательный.
 THREADS_CONFIG_PATH = PROJECT_ROOT / "config" / "threads_directions.yaml"
+# Раздел «ФармМост | Тбилиси» (reader/pharmbridge/) — необязательный.
+PHARMBRIDGE_CONFIG_PATH = PROJECT_ROOT / "config" / "pharmbridge.yaml"
 # Своя, отдельная сессия — не .session ни одного из аккаунтов инвайтера
 # (те лежат в data/sessions/<slug>, см. reader/inviter/) и не сессия
 # другого bot-процесса (тот же принцип, что и у protocolgebot/turkeybot).
@@ -122,6 +124,37 @@ def _build_threads_panel(state_repository, is_trusted):
     panel = ThreadsPanelService(cfg, repository, min_term_occurrences=min_terms)
     logger.info("✔ Раздел Threads-аналитики подключён: %s", ", ".join(d.id for d in panel.directions()))
     return ThreadsController(panel, state_repository, is_trusted=is_trusted), repository
+
+
+def _build_pharmbridge_panel(state_repository, is_trusted, trusted_ids):
+    """(PharmBridgeController, PharmBridgePanel, closables) или (None, None, []).
+
+    Подключается, только если есть config/pharmbridge.yaml с
+    admin_panel.enabled: true. Любая ошибка — раздела просто нет, бот
+    запускается как раньше."""
+    if not PHARMBRIDGE_CONFIG_PATH.exists():
+        return None, None, []
+    try:
+        from reader.inviter_admin_bot.pharmbridge_controller import PharmBridgeController
+        from reader.pharmbridge.config import PharmBridgeConfigError, load_pharmbridge_config
+        from reader.pharmbridge.factory import build_panel
+    except Exception as exc:
+        logger.warning("Раздел «ФармМост» не подключён: %s", type(exc).__name__)
+        return None, None, []
+    try:
+        cfg = load_pharmbridge_config(PHARMBRIDGE_CONFIG_PATH, root=PROJECT_ROOT)
+        if not cfg.admin_panel_enabled:
+            return None, None, []
+        cfg = cfg.with_trusted(frozenset(trusted_ids))
+        panel, closables = build_panel(cfg)
+    except PharmBridgeConfigError as exc:
+        logger.warning("Раздел «ФармМост» не подключён: %s", exc)
+        return None, None, []
+    except Exception as exc:
+        logger.warning("Раздел «ФармМост» не подключён: %s", type(exc).__name__)
+        return None, None, []
+    logger.info("✔ Раздел «ФармМост» подключён")
+    return PharmBridgeController(panel, state_repository, is_trusted=is_trusted), panel, closables
 
 
 async def run() -> None:
@@ -201,11 +234,15 @@ async def run() -> None:
     threads_controller, threads_repository = _build_threads_panel(
         conversation_state_repository, service.is_trusted,
     )
+    pharmbridge_controller, pharmbridge_panel, pharmbridge_closables = _build_pharmbridge_panel(
+        conversation_state_repository, service.is_trusted, settings.inviter_admin_bot.trusted_admin_user_ids,
+    )
     controller = AdminBotController(
         service, auth_coordinator, conversation_state_repository,
         sync_client_factory=lambda account: account_client_factory(account.session_path),
         dm_campaigns=dm_campaigns,
         threads=threads_controller,
+        pharmbridge=pharmbridge_controller,
     )
 
     client = TelegramClient(str(_SESSION_PATH), settings.telegram.api_id, settings.telegram.api_hash)
@@ -219,15 +256,34 @@ async def run() -> None:
         dm_outreach_repository, dm_drafts, send_to_operator,
         settings.inviter_admin_bot.trusted_admin_user_ids,
     )
+    pharmbridge_notifier = None
+    if pharmbridge_panel is not None and pharmbridge_panel.cfg.notify_new_requests:
+        from reader.inviter_admin_bot import pharmbridge_callbacks
+        from reader.pharmbridge.notifier import PharmBridgeNotifier
+        recipients = [m.id for m in pharmbridge_panel.managers()] or list(
+            settings.inviter_admin_bot.trusted_admin_user_ids
+        )
+        pharmbridge_notifier = PharmBridgeNotifier(
+            pharmbridge_panel.store, send_to_operator, recipients, title=pharmbridge_panel.title,
+            drug_name=pharmbridge_panel.drug_name, card_callback=pharmbridge_callbacks.card,
+            poll_seconds=pharmbridge_panel.cfg.notify_poll_seconds,
+        )
     notifier_task = None
+    pharmbridge_task = None
     try:
         await client.start(bot_token=token)
         logger.info("✔ Inviter admin bot подключён")
         notifier_task = asyncio.create_task(notifier.run_forever())
+        if pharmbridge_notifier is not None:
+            pharmbridge_task = asyncio.create_task(pharmbridge_notifier.run_forever())
         await client.run_until_disconnected()
     finally:
         if notifier_task is not None:
             notifier_task.cancel()
+        if pharmbridge_task is not None:
+            pharmbridge_task.cancel()
+        for closable in pharmbridge_closables:
+            closable.close()
         dm_outreach_repository.close()
         dm_sender_states.close()
         dm_feedback.close()
