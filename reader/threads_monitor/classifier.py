@@ -196,7 +196,18 @@ class DemandClassifier:
         if not acc:
             return False
         spans = word_spans(norm)
-        prods = [(i, s, e) for i, (t, s, e) in enumerate(spans) if in_focus(s) and self._lex.match_token(t)]
+        # «Мунджаро есть, а вот где купить контейнер?» — препарат у автора
+        # уже есть; такое упоминание не считается запросом препарата.
+        possessed: set[int] = set()
+        for pattern in self._lex.possession:
+            for m in pattern.regex.finditer(norm):
+                obj = m.groupdict().get("obj")
+                if obj and self._lex.match_token(obj):
+                    possessed.add(m.start("obj"))
+        prods = [
+            (i, s, e) for i, (t, s, e) in enumerate(spans)
+            if in_focus(s) and s not in possessed and self._lex.match_token(t)
+        ]
         if not prods:
             return True
         acc_starts = [m.start() for m in acc]
@@ -378,13 +389,18 @@ class DemandClassifier:
         if seller >= 2 and demand_score == 0 and not question and seller > other_score:
             return result(SELLER_AD, 10, 60)
 
-        is_demand = demand_score >= 3 or (demand_score >= 2 and demand_score > other_score and other_score < 3)
+        # Без препарата одного слабого признака («ищу…» + слово «аптека»)
+        # мало: «Ищу соседку, работаю в аптеке» — не запрос лекарства.
+        is_demand = demand_score >= 3 or (
+            bool(products) and demand_score >= 2 and demand_score > other_score and other_score < 3
+        )
         if is_demand and demand_best is not None:
             reason = self._exclusion(norm_i, spans)
             if reason is None and self._accessory_object(norm_i, focus):
                 reason = "wrong_object"
-            if reason == "resolved":
-                # Запрос был, но уже закрыт («уже купила, вопрос закрыт»).
+            if reason in ("resolved", "no_request"):
+                # Запрос был, но уже закрыт («уже купила, вопрос закрыт»),
+                # или автор прямо пишет, что не спрашивает («просто делюсь»).
                 return result("PERSONAL_EXPERIENCE", 10, 75, reason=reason)
             if reason == "wrong_object":
                 # Нужен аксессуар, а не препарат («термочехол для Оземпика»).

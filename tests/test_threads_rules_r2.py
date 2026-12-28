@@ -206,3 +206,128 @@ def test_anyone_interested_offer_is_not_elliptical_ask(clf):
 def test_explicit_purchase_beats_where(clf, text):
     r = clf.classify_rules(text)
     assert r.category == "PURCHASE_REQUEST" and r.counted
+
+
+# =====================================================================
+# Третий раунд (ошибки holdout-4; holdout-4 после прогона — набор настройки)
+# =====================================================================
+
+@pytest.mark.parametrize("text", [
+    "Саксенда у меня есть, а где в Тбилиси найти холодильник-сумку для ручек?",
+    "ვეგოვი მაქვს, მაგრამ ჩანთა მჭირდება კალმისთვის. ვაკეში სად იყიდება?",
+    "Already have my Ozempic, but I need a cooling pouch for the pen. Where in Tbilisi?",
+])
+def test_have_the_drug_want_an_accessory(clf, text):
+    r = clf.classify_rules(text)
+    assert not r.counted and r.reason == "wrong_object"
+
+
+def test_possession_without_accessory_is_not_an_exclusion(clf):
+    # «у меня есть рецепт» — препарат не «есть», запрос остаётся
+    r = clf.classify_rules("У меня есть рецепт на Оземпик, где купить в Тбилиси?")
+    assert r.counted
+
+
+@pytest.mark.parametrize("text", [
+    "Сдаю комнату в Сабуртало, ищу соседку. Сама работаю в аптеке, дома бываю редко.",
+    "Looking for a flatmate in Vake, I work at a pharmacy downtown, quiet and tidy.",
+    "ვეძებ ბინის მეზობელს ისანში, აფთიაქში ვმუშაობ ღამის ცვლაში.",
+])
+def test_pharmacy_as_workplace_is_not_demand(clf, text):
+    assert not clf.classify_rules(text).counted
+
+
+@pytest.mark.parametrize("text", [
+    "29-ში სტამბოლიდან თბილისში ჩამოვდივარ. თუ ვინმეს წამალი სჭირდება, მომწერეთ.",
+    "Еду в Тбилиси из Еревана в пятницу. Если кому-то нужно привезти лекарства — пишите.",
+    "Driving Yerevan to Tbilisi on Monday — if anyone needs meds brought over, DM me.",
+])
+def test_traveller_offer_is_seller(clf, text):
+    r = clf.classify_rules(text)
+    assert not r.counted
+
+
+@pytest.mark.parametrize("text", [
+    "შეიძლება ოზემპიკის შემოტანა საქართველოში ბარგით? თბილისში ვფრინავ.",
+    "Можно ли ввезти Мунджаро в Грузию в ручной клади? Лечу в Тбилиси.",
+    "Can I bring Wegovy into Georgia in hand luggage? Moving to Tbilisi.",
+])
+def test_customs_question_is_information(clf, text):
+    assert not clf.classify_rules(text).counted
+
+
+def test_past_tense_brought_me_is_not_a_request(clf):
+    r = clf.classify_rules("მადლობა მეგობარს, ვინც ბათუმიდან თბილისში მუნჯარო ჩამომიტანა. საკითხი მოგვარებულია.")
+    assert not r.counted
+
+
+@pytest.mark.parametrize("text", [
+    "Брала Оземпик в Тбилиси за 400 лари в ноябре. Сколько стоит сейчас — не знаю, просто делюсь.",
+    "Bought Saxenda in Tbilisi for 380 GEL last month. No idea what it costs today, just sharing.",
+    "გასულ კვირას კეპრა თბილისში 90 ლარად ვიყიდე. ახლა რა ღირს, არ ვიცი, უბრალოდ გიზიარებთ.",
+])
+def test_past_price_just_sharing_is_not_price_request(clf, text):
+    assert not clf.classify_rules(text).counted
+
+
+def test_price_question_with_sharing_word_in_question_is_still_counted(clf):
+    r = clf.classify_rules("Just sharing my frustration — how much is Ozempic in Tbilisi now?")
+    assert r.counted and r.category == "PRICE_REQUEST"
+
+
+def test_georgian_latin_script_question(clf):
+    r = clf.classify_rules("sad aris mounjaro tbilisshi?? saburtaloze tu ar aris")
+    assert r.counted
+
+
+def test_possessive_city_is_not_origin(geo):
+    assert geo.classify("Is Wegovy gone from Tbilisi's pharmacies?").geo == GEO_CONFIRMED
+
+
+def test_georgian_towards_tbilisi(geo):
+    assert geo.classify("ბათუმიდან თბილისისკენ ვინმე მოდის?").geo == GEO_CONFIRMED
+
+
+@pytest.mark.parametrize("text", [
+    "Может кто-то забрать Мунджаро в аптеке на Ваке и подвезти мне в Сололаки?",
+    "Кто поможет с доставкой Кеппры в Глдани?",
+])
+def test_more_delivery_phrasings(clf, text):
+    r = clf.classify_rules(text)
+    assert r.category == "DELIVERY_REQUEST" and r.counted
+
+
+def test_buyer_write_me_in_dm_is_not_seller(clf):
+    r = clf.classify_rules("срочно куплю тирзетту тбилиси, кто знает где — пишите в лс")
+    assert r.category == "PURCHASE_REQUEST" and r.counted
+
+
+@pytest.mark.parametrize("text", [
+    "Обзвонила, наверное, все аптеки Тбилиси — Седжаро нет нигде. Где ещё искать?",
+    "А в Ваке хоть в одной аптеке бывает Мунджаро?",
+    "Кеппру в Дидубе найти не могу, подскажите аптеку.",
+])
+def test_more_availability_phrasings(clf, text):
+    r = clf.classify_rules(text)
+    assert r.category == "AVAILABILITY_REQUEST" and r.counted
+
+
+@pytest.mark.parametrize("token,canonical_hint", [
+    ("ქეპრა", "Кеппра"),       # ქ вместо კ
+    ("ოზემფიკი", "Оземпик"),   # ფ вместо პ
+])
+def test_georgian_aspirated_ejective_confusion(cfg, direction, token, canonical_hint):
+    from reader.threads_monitor.factory import build_lexicon
+    lex = build_lexicon(cfg, direction)
+    assert lex.match_token(token) == canonical_hint
+
+
+def test_georgian_folding_does_not_invent_drugs(cfg, direction):
+    from reader.threads_monitor.factory import build_lexicon
+    lex = build_lexicon(cfg, direction)
+    for word in ("ქალაქი", "თბილისი", "ფასი", "ჩანთა", "ცოტა"):
+        assert lex.match_token(word) is None
+
+
+def test_no_drug_and_one_weak_signal_is_not_demand(clf):
+    assert not clf.classify_rules("Ищу аптеку в Ваке, где удобно припарковаться.").counted

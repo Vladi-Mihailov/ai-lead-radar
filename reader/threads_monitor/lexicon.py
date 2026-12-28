@@ -89,6 +89,16 @@ def _is_georgian_word(token: str) -> bool:
     return bool(token) and all(0x10A0 <= ord(ch) <= 0x10FF for ch in token)
 
 
+# Придыхательные и абруптивные пары (ქ/კ, ფ/პ, თ/ტ, ჩ/ჭ, ც/წ, ყ/კ) в
+# написании иностранных названий путают («ქეპრა» вместо «კეპრა»). Для
+# сопоставления с препаратами пары сводятся к одной букве.
+_KA_FOLD = str.maketrans({"ქ": "კ", "ყ": "კ", "ფ": "პ", "თ": "ტ", "ჩ": "ჭ", "ც": "წ"})
+
+
+def ka_fold(token: str) -> str:
+    return token.translate(_KA_FOLD)
+
+
 def ka_product_bases(token: str) -> list[str]:
     if not _is_georgian_word(token):
         return []
@@ -176,6 +186,13 @@ class ExclusionPattern:
     product_slot: bool = False
 
 
+@dataclass(frozen=True)
+class PossessionPattern:
+    """«Мунджаро у меня есть», «already have my Ozempic pens», «ოზემპიკი
+    მაქვს»: препарат в группе obj у автора уже есть."""
+    regex: re.Pattern
+
+
 @dataclass
 class Lexicon:
     direction: str
@@ -195,12 +212,16 @@ class Lexicon:
     # Аксессуары и расходники (чехол, кейс, ჩანთა, sharps container): если
     # просят их, а препарат только упомянут, — это не спрос на препарат.
     accessories: list[re.Pattern] = field(default_factory=list)
+    possession: list[PossessionPattern] = field(default_factory=list)
     _form_index: dict[str, str] = field(default_factory=dict, repr=False)
+    _fold_index: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         for product in self.products:
             for form in product.forms:
                 self._form_index.setdefault(form, product.canonical)
+                if _is_georgian_word(form):
+                    self._fold_index.setdefault(ka_fold(form), product.canonical)
 
     # ---- сущности ----
 
@@ -227,6 +248,13 @@ class Lexicon:
             for product in self.products:
                 if any(base == stem or (base.startswith(stem) and len(base) - len(stem) <= 1) for stem in product.stems):
                     return product.canonical
+        if _is_georgian_word(token) and self._fold_index:
+            folded = ka_fold(token)
+            for probe in [folded] + ka_product_bases(folded):
+                for cand in (probe,) + tuple(probe + v for v in _KA_VOWELS):
+                    hit = self._fold_index.get(cand)
+                    if hit:
+                        return hit
         if len(token) < 6 or token in self.stopwords:
             return None
         base = strip_ending(token)
@@ -311,7 +339,9 @@ def _compile(path: Path, where: str, pattern: object) -> re.Pattern:
         raise LexiconError(f"{path}: плохой шаблон в {where}: {pattern!r} ({exc})") from exc
 
 
-EXCLUSION_REASONS = ("resolved", "wrong_object")
+# no_request — автор прямо говорит, что не спрашивает («просто делюсь»,
+# «just noting it for reference», «not looking to buy»).
+EXCLUSION_REASONS = ("resolved", "wrong_object", "no_request")
 
 
 def _load_exclusions(path: Path, raw: dict) -> list[ExclusionPattern]:
@@ -385,4 +415,5 @@ def load_lexicon(path: Path | str) -> Lexicon:
         exclusions=_load_exclusions(path, raw.get("exclusions") or {}),
         topic_locative=[_compile(path, "topic_locative", p) for p in raw.get("topic_locative") or []],
         accessories=[_compile(path, "accessories", p) for p in raw.get("accessories") or []],
+        possession=[PossessionPattern(_compile(path, "possession", p)) for p in raw.get("possession") or []],
     )

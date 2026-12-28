@@ -40,7 +40,7 @@ class GeoConfigError(Exception):
 
 # Грузинские падежные окончания и послелоги (თბილისში, ვაკეზე, ვაკის,
 # ბათუმიდან): снимаются перед сравнением с названием без конечной гласной.
-_KA_SUFFIXES = ("ისთვის", "იდან", "ამდე", "ებში", "ში", "ზე", "ის", "ით", "დან", "თან", "ს", "ი")
+_KA_SUFFIXES = ("ისთვის", "ისკენ", "იდან", "ამდე", "ებში", "კენ", "ში", "ზე", "ის", "ით", "დან", "თან", "ს", "ი")
 _KA_VOWELS = "აეიოუ"
 _ROUTE_RE = re.compile(r"^\s*(?:->|→|—|–|-|/|to)\s*([^\W\d_][\w-]*)")
 
@@ -225,6 +225,9 @@ class GeoClassifier:
 
     def _is_origin(self, text: str, start: int, token: str, end: int | None = None) -> bool:
         end = start + len(token) if end is None else end
+        if token.endswith("'s") or text[end:end + 2] == "'s":
+            # «gone from Tbilisi's pharmacies» — принадлежность, не «откуда».
+            return False
         if any(token.endswith(sfx) for sfx in self._origin_suffixes):
             # «თბილისიდან ვარ» — «я из Тбилиси», место жительства.
             after = text[end:end + 20]
