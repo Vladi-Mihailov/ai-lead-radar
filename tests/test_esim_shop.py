@@ -132,6 +132,9 @@ def test_flag_is_off_by_default_and_misconfiguration_disables_only_the_section()
     assert load_esim_shop_settings("GE", {**ENV_ON, "ESIM_ORDERS_URL": "https://esim.example.com"}) is None
     settings = load_esim_shop_settings("GE", ENV_ON)
     assert settings.label == "📶 Интернет в Грузии" and GE_KEY not in repr(settings)
+    assert settings.timeout_seconds == 8.0
+    assert load_esim_shop_settings("GE", {**ENV_ON, "ESIM_ORDERS_TIMEOUT_SECONDS": "30"}).timeout_seconds == 30.0
+    assert load_esim_shop_settings("GE", {**ENV_ON, "ESIM_ORDERS_TIMEOUT_SECONDS": "999"}).timeout_seconds == 60.0
     assert load_esim_shop_settings("TR", ENV_ON).label == "📶 Интернет в Турции"
     assert build_esim_shop("GE", {}, main_menu=lambda t: None, main_menu_text="") is None
 

@@ -53,5 +53,10 @@ def load_esim_shop_settings(bot_code: str, env: Mapping[str, str]) -> EsimShopSe
         interval = float(env.get("ESIM_ORDERS_POLL_SECONDS", "3") or 3)
     except ValueError:
         interval = 3.0
+    try:
+        timeout = float(env.get("ESIM_ORDERS_TIMEOUT_SECONDS", "8") or 8)
+    except ValueError:
+        timeout = 8.0
     return EsimShopSettings(bot_code=bot_code, label=LABELS[bot_code], orders_url=url, api_key=key,
+                            timeout_seconds=max(2.0, min(timeout, 60.0)),
                             poll_interval_seconds=max(1.0, min(interval, 60.0)))
