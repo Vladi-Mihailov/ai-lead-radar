@@ -34,7 +34,9 @@ api:
   max_window_splits: 3
   # Только эти поля запрашиваются у API: username/permalink НЕ запрашиваются
   # вовсе (минимизация данных, см. docs/threads/ARCHITECTURE.md).
-  fields: [id, text, timestamp, media_type]
+  # is_reply — только чтобы свой ответ в выдаче не «подтверждал» доступ к
+  # чужим публикациям (/me/threads ответов не содержит).
+  fields: [id, text, timestamp, media_type, is_reply]
   keyword_search_budget:
     # Лимит Meta на keyword search для одного пользователя-владельца токена
     # (скользящее окно). Проверить по docs/threads/THREADS_API_LIMITS.md

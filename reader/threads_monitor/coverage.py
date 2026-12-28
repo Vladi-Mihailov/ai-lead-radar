@@ -92,33 +92,49 @@ class AccessTracker:
         self._repo = repo
         self._refresh = refresh
         self._own: frozenset[str] | None = None
+        self._own_complete = False
         self._own_at: datetime | None = None
 
-    async def refresh_own(self, fetch: Callable[[], Awaitable[Iterable[str]]] | None, now: datetime) -> None:
-        if fetch is None:
+    async def refresh_own(self, fetch: Callable[[], Awaitable[Iterable[str]]] | None, now: datetime, *,
+                          scan: Callable[[], Awaitable[tuple[Iterable[str], bool]]] | None = None) -> None:
+        """scan — предпочтительно: (свои id, список полный?). fetch — только
+        id (старый интерфейс): полнота тогда считается подтверждённой."""
+        if fetch is None and scan is None:
             return
         if self._own_at is not None and now - self._own_at < self._refresh:
             return
         self._own_at = now
         try:
-            self._own = frozenset(str(x) for x in await fetch())
+            if scan is not None:
+                ids, complete = await scan()
+            else:
+                ids, complete = await fetch(), True
+            self._own = frozenset(str(x) for x in ids)
+            self._own_complete = bool(complete)
         except Exception:  # noqa: BLE001 — без своих id права просто остаются неизвестными
             self._own = None
+            self._own_complete = False
 
     @property
     def has_own_ids(self) -> bool:
         return self._own is not None
 
-    def observe(self, post_ids: Iterable[str], now: datetime) -> str:
-        ids = [str(i) for i in post_ids]
+    def observe(self, posts: Iterable, now: datetime) -> str:
+        """posts — пары (id, is_reply) или просто id (is_reply неизвестен).
+        Чужой считается только публикация верхнего уровня (is_reply False),
+        которой нет в ПОЛНОМ списке своих: /me/threads не содержит ответов,
+        поэтому свой ответ в выдаче не должен «подтверждать» публичный поиск."""
+        pairs = [(str(p[0]), p[1]) if isinstance(p, tuple) else (str(p), None) for p in posts]
         current = rights(self._repo, now)
-        if not ids or self._own is None:
+        if not pairs or self._own is None:
             return current
-        if any(i not in self._own for i in ids):
+        if self._own_complete and any(pid not in self._own and is_reply is False for pid, is_reply in pairs):
             self._repo.set_state(STATE_RIGHTS, RIGHTS_PUBLIC)
             self._repo.set_state(STATE_PUBLIC_SEEN_AT, format_time(now))
             self._repo.set_state(STATE_RIGHTS_AT, format_time(now))
             return RIGHTS_PUBLIC
+        if not all(pid in self._own for pid, _ in pairs):
+            return current          # есть неотличимые от своих (ответы / неполный список) — без вывода
         if current != RIGHTS_PUBLIC:
             self._repo.set_state(STATE_RIGHTS, RIGHTS_OWN)
             self._repo.set_state(STATE_RIGHTS_AT, format_time(now))

@@ -162,6 +162,10 @@ class ThreadsPanelService:
     def coverage(self, period: Period) -> cov.Coverage:
         return cov.coverage(self._repo, period.start, period.end, per_day=self._per_day, now=self._clock())
 
+    def coverage_by_day(self, period: Period) -> dict[str, tuple[int, int]]:
+        """{день: (выполнено, плановых)} — для пометок дней с пропусками."""
+        return cov.coverage_by_day(self._repo, period.start, period.end, per_day=self._per_day, now=self._clock())
+
     def source_status(self, period: Period | None = None) -> cov.SourceStatus:
         now = self._clock()
         record = self._tokens.load(now, bootstrap=False)
@@ -204,7 +208,7 @@ class ThreadsPanelService:
         status = self.source_status(period)
         if not status.market_allowed:
             return market_blocked_text(d.title, status, self._repo.tz, heading=_HEADINGS["trend"](period))
-        by_day = cov.coverage_by_day(self._repo, period.start, period.end, per_day=self._per_day, now=self._clock())
+        by_day = self.coverage_by_day(period)
         text = format_trend(d.title, trend(self._repo, d.id, period), period.label, coverage=by_day)
         return _with_notes(text, [source_banner(status, status.day, self._repo.tz)])
 
@@ -287,7 +291,7 @@ class ThreadsPanelService:
         current, previous = self._pair(d, period)
         prev_cov = self.coverage(period.previous())
         compare = cov.comparable(status.day, prev_cov)
-        by_day = cov.coverage_by_day(self._repo, period.start, period.end, per_day=self._per_day, now=self._clock())
+        by_day = self.coverage_by_day(period)
         rows = [dict(r, checks_ok=by_day[r["day"]][0], checks_planned=by_day[r["day"]][1])
                 for r in trend(self._repo, d.id, period)]
         content = build_demand_workbook(

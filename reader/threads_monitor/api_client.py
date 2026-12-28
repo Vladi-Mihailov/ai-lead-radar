@@ -277,8 +277,10 @@ class ThreadsApiClient:
                 if not post_id or not isinstance(text, str) or timestamp is None:
                     result.skipped += 1
                     continue
+                reply = item.get("is_reply")
                 result.posts.append(ThreadsPost(
                     id=post_id, text=text, timestamp=timestamp, media_type=item.get("media_type"),
+                    is_reply=reply if isinstance(reply, bool) else None,
                 ))
             paging = payload.get("paging") if isinstance(payload, dict) else None
             after = None
@@ -295,6 +297,12 @@ class ThreadsApiClient:
 
     async def own_post_ids(self, *, max_pages: int = 3) -> set[str]:
         """id собственных публикаций владельца токена (только поле id)."""
+        ids, _complete = await self.own_posts_scan(max_pages=max_pages)
+        return ids
+
+    async def own_posts_scan(self, *, max_pages: int = 20) -> tuple[set[str], bool]:
+        """(id своих публикаций верхнего уровня, прочитан ли список до конца).
+        Ответы (replies) в /me/threads не входят."""
         url = f"{self.base}/me/threads"
         params = {"fields": "id", "limit": "100"}
         out: set[str] = set()
@@ -307,9 +315,27 @@ class ThreadsApiClient:
             paging = payload.get("paging") if isinstance(payload, dict) else None
             after = ((paging or {}).get("cursors") or {}).get("after") if isinstance(paging, dict) else None
             if not after:
-                break
+                return out, True
             params = dict(params, after=str(after))
-        return out
+        return out, False
+
+    async def search_ids(self, query: str, *, search_type: str = "RECENT", limit: int = 25
+                         ) -> tuple[list[tuple[str, bool | None]], float | None]:
+        """Для проверки прав: только (id, is_reply) из keyword_search — без
+        текста, авторов и ссылок. Одна страница = один запрос в счёт лимита."""
+        params = {"q": query, "search_type": search_type, "search_mode": "KEYWORD",
+                  "fields": "id,is_reply", "limit": str(min(100, limit))}
+        response = await self._get(f"{self.base}/keyword_search", params)
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ThreadsTransientError("invalid JSON", status=response.status_code) from None
+        out: list[tuple[str, bool | None]] = []
+        for item in (payload.get("data") if isinstance(payload, dict) else None) or []:
+            if isinstance(item, dict) and item.get("id"):
+                reply = item.get("is_reply")
+                out.append((str(item["id"]), reply if isinstance(reply, bool) else None))
+        return out, parse_usage_header(response.headers)
 
     async def refresh_long_lived_token(self, token: str) -> tuple[str, int]:
         """GET /refresh_access_token?grant_type=th_refresh_token — токену

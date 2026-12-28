@@ -29,6 +29,9 @@ class ThreadsPost:
     text: str
     timestamp: datetime
     media_type: str | None = None
+    # True/False из поля is_reply; None — поле не пришло (тогда публикация
+    # не может подтвердить права на чужие публикации).
+    is_reply: bool | None = None
 
 
 @dataclass

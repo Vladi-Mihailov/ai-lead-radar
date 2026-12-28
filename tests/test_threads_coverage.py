@@ -53,8 +53,8 @@ def runtime(cfg, tmp_path, monkeypatch):
     rt.repo.close()
 
 
-def _post(pid, minutes_ago, text=TEXT):
-    return ThreadsPost(id=pid, text=text, timestamp=NOW - timedelta(minutes=minutes_ago))
+def _post(pid, minutes_ago, text=TEXT, is_reply=False):
+    return ThreadsPost(id=pid, text=text, timestamp=NOW - timedelta(minutes=minutes_ago), is_reply=is_reply)
 
 
 class _Client:
@@ -197,6 +197,25 @@ async def test_access_public_when_foreign_post_seen(runtime):
     client = _Client([_post("f1", 5)], own={"own9001"})
     await _run(_job(runtime, client))
     assert cov.rights(runtime.repo, NOW) == cov.RIGHTS_PUBLIC
+
+
+async def test_own_reply_in_results_does_not_confirm_public_access(runtime):
+    # /me/threads не содержит ответов: свой ответ в выдаче нельзя считать чужим.
+    client = _Client([_post("own9001", 5), _post("myreply7", 4, is_reply=True)], own={"own9001"})
+    await _run(_job(runtime, client))
+    assert cov.rights(runtime.repo, NOW) == cov.RIGHTS_UNKNOWN
+    # и без поля is_reply (None) — тоже без вывода
+    job = _job(runtime, _Client([_post("x1", 5, is_reply=None)], own={"own9001"}), now=NOW + timedelta(hours=1))
+    await _run(job, now=NOW + timedelta(hours=1))
+    assert cov.rights(runtime.repo, NOW + timedelta(hours=1)) == cov.RIGHTS_UNKNOWN
+
+
+async def test_incomplete_own_list_never_confirms_public_access(runtime):
+    class _Big(_Client):
+        async def own_posts_scan(self, max_pages=20):
+            return {"own9001"}, False          # своих больше, чем прочитано
+    await _run(_job(runtime, _Big([_post("f1", 5)], own={"own9001"})))
+    assert cov.rights(runtime.repo, NOW) == cov.RIGHTS_UNKNOWN
 
 
 async def test_access_own_only_when_search_returns_only_own_posts(runtime):

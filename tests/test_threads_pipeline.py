@@ -98,10 +98,10 @@ async def _ingest(runtime, posts, now=NOW):
 )
 def test_config_forbids_author_and_link_fields(tmp_path, field):
     raw = CONFIG.read_text(encoding="utf-8")
-    original = "fields: [id, text, timestamp, media_type]"
+    original = "fields: [id, text, timestamp, media_type, is_reply]"
     assert original in raw
     bad = tmp_path / "threads.yaml"
-    bad.write_text(raw.replace(original, f'fields: [id, text, timestamp, media_type, "{field}"]'), encoding="utf-8")
+    bad.write_text(raw.replace(original, f'fields: [id, text, timestamp, media_type, is_reply, "{field}"]'), encoding="utf-8")
     with pytest.raises(ThreadsConfigError):
         load_threads_config(bad, root=PROJECT_ROOT)
 
@@ -260,7 +260,7 @@ async def test_api_client_uses_bearer_and_minimal_fields(cfg):
     assert seen["auth"] == "Bearer TESTTOKEN-abcdef123456"
     assert "access_token" not in seen["params"]
     assert seen["params"]["search_type"] == "RECENT"
-    assert seen["params"]["fields"] == "id,text,timestamp,media_type"
+    assert seen["params"]["fields"] == "id,text,timestamp,media_type,is_reply"
     assert int(seen["params"]["since"]) >= 1688540400
     assert len(result.posts) == 1
 

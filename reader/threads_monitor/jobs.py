@@ -178,7 +178,8 @@ class ThreadsCollectorJob(Job):
         now = self._clock()
         day = self._repo.local_day(now)
         cov.mark_observation_started(self._repo, now)
-        await self.access.refresh_own(getattr(self._client, "own_post_ids", None), now)
+        await self.access.refresh_own(getattr(self._client, "own_post_ids", None), now,
+                                      scan=getattr(self._client, "own_posts_scan", None))
         since = self._planner.since_for(spec)
         try:
             result = await self._search(spec, since, now, day)
@@ -246,7 +247,7 @@ class ThreadsCollectorJob(Job):
             self._repo.incr(day, "", "api_nonempty", 1)
         else:
             self._repo.incr(day, "", cov.C_EMPTY, 1)
-        self.access.observe([p.id for p in result.posts], now)
+        self.access.observe([(p.id, getattr(p, "is_reply", None)) for p in result.posts], now)
         if self._alerts.current() not in (None, "ok"):
             await self._alerts.state("ok", "▶️ Threads: сбор возобновлён.")
 
