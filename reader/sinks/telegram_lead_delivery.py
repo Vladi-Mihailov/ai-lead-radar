@@ -9,6 +9,9 @@ from reader.core.models import LeadEvent
 logger = logging.getLogger(__name__)
 
 _MAX_TEXT_LENGTH = 3000
+# Визуальная метка источника в единой ленте (решение владельца 29.12):
+# обсуждения Threads приходят в те же диалоги с «⚫ Источник — Threads».
+SOURCE_LINE = "🔵 Источник — Telegram"
 
 
 @dataclass(frozen=True)
@@ -91,7 +94,7 @@ class TelegramLeadDelivery:
 
 def _format_context(event: LeadEvent) -> str:
     message = event.message
-    lines = [f"📍 **{message.chat_title}**"]
+    lines = [SOURCE_LINE, f"📍 **{message.chat_title}**"]
 
     if message.sender_username:
         lines.append(f"👤 @{message.sender_username}")
@@ -123,6 +126,7 @@ def _format(event: LeadEvent) -> str:
         body = body[:_MAX_TEXT_LENGTH] + "…"
 
     lines = [
+        SOURCE_LINE,
         f"Группа: {message.chat_title}",
         f"Автор: {author}",
         "",
