@@ -82,7 +82,8 @@
 2. Снаружи (таймер `threads-health`): то же, плюс «жив ли сам монитор» —
    самопроверка старше 15 минут означает critical. Без этого уровня падение
    монитора прошло бы молча. Своё состояние уведомлений, без повторов.
-   Отправитель — бот уведомлений (`THREADS_NOTIFY_BOT_TOKEN`). Если токена
+   Отправитель — существующий админ-бот (`INVITER_ADMIN_BOT_TOKEN`, отдельного
+   бота нет). Если токена
    нет, текст пишется только в журнал.
 
 **Токен.** Основной путь — сам монитор (`ThreadsTokenJob`) продлевает токен,
@@ -99,7 +100,8 @@
 - `THREADS_REDIRECT_URI=https://<host>/threads/oauth/callback` — точно как в
   кабинете;
 - `THREADS_CALLBACK_BASE_URL=https://<host>`;
-- `THREADS_NOTIFY_BOT_TOKEN` — бот уведомлений (уже используется монитором);
+- `INVITER_ADMIN_BOT_TOKEN` — уже есть в `.env`: им же монитор отправляет
+  отчёты и сигналы о сбоях (`notifications.transport: bot_api`);
 - `THREADS_REVIEW_ACCESS_CODE` — только на время App Review; без него поиск
   на `/threads/review` выключен.
 

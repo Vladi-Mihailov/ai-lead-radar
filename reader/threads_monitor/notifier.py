@@ -2,7 +2,8 @@
 
 - LogNotifier — только в лог (локальная разработка, transport: log);
 - BotApiNotifier — Telegram Bot API sendMessage (transport: bot_api), токен
-  бота из окружения (THREADS_NOTIFY_BOT_TOKEN). Получатель должен заранее
+  бота из окружения (notifications.bot_token_env_var — существующий админ-бот,
+  INVITER_ADMIN_BOT_TOKEN). Получатель должен заранее
   открыть диалог с этим ботом (/start), иначе Telegram вернёт 403.
 
 Отправляются только агрегаты и служебные статусы — никаких текстов

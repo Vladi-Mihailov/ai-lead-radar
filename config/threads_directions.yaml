@@ -97,7 +97,9 @@ ai:
 notifications:
   # bot_api — Telegram Bot API (токен из env), log — только в лог (локально).
   transport: log
-  bot_token_env_var: THREADS_NOTIFY_BOT_TOKEN
+  # Отдельного бота нет (решение владельца 28.12): сбои, токен и ежедневные
+  # отчёты отправляет существующий админ-бот — тот же, где раздел и карточки.
+  bot_token_env_var: INVITER_ADMIN_BOT_TOKEN
   # Белый список: уведомления уходят только этим numeric Telegram user_id
   # (и только если id указан в получателях направления).
   allowed_recipient_ids:
