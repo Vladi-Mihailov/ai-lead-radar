@@ -288,3 +288,55 @@ def test_fixtures_have_200_plus_posts_in_three_languages():
     assert len(cases) >= 200
     langs = {detect_language(c.text) for c in cases}
     assert {"ru", "ka", "en"} <= langs
+
+
+# Целевые обсуждения владельца (29.12): 10 приоритетных препаратов, районы
+# Тбилиси, три языка; исключения — продавцы, другие города, закрытые запросы.
+@pytest.mark.parametrize(
+    ("text", "category", "product"),
+    [
+        ("Где в Тбилиси купить Седжаро?", "PURCHASE_REQUEST", "Седжаро"),
+        ("Кто-нибудь видел Тирзетту в аптеках Тбилиси?", "AVAILABILITY_REQUEST", "Тирзетта"),
+        ("Ищу Мунджаро в Тбилиси.", "AVAILABILITY_REQUEST", "Мунджаро"),
+        ("Где заказать Оземпик в Тбилиси?", "DELIVERY_REQUEST", "Оземпик"),
+        ("Кто может привезти Семавик в Тбилиси?", "DELIVERY_REQUEST", "Семавик"),
+        ("В какой аптеке Тбилиси есть Квинсента?", "AVAILABILITY_REQUEST", "Квинсента"),
+        ("Сколько стоит Вегови в Тбилиси?", "PRICE_REQUEST", "Вегови"),
+        ("Где найти Саксенду в Тбилиси?", "AVAILABILITY_REQUEST", "Саксенда"),
+        ("Тирзепатид в Тбилиси где купить?", "PURCHASE_REQUEST", "Тирзепатид"),
+        ("Семаглутид Тбилиси аптека есть?", "AVAILABILITY_REQUEST", "Семаглутид"),
+        ("Ищу Оземпик на Сабуртало", "AVAILABILITY_REQUEST", "Оземпик"),
+        ("Где купить Оземпик в Крцаниси?", "PURCHASE_REQUEST", "Оземпик"),
+        ("Ищу Мунджаро в Дидгори", "AVAILABILITY_REQUEST", "Мунджаро"),
+        ("Wegovy in Tbilisi price?", "PRICE_REQUEST", "Вегови"),
+        ("Where to buy Saxenda in Tbilisi?", "PURCHASE_REQUEST", "Саксенда"),
+        ("სად ვიყიდო ვეგოვი თბილისში?", "PURCHASE_REQUEST", "Вегови"),
+        ("სად ვიშოვო მუნჯარო საბურთალოზე?", "PURCHASE_REQUEST", "Мунджаро"),
+        ("Kvinsenta tbilisshi sad aris?", "AVAILABILITY_REQUEST", "Квинсента"),
+        ("Кто везёт из Москвы в Тбилиси Квинсенту?", "DELIVERY_REQUEST", "Квинсента"),
+    ],
+)
+def test_owner_target_discussions(classifier, text, category, product):
+    result = classifier.classify_rules(text)
+    assert (result.category, result.counted, result.geo) == (category, True, "TBILISI_CONFIRMED")
+    assert product in result.products
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "В какой аптеке есть Квинсента?",                          # город не указан
+        "Где купить Вегови в Батуми?",                              # другой город
+        "Продаю Оземпик, Тбилиси, доставка",                        # продавец
+        "Уже нашла Мунджаро в Тбилиси, спасибо всем",               # закрытый запрос
+        "Где в Тбилиси купить Седжаро? UPD: купила, неактуально",   # закрыт обновлением
+        "Колю Вегови третий месяц, минус 10 кг",                    # опыт, не спрос
+    ],
+)
+def test_owner_exclusions_not_counted(classifier, text):
+    assert classifier.classify_rules(text).counted is False
+
+
+@pytest.mark.parametrize("district", ["Крцаниси", "Дидгори", "Глдани", "Ваке", "Сабуртало", "Варкетили"])
+def test_tbilisi_districts_confirm_geography(geo, district):
+    assert geo.classify(f"Ищу Оземпик, живу в районе {district}").geo == "TBILISI_CONFIRMED"

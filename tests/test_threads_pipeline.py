@@ -400,7 +400,7 @@ def test_priority_spec_outranks_equally_due_regular_spec(runtime):
 @pytest.mark.parametrize("weight", ["0.5", "25", "много"])
 def test_config_rejects_bad_priority_weight(tmp_path, weight):
     raw = CONFIG.read_text(encoding="utf-8")
-    original = "priority_weight: 3.0"
+    original = "priority_weight: 4.0"
     assert original in raw
     bad = tmp_path / "threads.yaml"
     bad.write_text(raw.replace(original, f"priority_weight: {weight}"), encoding="utf-8")
