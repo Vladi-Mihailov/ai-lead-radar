@@ -1,95 +1,263 @@
 # Threads API: приложение Meta и подключение ai-lead-radar
 
-Сверено с официальной документацией Meta 27.12.2026. Токены, секрет
-приложения и коды авторизации не вставлять в этот файл, чаты и коммиты.
+Сверено с официальной документацией Meta **28.12.2026**. Старые адреса
+`developers.facebook.com/docs/...` теперь перенаправляют на
+`/documentation/...`. Цитаты ниже — дословные.
 
-## 0. Что нужно заранее
+Токены, секрет приложения, пароли, коды авторизации и SMS-коды не
+вставлять ни в этот файл, ни в чаты, ни в коммиты.
 
-- Настоящий личный аккаунт Facebook без ограничений, с подтверждёнными
-  телефоном и e-mail; желательно включить двухфакторную аутентификацию.
-- Публичный профиль **Threads** того же человека, 18+ (с 22.03.2027 Threads
-  API работает только с публичными профилями 18+).
-- HTTPS-адрес для OAuth-redirect на своём домене: страница может отдавать
-  404 — код виден в адресной строке браузера.
-- Для App Review: адреса политики конфиденциальности, callback отзыва
-  доступа (deauthorize) и callback удаления данных.
+## Статус на 28.12.2026
 
-### Если «Meta for Developers недоступна в этом регионе»
+| Шаг | Состояние |
+|---|---|
+| Регистрация разработчика | **в процессе:** на шаге подтверждения телефона (+995) SMS не приходит. Экран регистрации открывается, то есть сообщения «недоступно в регионе» нет. |
+| Приложение «Lead Radar» | не создано |
+| `threads_basic` + `threads_keyword_search` | не подключены |
+| OAuth / токен | нет |
+| App Review / Business Verification | не отправлялись (это решение владельца) |
+| Локальная часть (без Meta) | готова: режимы источника, демо, ФармМост (см. `docs/threads/demo/`) |
 
-Официальный FAQ: «Meta's services are not available in all regions…
-including countries and regions currently subject to U.S. sanctions
-prohibitions». Списка регионов Meta не публикует. **Грузия ни в одном
-источнике Meta не названа.** Как Meta определяет регион (IP, телефон,
-страна профиля, страна оплаты) — не документировано. Проверить по порядку,
-без VPN и прокси:
+**Ближайший шаг владельца:** получить код подтверждения. Meta отправляет код
+**и на телефон, и на e-mail**: «We will send a confirmation code to the
+phone number and email address that you provide». Если код не пришёл, не
+запрашивать его многократно, а проверить e-mail (включая папку «Спам»).
+Дальше — официальная поддержка (раздел 8).
 
-1. **Центр аккаунтов → Пароль и безопасность → Где выполнен вход** — какая
-   страна у текущего сеанса. Если не Грузия, Meta относит подключение к
-   другой стране; попробовать другое настоящее грузинское подключение
-   (например, мобильный интернет другого оператора).
-2. **Центр аккаунтов → Личные данные → Контактная информация**, страна в
-   профиле и в рекламном платёжном аккаунте. Если что-то устарело —
-   исправить на действительное (пункт 3.1 Условий Facebook требует точных
-   данных).
-3. **Статус аккаунта** в Facebook — нет ли ограничений.
-4. Точная формулировка: «Try again in 24 to 48 hours» означает проверку
-   данных регистрации — подождать. Для «недоступна в этом регионе» —
-   повторить через 48 часов, затем баг-репорт
-   https://developers.facebook.com/support/bugs/.
+## 0. Честная оценка: подходит ли наш сценарий (прочитать до App Review)
 
-Не создавать другие аккаунты и не подменять регион. Если ограничение
-действительно юридическое, Коммерческие условия Meta запрещают
-пользоваться продуктами. Обойти его через аккаунт партнёра тоже нельзя:
-любая роль в приложении (Administrator, Developer, Analytics) требует,
-чтобы у этого человека был свой Meta Developer Account.
+Что Meta пишет о `threads_keyword_search` (Permissions reference):
 
-## 1. Регистрация разработчика
+> «The allowed usage for this permission is to help the user manage their
+> social media presence. It is not intended for any other purpose.»
+>
+> Allowed Usage: «Showing public content and the public content tree that a
+> business app user searches using a specific keyword» · «Giving the business
+> app user the ability to sort user's own mentioned threads» · «Giving the
+> business app user the ability to publish responses to public content that
+> the user searches for.»
+>
+> «You may also use this permission to request analytics insights to improve
+> your business app and for marketing or advertising purposes, through the
+> use of aggregated and de-identified or anonymized information (provided
+> such data cannot be re-identified).»
 
-1. https://developers.facebook.com/ → **Начать** (войти в Facebook).
-2. **Условия платформы и Правила для разработчиков принимаете вы сами.**
-3. Подтвердить телефон и e-mail кодами, которые пришлёт Meta.
-4. Выбрать род занятий (например, «Разработчик»).
+Без одобрения поиск ограничен: «If your app has not been approved for the
+`threads_keyword_search` permission, the search is performed only on posts
+owned by the authenticated user. After approval, public posts are
+searchable.»
 
-## 2. Приложение
+| Требование Meta | Что делает Lead Radar | Совпадает? |
+|---|---|---|
+| Основное назначение — помогать пользователю **управлять своим присутствием** в соцсети: показывать найденные публикации, сортировать упоминания, публиковать ответы | Считает обезличенные агрегаты публичных вопросов о препаратах в Тбилиси. Ничего не публикует, ни на что не отвечает, профилем не управляет | **Нет** |
+| Дополнительная оговорка: аналитика «aggregated and de-identified… to improve your business app and for marketing or advertising purposes» | Агрегаты обезличены: тексты, авторы и ссылки не хранятся, id — только HMAC на 30 дней. Но цель — исследование спроса для отдельного бизнеса, а не улучшение приложения или маркетинг | **Частично, спорно** |
+| Скринкаст: связать аккаунт Threads, найти по ключевому слову **публичный контент**, показать **созданную публикацию** в приложении и в Threads | Lead Radar не показывает найденные публикации и не создаёт публикаций | **Честно показать нельзя** |
+| Агрегаты остаются Platform Data (Platform Terms, def. l: «data anonymized, aggregated, or derived»). Запрещено «Selling, licensing, or purchasing Platform Data» (§3.a.iv) | Отчёты для внутреннего использования | Да, **если не продавать и не передавать** отчёты из Threads третьим лицам без договора (§3.c) |
+| Здоровье — чувствительные данные («data concerning health»). Запрещена дискриминация по «medical or genetic condition» (§3.a.i) | Нет текстов и авторов, только счётчики по препаратам | Формально да; проверяющие отнесутся строже |
 
-1. https://developers.facebook.com/apps/creation/ → **Создать приложение**.
-2. Название **Lead Radar**, контактный e-mail — рабочий.
-3. Сценарий использования: **Access the Threads API** (доступ к Threads API).
-4. Бизнес-портфолио для тестов не обязательно (App Review может попросить
-   позже).
-5. После создания: **Настройки приложения → Основное** — Threads App ID
-   (→ `THREADS_APP_ID` в `.env` сервера) и Threads App Secret
-   (→ `THREADS_APP_SECRET`, только в `.env`).
+**Вывод.** В текущем виде (только агрегаты спроса) сценарий **не
+соответствует основному допустимому использованию** `threads_keyword_search`.
+Опереться можно только на дополнительную оговорку об аналитике. Решает App
+Review, и вероятность отказа высокая. Выдавать Lead Radar за инструмент
+управления профилем нельзя: такой функции нет.
 
-## 3. Разрешения и настройки сценария Threads
+Варианты (выбирает владелец):
 
-1. **Сценарии использования → Access the Threads API → Настроить →
-   Разрешения:** `threads_basic` (обязательно) и `threads_keyword_search`.
-2. **Настройки:**
-   - **Redirect Callback URLs** — ваш HTTPS-адрес. Ровно то же значение —
-     в `THREADS_REDIRECT_URI`.
-   - **Uninstall Callback URL** — адрес deauthorize.
-   - **Delete Callback URL** — адрес удаления данных.
-3. **Роли приложения → Роли → Добавить людей → Threads Tester** — ваш
-   профиль Threads. Принять приглашение в Threads: **Настройки → Аккаунт →
-   Разрешения веб-сайтов → Приглашения**.
+- **A. Подать честно как есть** — описание в разделе 5. Это потребует
+  все настройки из раздела 4 и Business Verification. Риск — отказ или
+  несколько раундов. Технически ничего не теряем.
+- **B. Сделать реальную функцию управления присутствием.** У сервиса
+  (например, «ФармМост») есть свой профиль Threads. Оператор находит
+  вопросы по ключевым словам и **вручную** отвечает от имени профиля. Это
+  совпадает с основным назначением, но нужно отдельное разрешение на
+  ответы, отдельный Review и ответы людям. Это противоречит текущим
+  ограничениям проекта («не выполнять рассылки», «не писать людям»), а
+  ответы о лекарствах — регуляторный риск. Только отдельным решением.
+- **C. Не зависеть от Threads.** Основной источник — добровольный опрос
+  «ФармМост» и заявки (`docs/threads/demo/pharmbridge.md`). Threads
+  подключается, только если Meta одобрит.
 
-Без App Review `threads_keyword_search` ищет **только по публикациям
-авторизованного пользователя**: конвейер проверяется целиком, но публичного
-поиска нет. Для публичного поиска нужно одобрение (раздел 6).
+Рекомендация: **C сейчас; A параллельно, если владелец готов к Business
+Verification и возможному отказу.**
 
-## 4. Токен на сервере
+## 1. Регистрация разработчика (Register as a Meta Developer)
 
-В папке проекта на сервере (`.env` содержит `THREADS_APP_ID`,
-`THREADS_APP_SECRET`, `THREADS_REDIRECT_URI`):
+1. Войти в Facebook → https://developers.facebook.com/async/registration.
+2. **Platform Terms и Developer Policies принимает владелец сам** («Click
+   Next to agree to our Platform Terms and Developer Policies»).
+3. Подтвердить телефон и e-mail кодом: «We will send a confirmation code
+   to the phone number and email address that you provide».
+4. Выбрать род занятий («Select an occupation…»).
+5. Developer Policies §1: «Develop and manage your App with an authentic
+   account» — только настоящий аккаунт, без дополнительных и чужих.
+
+## 2. Приложение и пара Threads App ID / Secret
+
+1. https://developers.facebook.com/apps/creation/ → создать приложение
+   **Lead Radar**, сценарий **Access the Threads API**.
+2. **У приложения два ID и два секрета:** «When you create your app, it has
+   2 app IDs and app secrets. For Threads API implementation purposes, use
+   the Threads app ID and its corresponding app secret.» Где взять:
+   **App Dashboard → App settings → Basic → Threads App ID / Threads App
+   secret** (в сценарии — **Settings**).
+3. В `.env` сервера записать **Threads** App ID → `THREADS_APP_ID` и
+   **Threads** App secret → `THREADS_APP_SECRET`. ID приложения Facebook
+   не подходит.
+
+Как это используется в коде (`reader/threads_monitor/oauth_cli.py`, проверено):
+
+| Где | Что уходит |
+|---|---|
+| `https://threads.com/oauth/authorize` | `client_id=THREADS_APP_ID`, `redirect_uri`, `scope=threads_basic,threads_keyword_search`, `response_type=code`, `state` |
+| `POST https://graph.threads.com/oauth/access_token` | `client_id`, `client_secret=THREADS_APP_SECRET`, `code`, `grant_type=authorization_code`, `redirect_uri` |
+| `GET https://graph.threads.com/access_token` | `grant_type=th_exchange_token`, `client_secret`, короткий токен → долгоживущий (60 дней) |
+| `GET https://graph.threads.com/refresh_access_token` | `grant_type=th_refresh_token` — когда токену ≥ 24 ч |
+
+- Разрешения **минимальные**: `threads_basic` (обязательное, «Cannot be
+  removed») и `threads_keyword_search`. Лишние разрешения — «a common
+  reason for rejection».
+- Список scope на странице токенов не называет `threads_keyword_search`;
+  оно есть в таблице сценария и в справочнике разрешений. В окне
+  авторизации проверить, что показаны оба разрешения.
+- Отказ в окне авторизации (`error=access_denied`): `oauth_cli exchange`
+  пишет понятную причину, токен не создаётся.
+- `user_id` в ответе Meta — число, которое теряет точность в JSON. Наш код
+  его не использует.
+- Хост API: `graph.threads.com`. Meta допускает и `graph.threads.net`.
+
+## 3. Настройки сценария Threads
+
+1. **Use cases → Access the Threads API → Customize → Permissions:**
+   `threads_basic` и `threads_keyword_search`.
+2. **Settings:**
+   - **Client OAuth Settings — valid OAuth redirect URIs:** HTTPS-адрес,
+     ровно такой же, как `THREADS_REDIRECT_URI`. Дашборд может сам добавить
+     «/» в конце.
+   - **Deauthorize callback URL** — сюда Meta сообщает об отзыве доступа.
+   - **Data Deletion Requests URL** — запросы на удаление данных.
+   - В старом дашборде эти поля назывались «Uninstall / Delete Callback
+     URL». В текущей документации таких названий нет; как они подписаны в
+     живом дашборде, не проверено.
+3. **Add or Remove Threads Test Users** → свой профиль Threads. Приглашение
+   принимается в Threads: **Settings → Account → Website permissions**.
+
+## 4. Чего не хватает для App Review
+
+| Настройка | Требование Meta | Статус |
+|---|---|---|
+| HTTPS redirect URI на своём домене | Client OAuth Settings | ❌ домен не выбран |
+| Privacy Policy URL | «active, publicly available, easily accessible… non-geoblocked URL» (PT §4.a) | ❌ текста и страницы нет |
+| Data deletion URL / callback | «A data deletion URL with instructions or a callback» | ❌ достаточно страницы с инструкцией: у нас нет данных пользователей, кроме токена владельца |
+| Deauthorize callback URL | Settings | ❌ endpoint не сделан |
+| Иконка | 512×512–1024×1024, < 5 МБ, JPEG/GIF/PNG | ❌ |
+| Категория, business e-mail, платформы | App settings для App Review | ❌ |
+| App Purpose | «Yourself or your own business» только для пользователей с ролью; иначе «Clients» | решение владельца. Публичному поиску всё равно нужно одобрение |
+| Business Verification | «required for all apps making requests for Advanced Access» | ❌ нужен бизнес-портфель и документы владельца |
+| Data handling questions | часть App Review | ❌ |
+| Доступ для проверяющих | «If we are unable to access your app to test it, your entire submission will be rejected» | ❌ раздел бота открыт только доверенным id: нужен путь для тестовых аккаунтов Meta |
+| Успешный вызов API | «at least 1 successful API call… within 30 days of submitting» | ❌ нужен токен |
+| Скринкаст | 1080p+, английский интерфейс или субтитры, без звука | ❌ план в разделе 6 |
+| DPO | только «if you are doing business in the European Union» | вероятно, не нужно |
+
+## 5. Описание сценария для App Review (честный текст)
+
+Подставить название бизнеса. Не копировать один текст в несколько
+разрешений («Do not copy and paste»).
+
+**threads_keyword_search — Use case description (EN):**
+
+> Lead Radar is an internal analytics tool of [BUSINESS NAME], a service in
+> Tbilisi, Georgia. Our business account uses keyword search to find public
+> Threads posts in which people ask about the availability, price or delivery
+> of specific medicines in Tbilisi. Each post is classified in memory and
+> immediately discarded: we do not store, display or republish post text,
+> usernames, links or media. We store only de-identified daily counts (for
+> example, "availability questions mentioning brand X: 5") and a salted hash
+> of the post ID for de-duplication, which is deleted after 30 days. The
+> counts are visible only to our administrators in a private internal
+> dashboard. We do not reply to, message or contact Threads users, do not
+> build profiles, and do not sell or share the data. We understand that the
+> primary allowed usage of threads_keyword_search is managing a social media
+> presence; our use relies on the provision for analytics insights based on
+> aggregated and de-identified information that cannot be re-identified.
+
+**threads_basic (EN):** *Required dependency of threads_keyword_search. Used
+only to authenticate our own business account; we do not display or
+store posts.*
+
+Перевод для владельца: Lead Radar — внутренний инструмент аналитики. Наш
+бизнес-аккаунт ищет по ключевым словам публичные вопросы о наличии, цене
+и доставке препаратов в Тбилиси. Каждая публикация классифицируется в
+памяти и сразу отбрасывается. Храним только обезличенные счётчики и
+хеш id на 30 дней. Видят их только наши администраторы. Мы никому не
+пишем, профилей не строим, данные не продаём. Последнее предложение прямо
+признаёт, что основное назначение разрешения — другое.
+
+## 6. План демонстрации OAuth и поиска (скринкаст)
+
+Условия Meta: показать «the full flow of linking a Threads account… and
+show what permissions are being requested», «Enter a keyword and
+demonstrate how to search for public content», «Show the results of the
+post creation in your app and in the native Threads App».
+
+1. **Подготовка:** HTTPS redirect URI, токен получен, хотя бы один
+   успешный вызов `keyword_search` за последние 30 дней.
+2. **Linking:** `python -m reader.threads_monitor.oauth_cli auth-url` →
+   окно авторизации Threads с двумя разрешениями → **Allow** → redirect →
+   `exchange`. Секрет и токен в кадр не попадают; видно «token saved,
+   expires in 60 days».
+3. **Keyword search:** `oauth_cli probe "ozempic tbilisi"` (печатает только
+   число результатов и диапазон дат), затем экран бота «📡 Источник
+   данных». До одобрения там будет «🟡 только свои посты», после — «🟢
+   публичный поиск подтверждён».
+4. **Расхождение, которое нужно назвать прямо:** Lead Radar не показывает
+   найденный публичный контент и не создаёт публикаций. Пункты «search for
+   public content» и «post creation» честно показать нельзя. Чтобы их
+   показать, нужен экран просмотра выдачи (только на экране, без
+   сохранения) — это изменение продукта и решение владельца (вариант B).
+   До решения в скринкасте показываем, что есть, и пишем об этом в
+   описании.
+5. Записывать с английским интерфейсом Threads, 1080p, без звука, с
+   субтитрами к шагам.
+
+## 7. Изменения Meta, которые касаются нас
+
+- «Starting March 22, 2027, only public 18+ profiles will be able to use
+  the Threads API.» Профиль Threads владельца должен быть публичным, 18+.
+- Права доступа живут 90 дней. Обновление токена продлевает их, только
+  если профиль публичный.
+- Лимит поиска — 2 200 запросов за скользящие 24 часа на пользователя (по
+  всем приложениям). Пустые ответы не считаются. На «чувствительные»
+  слова API возвращает пустой массив. Поэтому пустой ответ нельзя считать
+  «спроса нет»: в отчётах это учтено.
+- Пагинация `keyword_search` не задокументирована. Ответ ровно в `limit`
+  дочитывается запросами с `until`, иначе окно помечается «обрезанным».
+
+## 8. Если регистрация не проходит (регион или телефон)
+
+- Официального списка регионов и FAQ «Meta for Developers is not available
+  in your region» 28.12 найти не удалось. Цитата о санкциях из версии этого
+  документа от 27.12 повторно не подтвердилась. Грузия не входит в страны
+  под всеобъемлющими санкциями США.
+- В Условиях платформы нет оговорок о странах. Официальные каналы:
+  Developer Support https://developers.facebook.com/support/ и сообщение
+  об ошибке https://developers.facebook.com/support/bugs/.
+- Не создавать другие аккаунты, не использовать VPN и чужие номера.
+  Сторонние «сервисы приёма SMS» запрещены: Developer Policies требуют
+  настоящий аккаунт.
+
+## 9. Токен на сервере
+
+В папке проекта на сервере. `.env` содержит `THREADS_APP_ID`,
+`THREADS_APP_SECRET`, `THREADS_REDIRECT_URI`:
 
 ```bash
 python -m reader.threads_monitor.oauth_cli auth-url
 ```
 
-1. Открыть ссылку в браузере и разрешить доступ.
-2. Браузер перейдёт на ваш адрес. Скопировать **всю** адресную строку в
-   файл, например `~/threads_code.txt` (не в чат).
+1. Открыть ссылку и разрешить доступ.
+2. Скопировать **всю** адресную строку после перехода в файл, например
+   `~/threads_code.txt` (не в чат).
 3. Выполнить:
 
 ```bash
@@ -99,59 +267,31 @@ python -m reader.threads_monitor.oauth_cli status
 ```
 
 - Код одноразовый и живёт 1 час.
-- `exchange` проверяет `state`, получает долгоживущий токен (60 дней) и
-  пишет его в `data/threads/token.json` (chmod 600; `data/threads/` — в
-  `.gitignore`).
-- Монитор сам обновляет токен, когда остаётся 10 дней (refresh разрешён,
-  если токену ≥ 24 ч), и предупреждает администратора за 7 дней.
-- Если токен отозван или истёк, сбор останавливается с уведомлением в
-  Telegram. После повторения этого шага сбор возобновится сам (замечает
-  смену файла токена); работающий сервис перезапускать не нужно — он и
-  первый токен подхватывает сам.
-- Вместо oauth_cli можно задать `THREADS_ACCESS_TOKEN` в `.env`, но только
-  вместе с `THREADS_TOKEN_EXPIRES_AT` (ISO-дата): без срока токен не
-  используется — иначе нельзя вовремя обновить.
+- `exchange` проверяет `state` и пишет долгоживущий токен в
+  `data/threads/token.json` (chmod 600, папка в `.gitignore`).
+- Монитор обновляет токен за 10 дней до истечения и предупреждает за 7.
+- Если токен отозван, сбор останавливается с уведомлением, а права
+  источника сбрасываются в «не подтверждены». Статистика рынка скрывается,
+  пока в выдаче снова не появятся чужие публикации.
 
-## 5. Проверка поиска (RECENT)
+## 10. Проверка поиска
 
 ```bash
 python -m reader.threads_monitor.oauth_cli probe "оземпик"
 python -m reader.threads_monitor.oauth_cli probe "ozempic tbilisi"
-python -m reader.threads_monitor.oauth_cli probe "ოზემპიკი"
 ```
 
-Печатается только число результатов, типы медиа, есть ли пагинация и
-диапазон дат — тексты публикаций не выводятся. До App Review результат —
-только ваши собственные публикации (часто 0), это ожидаемо. После
-одобрения записать для каждого запроса: результатов за вызов, глубину
-диапазона дат, есть ли `paging` — в раздел «Измерено» файла
-[THREADS_API_LIMITS.md](THREADS_API_LIMITS.md).
+Печатаются только число результатов, типы медиа, есть ли пагинация и
+диапазон дат. До App Review — только собственные публикации, часто 0.
+Права определяются по факту, а не по HTTP 200: в «📡 Источник данных»
+режим «🟢 публичный поиск подтверждён» появится только после чужой
+публикации в выдаче.
 
-## 6. App Review для `threads_keyword_search`
+## 11. Включение сбора (только по решению владельца)
 
-Нужно для публичного поиска. Подготовить:
-
-- **Политику конфиденциальности:** храним только обезличенные агрегаты, без
-  текстов, авторов и ссылок; как удаляются данные.
-- **Рабочие callback отзыва доступа и удаления данных.**
-- **Описание сценария.** Meta допускает «analytics insights … aggregated
-  and de-identified or anonymized». Честно: «агрегированная обезличенная
-  аналитика публичного потребительского спроса по темам; тексты, авторы и
-  ссылки не хранятся; ответов и сообщений пользователям нет».
-- **Скринкаст.** Чек-лист Meta просит показать пользовательский сценарий с
-  разрешением. Для приложения только на чтение: вход, выдача разрешения,
-  поисковый запрос, экран бота с агрегатами.
-- **Риск:** Meta может решить, что мониторинг чужих публикаций не
-  соответствует «help the user manage their social media presence». Заявку
-  могут отклонить или потребовать несколько раундов.
-
-## 7. Включение сбора (только по вашему решению)
-
-1. В `config/threads_directions.yaml`: `notifications.transport: bot_api`
-   и токен бота в `THREADS_NOTIFY_BOT_TOKEN` — или оставить `log` и
-   смотреть отчёты в админ-боте.
-2. Юнит `deploy/ai-lead-radar-threads-monitor.service` — черновик, не
-   установлен. Установить, включить и запустить — отдельным решением.
-3. Раздел «💊 Медицина | Тбилиси» в админ-боте: `admin_panel.enabled: true`
-   в `config/threads_directions.yaml` (в репозитории — false) и перезапуск
-   бота — тоже отдельным решением (бот в production).
+1. Юнит `deploy/ai-lead-radar-threads-monitor.service` — черновик, не
+   установлен.
+2. Раздел бота: `admin_panel.enabled: true` (в репозитории `false`) и
+   перезапуск production-бота — отдельным решением.
+3. Платный AI (`ai.enabled`) выключен и остаётся выключенным без
+   отдельного согласования.
