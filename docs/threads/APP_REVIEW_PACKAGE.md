@@ -38,7 +38,8 @@
    подтверждение компании (Business Verification, до 14 рабочих дней,
    нужен реальный зарегистрированный бизнес).
 5. Скринкаст (§5): я записываю по GO после шага 1. Синтетические
-   Telegram-кадры — из демо-бота ([OPERATOR_QUEUE.md](OPERATOR_QUEUE.md)).
+   Telegram-кадры — из демо-режима админ-бота, карточки «🧪 ТЕСТ»
+   ([OPERATOR_QUEUE.md](OPERATOR_QUEUE.md) §4b).
 6. **Владелец**: ответы на вопросы об обработке данных (черновики — §8) и
    нажатие «Отправить».
 
@@ -170,7 +171,7 @@
 | 3 | Ввести `Ozempic Tbilisi` → результаты (время, фрагмент, Open in Threads) | "Keyword search shows public posts. Results are displayed only and not stored." |
 | 4 | «Open in Threads» → та же публикация в приложении Threads | "A staff member opens the post in the Threads app." |
 | 5 | Ручной ответ от @pharmmosttbilisi в приложении Threads — справочный текст (пример ниже) | "The reply is written manually in the native Threads app. Lead Radar does not post via the API." |
-| 6 | Telegram: карточка «💊 Новое обсуждение №…» → «🙋 Взять в работу» → «✅ Ответ предоставлен» → копия у второго оператора «🔒» | "Our internal tool assigns the conversation to one staff member and records the outcome." |
+| 6 | Telegram (демо-режим админ-бота): карточка «💊 Медицина \| Новое обсуждение №…» → «🙋 Взять в работу» → «✅ Обработано» → копия у второго оператора «🔒» | "Our internal tool assigns the conversation to one staff member and records the outcome." |
 | 7 | «🙋 Операторы» и «📊 Спрос по источникам» — агрегаты без текстов | "Only aggregated, de-identified counts are kept." |
 | 8 | `/threads/privacy` раздел 2a | "Links are deleted within 72 hours. No private messages, no automated replies." |
 
