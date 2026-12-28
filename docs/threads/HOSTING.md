@@ -12,7 +12,7 @@
 
 | Путь | Назначение | Поле в кабинете Meta |
 |---|---|---|
-| `/` и `/threads` | landing: что это, ссылки (черновик `docs/threads/legal/index.html`) | App domain / Website |
+| `/threads` (и `/` в варианте B) | landing: что это, ссылки (черновик `docs/threads/legal/index.html`) | App domain / Website |
 | `/threads/privacy` | политика конфиденциальности (черновик, раздел 2a — режим операторов) | Privacy Policy URL |
 | `/threads/terms` | условия использования (черновик) | Terms of Service URL |
 | `/threads/oauth/callback` | redirect URI окна авторизации | Redirect Callback URLs |
@@ -53,89 +53,94 @@
 если нужно быстро и бесплатно проверить всё на публичном HTTPS до покупки
 домена.
 
-## 4. Черновики (не применены)
+## 4. Готовые файлы (в репозитории, на сервере не установлены)
 
-### 4.1 systemd-юнит `ai-lead-radar-meta-callbacks.service`
+Каталог `deploy/threads/`:
 
-```ini
-[Unit]
-Description=Lead Radar — Meta callbacks and public pages (Threads)
-After=network-online.target
+| Файл | Что делает |
+|---|---|
+| `ai-lead-radar-meta-callbacks.service` | публичные страницы и обратные вызовы Meta, `127.0.0.1:8099`, `MemoryMax=256M`; переменные — из `.env` репозитория (процесс сам читает `.env`, как остальные) |
+| `Caddyfile.threads` | вариант A — один `handle /threads*` в существующий блок rDNS-хоста; вариант B — отдельный блок своего домена |
+| `ai-lead-radar-threads-backup.{service,timer}` | ежедневно 03:40 UTC: `scripts/threads_backup.py` → `/home/leadradar/backups/threads`, 14 дней (минимум 3 последние копии), права 600 |
+| `ai-lead-radar-threads-health.{service,timer}` | каждые 10 мин снаружи монитора: `python -m reader.threads_monitor.health --external --notify` |
+| `ai-lead-radar-threads-token.{service,timer}` | ежедневно: `oauth_cli refresh --if-due` — запасное продление токена |
+| `../ai-lead-radar-threads-monitor.service` | сам монитор (сбор, очередь карточек, отчёты, самопроверка) — без изменений |
 
-[Service]
-User=leadradar
-WorkingDirectory=/home/leadradar/ai-lead-radar
-EnvironmentFile=/home/leadradar/ai-lead-radar/.env
-# путь к интерпретатору — тот же, что в действующем юните ai-lead-radar (сверить: systemctl cat ai-lead-radar)
-ExecStart=<venv>/bin/python -m reader.threads_monitor.meta_callbacks --serve --port 8099
-Restart=on-failure
-NoNewPrivileges=true
-PrivateTmp=true
+**Резервная копия.** Штатный backup API SQLite (безопасно при работающем
+мониторе), `PRAGMA integrity_check`, gzip. В копии ссылки на публикации
+обнуляются у всех карточек: в рабочей БД ссылка живёт, только пока карточка
+открыта, а копия хранится 14 дней. Токен в копию не попадает: после потери
+сервера его выдаёт повторная авторизация владельца. Восстановление — при
+остановленном мониторе: `gunzip -c <копия>.db.gz > data/threads_monitor.db`.
 
-[Install]
-WantedBy=multi-user.target
-```
+**Контроль работоспособности — два уровня.**
 
-Переменные в `.env`, без значений в отчётах:
+1. Внутри монитора (`ThreadsHealthJob`, каждые 5 мин): источник и ошибки API,
+   токен, диспетчер карточек, зависшая очередь, задержка обнаружения.
+   Сообщения получают администраторы раздела (`collector_alerts.recipients`) —
+   только при смене состояния, плюс одно сообщение о восстановлении.
+2. Снаружи (таймер `threads-health`): то же, плюс «жив ли сам монитор» —
+   самопроверка старше 15 минут означает critical. Без этого уровня падение
+   монитора прошло бы молча. Своё состояние уведомлений, без повторов.
+   Отправитель — бот уведомлений (`THREADS_NOTIFY_BOT_TOKEN`). Если токена
+   нет, текст пишется только в журнал.
 
-- `THREADS_APP_ID`, `THREADS_APP_SECRET` (подпись обратных вызовов);
+**Токен.** Основной путь — сам монитор (`ThreadsTokenJob`) продлевает токен,
+когда до истечения остаётся `api.token.refresh_when_days_left` (10) дней.
+Таймер `threads-token` — запасной путь на случай, если монитор долго не
+работал: с `--if-due` он продлевает, только когда пора. Токен в журнал не пишется,
+показываются только последние 4 символа. Если токен всё же истёк, его
+восстанавливает только владелец, повторно пройдя авторизацию. За 7 дней до
+истечения (`api.token.warn_when_days_left`) обе проверки присылают warning.
+
+Переменные в `.env` (значения в отчётах не приводятся):
+
+- `THREADS_APP_ID`, `THREADS_APP_SECRET` — подпись обратных вызовов, обмен кода;
 - `THREADS_REDIRECT_URI=https://<host>/threads/oauth/callback` — точно как в
   кабинете;
 - `THREADS_CALLBACK_BASE_URL=https://<host>`;
+- `THREADS_NOTIFY_BOT_TOKEN` — бот уведомлений (уже используется монитором);
 - `THREADS_REVIEW_ACCESS_CODE` — только на время App Review; без него поиск
   на `/threads/review` выключен.
 
-### 4.2 Caddy, вариант B (новый сайт, существующие блоки не трогаются)
-
-```caddy
-radar.pharmmost.<tld> {
-	encode gzip
-	header {
-		Strict-Transport-Security "max-age=31536000"
-		X-Content-Type-Options nosniff
-		Referrer-Policy no-referrer
-		-Server
-	}
-	@leadradar path / /threads /threads/*
-	handle @leadradar {
-		reverse_proxy 127.0.0.1:8099
-	}
-	handle {
-		respond 404
-	}
-}
-```
-
-### 4.3 Caddy, вариант A (внутри существующего блока rDNS-хоста)
-
-```caddy
-	# … существующие handle /max/… без изменений …
-	handle /threads* {
-		reverse_proxy 127.0.0.1:8099
-	}
-	handle / {
-		reverse_proxy 127.0.0.1:8099
-	}
-```
-
 ## 5. Порядок внедрения (каждый шаг — GO)
 
-1. Код ветки на сервер — после решения о публикации ветки.
-2. Юнит: `systemctl enable --now ai-lead-radar-meta-callbacks`. Проверка:
-   `curl -s 127.0.0.1:8099/threads/privacy | head` на сервере.
-3. Только для B: владелец создаёт A-запись `radar.pharmmost.<tld>` →
-   `2.31.90.121`.
-4. Caddy: добавить блок, `caddy validate`, затем `systemctl reload caddy`.
-   Reload проходит без простоя для действующих сайтов.
-5. Снаружи проверить:
-   - `/`, `/threads/privacy`, `/threads/terms`,
+1. Код ветки на сервер — после решения о публикации ветки
+   (`sudo -u leadradar -H git …`).
+2. Скопировать данные: `data/threads/token.json` (права 600, владелец
+   `leadradar`). Без него монитор работает, но сбор простаивает.
+3. Юнит страниц: скопировать `ai-lead-radar-meta-callbacks.service` в
+   `/etc/systemd/system/`, затем `systemctl daemon-reload && systemctl enable --now ai-lead-radar-meta-callbacks`.
+   Проверка на сервере: `curl -s 127.0.0.1:8099/threads/privacy | head`.
+4. Только для B: владелец создаёт A-запись `<имя>` → `2.31.90.121`.
+5. Caddy: вставить блок из `Caddyfile.threads`, затем `caddy validate --config /etc/caddy/Caddyfile`,
+   затем `systemctl reload caddy`. Reload проходит без простоя для действующих
+   сайтов и вебхуков MAX.
+6. Снаружи проверить:
+   - `/threads`, `/threads/privacy`, `/threads/terms`,
      `/threads/data-deletion-instructions` → 200;
    - POST `/threads/data-deletion` без подписи → 400;
-   - `/threads/review` → 200.
-6. Кабинет Meta: Privacy, Terms, Data deletion, Deauthorize, Redirect URI,
-   App domain. Redirect `https://localhost/...` удалить после проверки
-   нового адреса.
+   - `/threads/review` → 200;
+   - `/max/tr/webhook` отвечает как раньше.
+7. Кабинет Meta: Privacy, Terms, Data deletion, Uninstall, Redirect URI,
+   App domain, иконка (`docs/threads/assets/app_icon_1024.png`), категория.
+   Redirect `https://localhost/...` удалить после проверки нового адреса.
+8. Монитор и таймеры: `ai-lead-radar-threads-monitor.service` и три пары
+   `*.service` + `*.timer` → `/etc/systemd/system/`, затем `daemon-reload`, затем
+   `systemctl enable --now ai-lead-radar-threads-monitor ai-lead-radar-threads-{backup,health,token}.timer`.
+   Очередь карточек и раздел в админ-боте включаются отдельно
+   (`operator_queue.enabled`, `admin_panel.enabled` в
+   `config/threads_directions.yaml`) и требуют перезапуска админ-бота —
+   отдельное GO (бот рабочий, перезапуск — короткий простой).
+9. Первая проверка: `python -m reader.threads_monitor.health --external`,
+   `systemctl list-timers 'ai-lead-radar-threads-*'`,
+   `journalctl -u ai-lead-radar-threads-monitor -n 50`.
 
-Откат: убрать блок → `systemctl reload caddy`;
-`systemctl disable --now ai-lead-radar-meta-callbacks`. Действующие боты,
-монитор и вебхуки MAX не затрагиваются.
+Ресурсы: монитор и страницы — два небольших Python-процесса. Сервер уже
+оплачен, дополнительных ежемесячных расходов нет. Платным может быть только
+свой домен (вариант B).
+
+Откат: убрать блок Caddy → `systemctl reload caddy`;
+`systemctl disable --now ai-lead-radar-meta-callbacks ai-lead-radar-threads-monitor ai-lead-radar-threads-{backup,health,token}.timer`.
+Действующие боты и вебхуки MAX не затрагиваются. Раздел в админ-боте
+выключается флагом `admin_panel.enabled: false`.

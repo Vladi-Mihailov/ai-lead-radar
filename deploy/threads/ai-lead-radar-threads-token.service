@@ -1,0 +1,15 @@
+[Unit]
+Description=Lead Radar Threads: token refresh fallback (only when due)
+
+# ЧЕРНОВИК — НЕ установлен (GO владельца). Основное продление делает сам
+# монитор (ThreadsTokenJob). Этот таймер — запасной путь на случай, если
+# монитор долго не работал: продлевает, только если до истечения осталось
+# не больше api.token.refresh_when_days_left дней (по умолчанию 10).
+# Токен в журнал не пишется.
+
+[Service]
+Type=oneshot
+User=leadradar
+Group=leadradar
+WorkingDirectory=/home/leadradar/ai-lead-radar
+ExecStart=/home/leadradar/.venv/bin/python -m reader.threads_monitor.oauth_cli refresh --if-due

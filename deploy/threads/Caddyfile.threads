@@ -1,0 +1,55 @@
+# ЧЕРНОВИК — НЕ установлен. Публичные страницы и обратные вызовы Meta для
+# Lead Radar (Threads). Применять только по GO владельца
+# (docs/threads/HOSTING.md, раздел 5), затем:
+#   caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+# (reload, не restart: остальные сайты продолжают работать).
+# Процесс ai-lead-radar-meta-callbacks слушает только 127.0.0.1:8099.
+
+# ── Вариант A (бесплатно, без DNS): rDNS-хост Hetzner ─────────────────────
+# В /etc/caddy/Caddyfile блок этого хоста УЖЕ есть (вебхуки MAX). Добавить
+# в него ОДИН блок handle ниже — перед завершающим `handle { respond 404 }`.
+# Существующие handle /max/... не меняются: Caddy выбирает handle по
+# наибольшей точности пути, /max/* по-прежнему уходят своим ботам.
+#
+#	handle /threads* {
+#		request_body {
+#			max_size 64KB
+#		}
+#		header {
+#			X-Content-Type-Options nosniff
+#			Referrer-Policy no-referrer
+#		}
+#		reverse_proxy 127.0.0.1:8099
+#	}
+#
+# Адреса для кабинета Meta (вариант A):
+#   Privacy Policy URL        https://static.121.90.31.2.clients.your-server.de/threads/privacy
+#   Terms of Service URL      https://static.121.90.31.2.clients.your-server.de/threads/terms
+#   Data Deletion (callback)  https://static.121.90.31.2.clients.your-server.de/threads/data-deletion
+#   Uninstall callback        https://static.121.90.31.2.clients.your-server.de/threads/deauthorize
+#   Redirect Callback URL     https://static.121.90.31.2.clients.your-server.de/threads/oauth/callback
+#   Website / App domain      https://static.121.90.31.2.clients.your-server.de/threads
+
+# ── Вариант B: свой домен (покупка — решение владельца, A-запись → 2.31.90.121) ──
+# Новый самостоятельный блок в конце /etc/caddy/Caddyfile; существующие
+# блоки не меняются. Заменить radar.example.ge на выбранное имя.
+#
+# radar.example.ge {
+#	encode gzip
+#	request_body {
+#		max_size 64KB
+#	}
+#	header {
+#		Strict-Transport-Security "max-age=31536000"
+#		X-Content-Type-Options nosniff
+#		Referrer-Policy no-referrer
+#		-Server
+#	}
+#	@leadradar path / /threads /threads/*
+#	handle @leadradar {
+#		reverse_proxy 127.0.0.1:8099
+#	}
+#	handle {
+#		respond 404
+#	}
+# }

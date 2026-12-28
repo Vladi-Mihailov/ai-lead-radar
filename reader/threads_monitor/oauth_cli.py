@@ -259,7 +259,9 @@ def main() -> None:
     ex = sub.add_parser("exchange")
     ex.add_argument("--code-file", required=True)
     sub.add_parser("status")
-    sub.add_parser("refresh")
+    rf = sub.add_parser("refresh")
+    rf.add_argument("--if-due", action="store_true",
+                    help="только если до истечения ≤ api.token.refresh_when_days_left (запасной таймер)")
     pr = sub.add_parser("probe")
     pr.add_argument("query")
     ac = sub.add_parser("access-check", help="есть ли поиск по чужим публичным публикациям (только счётчики)")
@@ -292,6 +294,10 @@ def main() -> None:
         print("Токен не настроен" if record is None else record.describe(now))
     elif args.cmd == "refresh":
         record = store.load(now)
+        if (getattr(args, "if_due", False) and record is not None and not record.expired(now)
+                and record.days_left(now) > cfg.api.token.refresh_when_days_left):
+            print(f"Продление не требуется: {record.describe(now)}")
+            return
         if record is None or not record.can_refresh(now):
             raise SystemExit("Refresh невозможен: токена нет, он истёк или ему меньше 24 ч")
 

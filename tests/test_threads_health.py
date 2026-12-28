@@ -144,3 +144,35 @@ def test_alert_text_lists_only_problems():
               health.Check("backlog", health.WARN, "ждут 2")]
     text = health.format_alert(checks)
     assert text.startswith("⛔") and "• ⛔ молчит" in text and "• ⚠️ ждут 2" in text and "ok" not in text
+
+
+async def test_external_check_detects_dead_monitor_and_alerts_once(env):
+    """Внешний таймер: монитор не запускался / завис → critical; своё
+    состояние уведомлений, не мешает самопроверке монитора."""
+    env.healthy_source()
+    ext = {c.key: c for c in health.evaluate(env.cfg, env.repo, env.tokens, NOW, external=True)}
+    assert ext["monitor"].level == health.CRITICAL and "не запускался" in ext["monitor"].text
+    assert "monitor" not in env.checks()  # самопроверка внутри процесса — без этой строки
+
+    env.repo.set_state(health.STATE_HEALTH_AT, format_time(NOW - timedelta(minutes=4)))
+    ext = {c.key: c for c in health.evaluate(env.cfg, env.repo, env.tokens, NOW, external=True)}
+    assert ext["monitor"].level == health.OK
+
+    notifier = LogNotifier()
+    later = NOW + timedelta(minutes=40)
+    env.repo.set_state(cov.STATE_LAST_SUCCESS, format_time(later - timedelta(minutes=3)))
+    checks = health.evaluate(env.cfg, env.repo, env.tokens, later, external=True)
+    assert any(c.key == "monitor" and "44 мин" in c.text for c in checks)
+    recipients = tuple(ADMINS)
+    assert await health.notify_change(env.repo, notifier, recipients, checks, state_key=health.STATE_HEALTH_EXTERNAL)
+    assert not await health.notify_change(env.repo, notifier, recipients, checks, state_key=health.STATE_HEALTH_EXTERNAL)
+    assert sorted(r for r, _ in notifier.sent) == ADMINS and "процесс монитора не работает" in notifier.sent[0][1]
+    assert env.repo.get_state(health.STATE_HEALTH) is None  # состояние самопроверки не тронуто
+
+
+def test_cli_external_exit_code(env, tmp_path, monkeypatch, capsys):
+    """CLI без --notify ничего не отправляет; код возврата = худший уровень."""
+    monkeypatch.setattr(health, "evaluate", lambda *a, **k: [health.Check("monitor", health.CRITICAL, "x")])
+    monkeypatch.setattr("reader.threads_monitor.config.load_threads_config", lambda *a, **k: env.cfg)
+    assert health.main(["--external", "--json"]) == 2
+    assert '"monitor"' in capsys.readouterr().out

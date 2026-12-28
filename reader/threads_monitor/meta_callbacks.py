@@ -317,6 +317,8 @@ def main() -> None:  # pragma: no cover
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent.parent
     if args.serve:
+        from dotenv import load_dotenv
+        load_dotenv(root / ".env")          # THREADS_APP_SECRET и др. — как у остальных процессов
         review = review_from_env(root)
         handler = handler_from_env(root, on_revoke=_revoke_rights(root),
                                    is_review_state=review.is_review_state)

@@ -36,6 +36,8 @@ OK, INFO, WARN, CRITICAL = "ok", "info", "warn", "critical"
 _RANK = {OK: 0, INFO: 0, WARN: 1, CRITICAL: 2}
 STATE_HEALTH = "health_alerted_state"
 STATE_HEALTH_AT = "health_checked_at"
+STATE_HEALTH_EXTERNAL = "health_external_alerted_state"
+MONITOR_STALE_MINUTES = 15
 
 
 @dataclass(frozen=True)
@@ -60,9 +62,21 @@ def _queue_store(repo: ThreadsRepository):
 
 
 def evaluate(cfg: ThreadsMonitorConfig, repo: ThreadsRepository, tokens: TokenStore, now: datetime,
-             limits: HealthLimits = HealthLimits()) -> list[Check]:
+             limits: HealthLimits = HealthLimits(), *, external: bool = False) -> list[Check]:
+    """external — проверка снаружи процесса монитора (таймер systemd): ещё
+    и жив ли сам монитор (его самопроверка пишет health_checked_at)."""
     checks: list[Check] = []
     demo = cov.is_demo(repo)
+    if external:
+        raw = repo.get_state(STATE_HEALTH_AT)
+        beat = parse_time(raw) if raw else None
+        if beat is None:
+            checks.append(Check("monitor", CRITICAL, "процесс монитора не запускался (нет самопроверки)"))
+        elif now - beat > timedelta(minutes=MONITOR_STALE_MINUTES):
+            minutes = int((now - beat).total_seconds() // 60)
+            checks.append(Check("monitor", CRITICAL, f"процесс монитора не работает: самопроверка {minutes} мин назад"))
+        else:
+            checks.append(Check("monitor", OK, "процесс монитора работает"))
     # ---- источник ----
     stop = repo.get_state("collector_stop_reason")
     if stop:
@@ -139,6 +153,22 @@ def format_alert(checks: list[Check]) -> str:
     return "\n".join(lines)
 
 
+def problem_key(checks: list[Check]) -> str:
+    return ",".join(sorted(f"{c.key}:{c.level}" for c in checks if c.level in (WARN, CRITICAL))) or OK
+
+
+async def notify_change(repo: ThreadsRepository, notifier: Notifier, recipients: tuple[int, ...],
+                        checks: list[Check], *, state_key: str) -> bool:
+    """Сообщить получателям, если набор проблем изменился (и о восстановлении)."""
+    key = problem_key(checks)
+    previous = repo.get_state(state_key)
+    if previous == key or (previous is None and key == OK):
+        return False
+    repo.set_state(state_key, key)
+    await notify_all(notifier, recipients, format_alert(checks))
+    return True
+
+
 class ThreadsHealthJob(Job):
     """Раз в interval: проверки → сообщение администраторам при смене
     набора проблем (и одно сообщение о восстановлении)."""
@@ -167,13 +197,7 @@ class ThreadsHealthJob(Job):
         self._repo.set_state(STATE_HEALTH_AT, format_time(now))
         checks = evaluate(self._cfg, self._repo, self._tokens, now, self._limits)
         self.last_checks = checks
-        problems = sorted(f"{c.key}:{c.level}" for c in checks if c.level in (WARN, CRITICAL))
-        key = ",".join(problems) or OK
-        previous = self._repo.get_state(STATE_HEALTH)
-        if previous == key or (previous is None and key == OK):
-            return
-        self._repo.set_state(STATE_HEALTH, key)
-        await notify_all(self._notifier, self._recipients, format_alert(checks))
+        await notify_change(self._repo, self._notifier, self._recipients, checks, state_key=STATE_HEALTH)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,6 +205,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Состояние Threads-монитора и очереди операторов")
     parser.add_argument("--config", default="config/threads_directions.yaml")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--external", action="store_true",
+                        help="запуск снаружи монитора (таймер): проверить и сам процесс монитора")
+    parser.add_argument("--notify", action="store_true",
+                        help="при смене состояния написать администраторам (Bot API, THREADS_NOTIFY_BOT_TOKEN)")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent.parent
     cfg = load_threads_config(root / args.config, root=root)
@@ -188,7 +216,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         tokens = TokenStore(cfg.resolve(cfg.api.token.file), env_var=cfg.api.token.env_var,
                             expires_env_var=cfg.api.token.expires_at_env_var)
-        checks = evaluate(cfg, repo, tokens, datetime.now(timezone.utc))
+        checks = evaluate(cfg, repo, tokens, datetime.now(timezone.utc), external=args.external)
+        if args.notify:
+            import asyncio
+            asyncio.run(_notify(cfg, repo, checks))
     finally:
         repo.close()
     level = overall(checks)
@@ -199,6 +230,21 @@ def main(argv: list[str] | None = None) -> int:
         for c in checks:
             print(f"[{c.level}] {c.key}: {c.text}")
     return _RANK[level]
+
+
+async def _notify(cfg: ThreadsMonitorConfig, repo: ThreadsRepository, checks: list[Check]) -> None:
+    import os
+
+    import httpx
+    from dotenv import load_dotenv
+
+    from reader.threads_monitor.notifier import BotApiNotifier, LogNotifier
+    load_dotenv(cfg.root / ".env")
+    recipients = tuple(sorted({r for d in cfg.enabled_directions() for r in d.alert_recipients}))
+    token = os.getenv(cfg.notifications.bot_token_env_var)
+    async with httpx.AsyncClient(timeout=20) as http:
+        notifier = (BotApiNotifier(http, token, cfg.notifications.allowed_recipient_ids) if token else LogNotifier())
+        await notify_change(repo, notifier, recipients, checks, state_key=STATE_HEALTH_EXTERNAL)
 
 
 if __name__ == "__main__":
