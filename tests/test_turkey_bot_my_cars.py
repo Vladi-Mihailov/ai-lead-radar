@@ -361,7 +361,10 @@ async def test_history_shows_past_checks_after_manual_check():
     await controller.handle_car_action("check", car_id, chat_id=_CHAT_ID, telegram_user_id=_USER_ID)
     reply = await controller.handle_car_action("history", car_id, chat_id=_CHAT_ID, telegram_user_id=_USER_ID)
 
-    assert "500" in reply.text
+    # _make_result даёт по 500 ₺ каждому источнику; история считает итог как
+    # экран результата: штрафы + KGM (тоннель и дороги), выключенная прямая
+    # проверка Avrasya в итог не входит -> 1 000 ₺.
+    assert "🔴 1 000 ₺" in reply.text
 
 
 # ==== manager/trusted-operator "🚗 Мои автомобили" (см. задачу "Реализуем

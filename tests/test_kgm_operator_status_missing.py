@@ -35,7 +35,7 @@ from reader.turkey_bot.kgm.parser import parse_submit_response  # noqa: E402
 from reader.turkey_bot.kgm.provider import KgmProvider  # noqa: E402
 from reader.turkey_bot.monitoring.monitoring_service import TurkeyMonitoringService  # noqa: E402
 from reader.turkey_bot.monitoring.subscription_repository import TurkeyMonitoringSubscriptionRepository  # noqa: E402
-from reader.turkey_bot.texts import format_unified_check_result  # noqa: E402
+from reader.turkey_bot.texts import format_unified_check_details, format_unified_check_result  # noqa: E402
 from reader.turkey_bot.unified.check_service import _kgm_outcome_to_result  # noqa: E402
 from reader.turkey_bot.unified.models import (  # noqa: E402
     OverallStatus,
@@ -370,10 +370,12 @@ def test_name_only_page_becomes_kgm_error_with_partial_type_and_parsed_sums():
 
 
 def test_text_names_the_unchecked_otoyol_section_and_never_says_no_debt():
-    text = format_unified_check_result(_unified(_kgm_from_page(_otoyol_name_only(_LIVE_NO_DEBT_HTML))))
+    run = _unified(_kgm_from_page(_otoyol_name_only(_LIVE_NO_DEBT_HTML)))
+    text = format_unified_check_result(run)
 
-    assert "не проверено: Otoyol (Gebze-Orhangazi-İzmir)" in text
-    assert "🛣 KGM (Платные дороги, включая тунели) — задолженностей нет" not in text
+    assert "🛣 Платные дороги и мосты — ⚠️ проверены не все дороги" in text.split("\n")
+    assert "🛣 Платные дороги и мосты — 0 ₺" not in text
+    assert "Не ответили: Otoyol (Gebze-Orhangazi-İzmir)." in format_unified_check_details(run)
 
 
 class _ScriptedCheckService:

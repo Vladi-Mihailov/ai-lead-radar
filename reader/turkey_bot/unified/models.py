@@ -49,6 +49,12 @@ class DebtItem:
     reference: str | None
     amount: Decimal
     description: str | None
+    # Ключ оператора KGM (kgm/models.py::OPERATOR_DISPLAY_NAMES: "kgm",
+    # "avrasya", "otoyol", ...) — только у строк KGM и только с 28.12.2026
+    # (у сохранённых раньше строк его нет: None, см. unified/categories.py).
+    # Нужен лишь для отображения — тоннель отдельно от дорог; сравнение
+    # результатов (change_detector.py) его не использует.
+    operator: str | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,15 @@ class UnifiedCheckResult:
         return next((p for p in self.providers if p.provider == provider), None)
 
 
+SWITCHED_OFF_ERROR_TYPE = "disabled"
+
+
+def is_switched_off(result: ProviderCheckResult) -> bool:
+    """Источник выключен выключателем и в этой проверке не запрашивался
+    (см. check_service.py::_check_avrasya, avrasya/switch.py)."""
+    return result.status == ProviderStatus.ERROR and result.error_type == SWITCHED_OFF_ERROR_TYPE
+
+
 def derive_overall_status(providers: tuple[ProviderCheckResult, ...]) -> OverallStatus:
     """Правило (см. задачу):
       - все ERROR -> ERROR;
@@ -132,9 +147,16 @@ def derive_overall_status(providers: tuple[ProviderCheckResult, ...]) -> Overall
     run с ним — PARTIAL, а не HAS_DEBT/NO_DEBT. Run, где ВСЕ провайдеры
     ERROR, остаётся ERROR, даже если один из них частичный: выборки
     "overall_status != 'error'" не должны принимать run без единого
-    полного ответа за достоверный."""
-    statuses = [p.status for p in providers]
-    if all(s == ProviderStatus.ERROR for s in statuses):
+    полного ответа за достоверный.
+
+    Источник, выключенный выключателем (error_type "disabled", сейчас прямая
+    проверка Avrasya, см. avrasya/switch.py), в правило не входит: его не
+    запрашивали, это не сбой. Долг тоннеля при этом проверяется разделом
+    Avrasya внутри KGM (см. unified/categories.py), поэтому одна лишь
+    выключенная прямая проверка не делает run частичным. Run, в котором
+    кроме выключенных источников ничего нет, — ERROR."""
+    statuses = [p.status for p in providers if not is_switched_off(p)]
+    if not statuses or all(s == ProviderStatus.ERROR for s in statuses):
         return OverallStatus.ERROR
     if any(s == ProviderStatus.ERROR for s in statuses):
         return OverallStatus.PARTIAL

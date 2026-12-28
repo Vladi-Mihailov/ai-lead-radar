@@ -739,7 +739,7 @@ class TurkeyMonitoringService:
             logger.info("Turkey monitoring: без изменений (plate=%s)", plate)
             return
         for change in changes:
-            text = format_change_notification(plate, change)
+            text = format_change_notification(plate, change, current=result.provider_result(change.provider))
             await self._notifier.send(telegram_chat_id=telegram_chat_id, text=text)
 
     async def _notify_linked_clients(

@@ -25,13 +25,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from reader.max_bot.turkey.repository import MaxTrCar, MaxTrMonitoring, MaxTurkeyRepository
+from reader.turkey_bot import texts as tr_texts
 from reader.turkey_bot.monitoring.scheduler_job import next_monitoring_slot
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService
 from reader.turkey_bot.unified.models import (
-    OverallStatus,
     ProviderCheckResult,
     ProviderStatus,
     UnifiedCheckResult,
+    is_switched_off,
     unchecked_sections,
 )
 from reader.turkey_bot.unified.run_repository import ProviderResultAt, TurkeyCheckRunRepository
@@ -43,7 +44,9 @@ INITIATOR_MANUAL = "max_manual"
 PROVIDERS = ("gib", "avrasya", "kgm")
 # Ручная проверка — без GİB (как у Telegram-бота с суточной очередью GİB).
 MANUAL_PROVIDERS = ("avrasya", "kgm")
-LAST_KNOWN_PROVIDERS = ("avrasya", "kgm")
+# Только KGM: выключенная прямая проверка Avrasya клиенту не показывается
+# (тоннель — раздел KGM), её давний результат — тоже.
+LAST_KNOWN_PROVIDERS = ("kgm",)
 # Тот же лимит попыток на провайдера, что у ручной проверки Telegram-бота
 # (reader/turkey_bot/conversation.py::_MANUAL_MAX_ATTEMPTS).
 _MANUAL_MAX_ATTEMPTS = 35
@@ -204,10 +207,9 @@ class MaxTurkeyService:
         last_known = self._last_known_for_failed(car, result)
         monitoring_on = self.monitoring_active(car.max_user_id, car.plate)
         self._mark_seen_by_owner(car, result, saved_gib, last_known)
-        has_debt = (
-            result.overall_status == OverallStatus.HAS_DEBT
-            or (saved_gib is not None and saved_gib.result.status == ProviderStatus.HAS_DEBT)
-            or any(known.result.status == ProviderStatus.HAS_DEBT for known in last_known.values())
+        # Как у Telegram-бота: по тому, что на экране (выключенный Avrasya не в счёт).
+        has_debt = tr_texts.unified_result_has_debt(
+            result, gib_not_requested=True, saved_gib=saved_gib, last_known=last_known,
         )
         return ManualCheckView(
             result=result, saved_gib=saved_gib, last_known=last_known,
@@ -223,7 +225,10 @@ class MaxTurkeyService:
         last_known: dict[str, ProviderResultAt] = {}
         for provider in LAST_KNOWN_PROVIDERS:
             current = result.provider_result(provider)
-            if current is None or current.status != ProviderStatus.ERROR or unchecked_sections(current):
+            if (
+                current is None or current.status != ProviderStatus.ERROR or unchecked_sections(current)
+                or is_switched_off(current)
+            ):
                 continue
             saved = self.saved_result(car.max_user_id, car.plate, provider)
             if saved is not None:

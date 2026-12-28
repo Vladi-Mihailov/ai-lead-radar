@@ -57,7 +57,12 @@ from reader.turkey_bot.monitoring.subscription_repository import (
 )
 from reader.turkey_bot.statistics_service import TurkeyStatisticsService
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService
-from reader.turkey_bot.unified.models import OverallStatus, ProviderStatus, UnifiedCheckResult, unchecked_sections
+from reader.turkey_bot.unified.models import (
+    ProviderStatus,
+    UnifiedCheckResult,
+    is_switched_off,
+    unchecked_sections,
+)
 from reader.turkey_bot.unified.run_repository import ProviderResultAt, TurkeyCheckRunRepository
 from reader.turkey_bot.user_cars_repository import TurkeyUserCarsRepository
 from reader.turkey_bot.validation import (
@@ -125,8 +130,10 @@ _MANUAL_MAX_ATTEMPTS = 35
 # последнему сохранённому результату.
 _PROVIDERS_WITHOUT_GIB = ("avrasya", "kgm")
 # Провайдеры, у которых при ошибке ручной проверки показывается их последний
-# успешный результат с датой (см. _last_known_for_failed).
-_LAST_KNOWN_PROVIDERS = ("avrasya", "kgm")
+# успешный результат с датой (см. _last_known_for_failed). Только KGM: тоннель
+# — его раздел (reader/turkey_bot/unified/categories.py), прямая проверка
+# Avrasya на экране результата не показывается (задача 28.12.2026).
+_LAST_KNOWN_PROVIDERS = ("kgm",)
 
 # manager/trusted-operator "🚗 Мои автомобили" (см. задачу "Реализуем
 # manager/trusted 'Мои автомобили' для Turkey bot", референс — Georgian
@@ -167,6 +174,18 @@ class ClientDataScreen(NamedTuple):
     has_contact: bool
     invite_pending: bool
     link_active: bool
+
+
+@dataclass(frozen=True)
+class ResultScreen:
+    """Кнопки под результатом проверки (keyboards.py::result_screen_keyboard):
+    run_id — та самая сохранённая проверка, которую видит пользователь
+    («📋 Подробнее» и «⬅️ Назад» открывают её же, а не более новую);
+    details — показан экран «📋 Подробнее»; has_debt — порядок кнопок."""
+    car_id: int
+    run_id: int
+    has_debt: bool
+    details: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,6 +240,10 @@ class BotReply:
     check_now_confirmation_car_id: int | None = None
     offer_monitoring_car_id: int | None = None
     cta_buttons: tuple[tuple[str, str], ...] | None = None
+    # Экран результата проверки (задача 28.12.2026): кнопки «🔄 Проверить
+    # повторно», «📋 Подробнее» / «⬅️ Назад» к результату — см.
+    # keyboards.py::result_screen_keyboard.
+    result_screen: "ResultScreen | None" = None
     help_keyboard: str | None = None
     show_georgian_bot_link: bool = False
 
@@ -855,7 +878,7 @@ class ConversationController:
                 car.car_number, max_attempts=_MANUAL_MAX_ATTEMPTS, mode="manual",
             )
 
-        self._runs.save(
+        run_id = self._runs.save(
             result, telegram_user_id=telegram_user_id, telegram_chat_id=chat_id,
             initiator=_INITIATOR_MANUAL,
         )
@@ -863,29 +886,61 @@ class ConversationController:
             telegram_user_id=telegram_user_id, car_number=car.car_number,
             overall_status=result.overall_status.value, total_amount=result.total_amount,
         )
+        return self._result_reply(car, result, run_id, telegram_user_id=telegram_user_id, mark_shown=True)
 
+    async def handle_result_action(
+        self, action: str, car_id: int, run_id: int, *, chat_id: int, telegram_user_id: int,
+    ) -> BotReply | None:
+        """«📋 Подробнее» (action "details") и «⬅️ Назад» с подробностей
+        (action "result") — та же сохранённая проверка run_id, без нового
+        запроса к сайтам. Владение автомобилем и право видеть проверку
+        перепроверяются на каждый вызов: car_id и run_id из callback_data
+        сами по себе ничего не доказывают (чужая или удалённая — None)."""
+        car = self._garage.get_owned_car(car_id, telegram_user_id=telegram_user_id)
+        if car is None:
+            return None
+        owners = self._visible_owner_ids(car.car_number, telegram_user_id=telegram_user_id)
+        result = self._runs.get_run_for_users(run_id, plate=car.car_number, telegram_user_ids=owners)
+        if result is None:
+            return None
+        return self._result_reply(
+            car, result, run_id, telegram_user_id=telegram_user_id, details=action == "details", mark_shown=False,
+        )
+
+    def _result_reply(
+        self, car: TurkeyUserCar, result: UnifiedCheckResult, run_id: int, *, telegram_user_id: int,
+        details: bool = False, mark_shown: bool,
+    ) -> BotReply:
+        """Экран результата или «📋 Подробнее» одной проверки. Сохранённые
+        штрафы (GİB только плановой очередью) и прошлый результат не
+        ответившего KGM — те же выборки, что и раньше; mark_shown — отметить
+        их показанными (только первый показ, сразу после проверки). Всё —
+        не позже этой проверки: повторный показ её экрана не подставляет
+        более новые данные."""
         saved_gib = None
         if self._gib_scheduled_only:
-            saved = self._saved_provider_result(car.car_number, "gib", telegram_user_id=telegram_user_id)
+            saved = self._saved_provider_result(
+                car.car_number, "gib", telegram_user_id=telegram_user_id, before=result.finished_at,
+            )
             if saved is not None:
                 result_id, saved_gib = saved
-                self._mark_shown(car.car_number, "gib", result_id, telegram_user_id=telegram_user_id)
-        last_known = self._last_known_for_failed(car, result, telegram_user_id=telegram_user_id)
+                if mark_shown:
+                    self._mark_shown(car.car_number, "gib", result_id, telegram_user_id=telegram_user_id)
+        last_known = self._last_known_for_failed(car, result, telegram_user_id=telegram_user_id, mark_shown=mark_shown)
         gib_state, offer_monitoring = self._gib_state_and_offer(car, telegram_user_id=telegram_user_id)
-        has_debt = (
-            result.overall_status == OverallStatus.HAS_DEBT
-            or (saved_gib is not None and saved_gib.result.status == ProviderStatus.HAS_DEBT)
-            or any(known.result.status == ProviderStatus.HAS_DEBT for known in last_known.values())
+        has_debt = texts.unified_result_has_debt(
+            result, gib_not_requested=self._gib_scheduled_only, saved_gib=saved_gib, last_known=last_known,
         )
-        cta = self._debt_cta_buttons() if has_debt else None
+        render = texts.format_unified_check_details if details else texts.format_unified_check_result
         return BotReply(
-            text=texts.format_unified_check_result(
+            text=render(
                 result, gib_not_requested=self._gib_scheduled_only, saved_gib=saved_gib,
                 gib_state=gib_state, next_pass=next_monitoring_slot(datetime.now(timezone.utc)),
                 last_known=last_known,
             ),
-            cta_buttons=cta, show_main_menu=True, back_to_car_id=car.id,
-            offer_monitoring_car_id=car.id if offer_monitoring else None,
+            cta_buttons=self._debt_cta_buttons() if has_debt else None, show_main_menu=True, back_to_car_id=car.id,
+            offer_monitoring_car_id=car.id if offer_monitoring and not details else None,
+            result_screen=ResultScreen(car_id=car.id, run_id=run_id, has_debt=has_debt, details=details),
         )
 
     def _mark_shown(self, plate: str, provider: str, result_id: int, *, telegram_user_id: int) -> None:
@@ -902,7 +957,7 @@ class ConversationController:
             logger.exception("Turkey manual check: не удалось отметить показанный результат %s", provider)
 
     def _last_known_for_failed(
-        self, car: TurkeyUserCar, result: UnifiedCheckResult, *, telegram_user_id: int,
+        self, car: TurkeyUserCar, result: UnifiedCheckResult, *, telegram_user_id: int, mark_shown: bool = True,
     ) -> dict[str, ProviderResultAt]:
         """Avrasya/KGM, которые в ЭТОЙ проверке не ответили (ERROR; частичный
         ответ KGM не в счёт — он показывает свои проверенные секции): их
@@ -913,13 +968,19 @@ class ConversationController:
         last_known: dict[str, ProviderResultAt] = {}
         for provider in _LAST_KNOWN_PROVIDERS:
             current = result.provider_result(provider)
-            if current is None or current.status != ProviderStatus.ERROR or unchecked_sections(current):
+            if (
+                current is None or current.status != ProviderStatus.ERROR or unchecked_sections(current)
+                or is_switched_off(current)
+            ):
                 continue
-            saved = self._saved_provider_result(car.car_number, provider, telegram_user_id=telegram_user_id)
+            saved = self._saved_provider_result(
+                car.car_number, provider, telegram_user_id=telegram_user_id, before=result.finished_at,
+            )
             if saved is None:
                 continue
             result_id, last_known[provider] = saved
-            self._mark_shown(car.car_number, provider, result_id, telegram_user_id=telegram_user_id)
+            if mark_shown:
+                self._mark_shown(car.car_number, provider, result_id, telegram_user_id=telegram_user_id)
         return last_known
 
     def _gib_state_and_offer(self, car: TurkeyUserCar, *, telegram_user_id: int) -> tuple[str, bool]:
@@ -972,13 +1033,15 @@ class ConversationController:
         return tuple(owners)
 
     def _saved_provider_result(
-        self, plate: str, provider: str, *, telegram_user_id: int,
+        self, plate: str, provider: str, *, telegram_user_id: int, before: datetime | None = None,
     ) -> tuple[int, ProviderResultAt] | None:
         """(id, результат) последнего сохранённого УСПЕШНОГО ответа провайдера
         по номеру среди проверок, которые пользователь вправе видеть (см.
-        _visible_owner_ids) — только чтение, без запроса к провайдеру."""
+        _visible_owner_ids) — только чтение, без запроса к провайдеру;
+        before — не позже этого момента."""
         return self._runs.latest_successful_provider_result(
             plate, provider, telegram_user_ids=self._visible_owner_ids(plate, telegram_user_id=telegram_user_id),
+            before=before,
         )
 
     def _enable_monitoring(
@@ -1984,7 +2047,10 @@ class ConversationController:
         # не ставит: это не уведомления владельца.
         last_known = {}
         for provider_result in unified_result.providers if unified_result is not None else ():
-            if provider_result.status != ProviderStatus.ERROR or unchecked_sections(provider_result):
+            if (
+                provider_result.status != ProviderStatus.ERROR or unchecked_sections(provider_result)
+                or is_switched_off(provider_result)
+            ):
                 continue
             known = self._runs.latest_successful_provider_result(
                 hit.car_number, provider_result.provider, telegram_user_ids=None,
