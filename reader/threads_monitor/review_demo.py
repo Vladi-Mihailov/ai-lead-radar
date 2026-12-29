@@ -366,9 +366,11 @@ class ReviewDemo:
             "<h2>Step 3 — how results are used</h2>",
             "<ul><li>Daily de-identified counts by medicine and request type (availability, price, delivery, "
             "purchase) for Tbilisi; no texts, usernames or post links are stored.</li>"
-            "<li>Optional operator mode: a link to a matching public post is kept for at most 72 hours so that a "
-            "staff member can open it and reply manually from our brand account; the link is deleted when the "
-            "task is closed.</li>"
+            "<li>Optional operator mode: a link to a matching public post is delivered as a task to one staff "
+            "member in our private Telegram tool and kept for at most 72 hours, so that the staff member can open "
+            "the post and reply manually from our brand account; the link is deleted when the task is closed. "
+            "Task messages in Telegram contain no post text or medicine name; the post link (a Threads address, "
+            "which includes the author's public username) is shown only to the staff member who takes the task.</li>"
             "<li>No automated posting, replying, liking, following or messaging.</li></ul>",
             "<p class=\"muted\"><a href=\"/threads/privacy\">Privacy policy</a> · "
             "<a href=\"/threads/terms\">Terms</a> · "

@@ -165,6 +165,32 @@ def test_legal_pages_with_details_render_escaped_values(tmp_path):
         assert "are being finalised" not in body and "Address:" not in body and "{{" not in body, name
     assert "operated by <b>IP Test</b>." in no_address.legal_page("privacy").body
     assert "operated by <b>IP Test</b>. It is used only by" in no_address.legal_page("terms").body.replace("\n", " ")
+    # Название на точку («IP Mihailov V.M.») не даёт двойной точки в конце предложения.
+    dotted = _legal_handler(tmp_path, mc.LegalDetails(operator="IP Test V.M.", email="team@example.org"))
+    for name in _PAGES:
+        assert ".</b>." not in dotted.legal_page(name).body, name
+    assert "operated by <b>IP Test V.M.</b> It is used only by" in dotted.legal_page("terms").body.replace("\n", " ")
+    assert "Operator: IP Test V.M.</li>" in dotted.legal_page("privacy").body
+
+
+def test_legal_pages_describe_telegram_delivery_and_service_providers(tmp_path):
+    """Фактическая механика: задачи операторам идут через Telegram (без текстов,
+    имён и препаратов), сервер у Hetzner — это обязано быть на страницах."""
+    handler = _legal_handler(tmp_path)
+    privacy = handler.legal_page("privacy").body.replace("\n", " ")
+    for phrase in ("private internal tool in <b>Telegram</b>", "shown only to the one staff member who takes the task",
+                   "Task messages contain no post texts or medicine names",
+                   "like every Threads link, contains the author's public username",
+                   "The author ID is used only to recognise our own posts", "<b>Hetzner Online GmbH</b>",
+                   "<b>Telegram</b> transmits our internal staff notifications"):
+        assert phrase in privacy, phrase
+    assert "private Telegram tool" in handler.legal_page("home").body.replace("\n", " ")
+    assert "private Telegram tool" in handler.legal_page("terms").body.replace("\n", " ")
+    # ссылка на пост (в ней username) хранится в режиме оператора — страницы не должны это отрицать
+    deletion = handler.legal_page("data-deletion-instructions").body.replace("\n", " ")
+    assert "usernames, profiles or links" not in deletion
+    assert "kept only while a staff task is open, for at most 72 hours" in deletion
+    assert "kept only while a staff task is open" in handler.legal_page("home").body.replace("\n", " ")
 
 
 def test_static_routes_are_side_effect_free_and_skip_oauth(tmp_path):
