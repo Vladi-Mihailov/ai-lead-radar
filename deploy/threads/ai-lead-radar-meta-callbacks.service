@@ -3,12 +3,14 @@ Description=Lead Radar Threads: public pages and Meta callbacks (127.0.0.1:8099)
 After=network-online.target
 Wants=network-online.target
 
-# ЧЕРНОВИК — НЕ установлен. Установка — только по GO владельца
-# (docs/threads/HOSTING.md, раздел 5). Слушает только 127.0.0.1, наружу —
-# через Caddy (deploy/threads/Caddyfile.threads). Не трогает другие сервисы.
+# Установлен на DE 29.12 (GO владельца, docs/threads/HOSTING.md, раздел 5).
+# Слушает только 127.0.0.1, наружу — через Caddy
+# (deploy/threads/Caddyfile.threads). Не трогает другие сервисы.
 # Переменные THREADS_APP_ID, THREADS_APP_SECRET, THREADS_REDIRECT_URI,
-# THREADS_CALLBACK_BASE_URL (и на время App Review THREADS_REVIEW_ACCESS_CODE)
-# читаются из .env репозитория.
+# THREADS_CALLBACK_BASE_URL, реквизиты THREADS_LEGAL_* (и на время App Review
+# THREADS_REVIEW_ACCESS_CODE) — в /etc/ai-lead-radar/threads-meta.env
+# (root, 600; общий .env репозитория не меняется). .env процесс тоже читает,
+# но значения из EnvironmentFile важнее.
 
 [Service]
 Type=simple
@@ -16,6 +18,7 @@ User=leadradar
 Group=leadradar
 WorkingDirectory=/home/leadradar/ai-lead-radar
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/ai-lead-radar/threads-meta.env
 ExecStart=/home/leadradar/.venv/bin/python -m reader.threads_monitor.meta_callbacks --serve --port 8099
 Restart=on-failure
 RestartSec=10

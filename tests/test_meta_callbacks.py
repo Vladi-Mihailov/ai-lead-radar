@@ -119,6 +119,57 @@ def test_legal_pages_served_with_base_url(tmp_path):
         assert handler.legal_page(bad).status == 404
 
 
+_PAGES = ("home", "privacy", "terms", "data-deletion-instructions")
+
+
+def _legal_handler(tmp_path, details=None):
+    return mc.MetaCallbackHandler(
+        app_secrets=[SECRET], token_file=tmp_path / "token.json", deletion_log=tmp_path / "d.jsonl",
+        status_base_url="https://example.invalid", legal=details,
+    )
+
+
+def test_legal_pages_without_details_show_no_placeholders_and_no_invented_data(tmp_path):
+    handler = _legal_handler(tmp_path)
+    for name in _PAGES:
+        body = handler.legal_page(name).body
+        assert "[" not in body and "{{" not in body and "<!--" not in body, name
+        assert "DRAFT" not in body and "e.g." not in body, name
+        assert "@" not in body and "mailto" not in body, name        # нет вымышленной почты
+    for name in ("home", "privacy", "terms"):
+        assert "are being finalised" in handler.legal_page(name).body, name
+    privacy = handler.legal_page("privacy").body
+    assert "Last updated: 29 December 2026" in privacy and "Germany (EU)" in privacy
+    assert "operated by" not in privacy and "Option 3" not in handler.legal_page("data-deletion-instructions").body
+
+
+def test_legal_pages_with_details_render_escaped_values(tmp_path):
+    details = mc.LegalDetails(operator="IP <b>Test</b>", address="Street 1, Tbilisi", email="team@example.org")
+    handler = _legal_handler(tmp_path, details)
+    privacy = handler.legal_page("privacy").body
+    assert "operated by <b>IP &lt;b&gt;Test&lt;/b&gt;</b>, Street 1, Tbilisi." in privacy
+    assert "Operator: IP &lt;b&gt;Test&lt;/b&gt;" in privacy and "E-mail: team@example.org" in privacy
+    assert "or by e-mail to <b>team@example.org</b>" in privacy
+    for name in _PAGES:
+        body = handler.legal_page(name).body
+        assert "are being finalised" not in body and "{{" not in body and "<!--" not in body, name
+    assert "Option 3" in handler.legal_page("data-deletion-instructions").body
+    assert "Contact: <b>team@example.org</b>" in handler.legal_page("home").body
+    partial = _legal_handler(tmp_path, mc.LegalDetails(email="team@example.org")).legal_page("terms").body
+    assert "are being finalised" in partial and "Questions: <b>team@example.org</b>" in partial
+
+
+def test_legal_details_only_from_environment(monkeypatch):
+    for name in ("OPERATOR", "ADDRESS", "EMAIL"):
+        monkeypatch.delenv(f"THREADS_LEGAL_{name}", raising=False)
+    assert mc.LegalDetails.from_env() == mc.LegalDetails() and not mc.LegalDetails().complete
+    monkeypatch.setenv("THREADS_LEGAL_OPERATOR", "  Op  ")
+    monkeypatch.setenv("THREADS_LEGAL_ADDRESS", "Addr")
+    monkeypatch.setenv("THREADS_LEGAL_EMAIL", "a@example.org")
+    assert mc.LegalDetails.from_env() == mc.LegalDetails("Op", "Addr", "a@example.org")
+    assert mc.LegalDetails.from_env().complete
+
+
 def test_oauth_callback_requires_matching_state(tmp_path):
     handler, token = _handler(tmp_path)
     state_file = token.parent / "oauth_state"

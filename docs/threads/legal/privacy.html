@@ -12,14 +12,15 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.4
 </style>
 </head>
 <body>
-<!-- DRAFT: replace every [BRACKETED] value and have it reviewed by a lawyer before publishing. -->
 <h1>Lead Radar — Privacy Policy</h1>
-<p>Last updated: [DATE]</p>
+<p>Last updated: 29 December 2026</p>
 
-<p>Lead Radar is an internal analytics tool operated by <b>[OPERATOR LEGAL NAME]</b>, [ADDRESS, COUNTRY]
-(“we”, “us”). It uses the Threads API provided by Meta Platforms, Inc. This policy explains what data
-Lead Radar processes, how and why, how long it is kept and how you can request its deletion.
-Contact: <b>[CONTACT E-MAIL]</b>.</p>
+<p>Lead Radar is an internal analytics tool of the team behind the Threads account <b>ФармМост | Тбилиси</b>
+(“we”, “us”)<!--if operator-->, operated by <b>{{operator}}</b><!--end--><!--if address-->, {{address}}<!--end-->.
+It uses the Threads API provided by Meta Platforms, Inc. This policy explains what data
+Lead Radar processes, how and why, how long it is kept and how you can request its deletion.<!--if email-->
+Contact: <b>{{email}}</b>.<!--end--></p>
+<!--unless details--><p class="note">The operator's legal name, address and contact e-mail are being finalised and will be added to this page.</p><!--end-->
 
 <h2>1. What Lead Radar does</h2>
 <p>Lead Radar connects only our own Threads business account. Using the Threads keyword search, it looks
@@ -79,7 +80,7 @@ data about people.</li>
 
 <h2>5. Who can access the data</h2>
 <p>Only our authorised administrators, through a private dashboard restricted to a list of approved accounts.
-Our servers are located in [COUNTRY OF HOSTING, e.g. Germany (EU)]. Secrets are stored in files readable only by
+Our servers are located in Germany (EU). Secrets are stored in files readable only by
 the service account.</p>
 
 <h2>6. How to revoke access and request deletion</h2>
@@ -87,7 +88,7 @@ the service account.</p>
 <li><b>Revoke access:</b> in Threads, open Settings → Account → Website permissions and remove “Lead Radar”.
 Meta then notifies us and we delete the access token.</li>
 <li><b>Deletion request:</b> you can request deletion through Meta (we receive a signed data-deletion request and
-return a confirmation code and a status page) or by e-mail to [CONTACT E-MAIL]. See the
+return a confirmation code and a status page)<!--if email--> or by e-mail to <b>{{email}}</b><!--end-->. See the
 <a href="data-deletion-instructions">data deletion instructions</a>. We reply within 30 days.</li>
 <li>Because we keep no data linked to post authors, there is nothing about an author to delete; the hashed post
 IDs expire within 30 days automatically.</li>
@@ -101,6 +102,12 @@ IDs expire within 30 days automatically.</li>
 announced on this page before they take effect.</p>
 
 <h2>9. Contact</h2>
-<p>[OPERATOR LEGAL NAME], [ADDRESS], [CONTACT E-MAIL].</p>
+<ul>
+<!--if operator--><li>Operator: {{operator}}</li><!--end-->
+<!--if address--><li>Address: {{address}}</li><!--end-->
+<!--if email--><li>E-mail: {{email}}</li><!--end-->
+<li>Threads account: ФармМост | Тбилиси</li>
+</ul>
+<!--unless details--><p class="note">The operator's legal name, address and contact e-mail are being finalised and will be added to this page.</p><!--end-->
 </body>
 </html>

@@ -41,6 +41,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import string
 from dataclasses import dataclass, replace
@@ -93,6 +94,46 @@ def parse_signed_request(signed_request: str, app_secrets: list[bytes]) -> dict 
 
 
 @dataclass(frozen=True)
+class LegalDetails:
+    """Реквизиты оператора для публичных страниц. Берутся только из настроек
+    сервера (THREADS_LEGAL_OPERATOR / _ADDRESS / _EMAIL), никогда не
+    придумываются: пустое значение — фрагмент со значением не выводится, вместо
+    него страница честно говорит, что реквизиты ещё не опубликованы."""
+    operator: str = ""
+    address: str = ""
+    email: str = ""
+
+    @classmethod
+    def from_env(cls) -> "LegalDetails":
+        return cls(*(os.environ.get(f"THREADS_LEGAL_{name}", "").strip() for name in ("OPERATOR", "ADDRESS", "EMAIL")))
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.operator and self.address and self.email)
+
+
+# <!--if email-->…<!--end--> выводится только при заданном значении,
+# <!--unless details-->…<!--end--> — пока реквизиты неполные. Без вложенности.
+_LEGAL_BLOCK = re.compile(r"<!--(if|unless) (operator|address|email|details)-->(.*?)<!--end-->", re.DOTALL)
+_LEGAL_COMMENT = re.compile(r"<!--(?!if |unless |end-->).*?-->\n?", re.DOTALL)
+
+
+def render_legal(html: str, details: LegalDetails, base_url: str) -> str:
+    values = {"operator": details.operator, "address": details.address, "email": details.email}
+
+    def _block(match: re.Match) -> str:
+        kind, key, inner = match.groups()
+        present = details.complete if key == "details" else bool(values[key])
+        return inner if present == (kind == "if") else ""
+
+    html = _LEGAL_BLOCK.sub(_block, html)
+    html = _LEGAL_COMMENT.sub("", html)
+    for key, value in values.items():
+        html = html.replace("{{" + key + "}}", escape(value))
+    return html.replace("[BASE_URL]", escape(base_url))
+
+
+@dataclass(frozen=True)
 class Response:
     status: int
     content_type: str
@@ -109,7 +150,7 @@ LEGAL_PAGES = {
 class MetaCallbackHandler:
     def __init__(self, *, app_secrets: list[bytes], token_file: Path, deletion_log: Path, status_base_url: str,
                  on_revoke=None, clock=lambda: datetime.now(timezone.utc), legal_dir: Path = LEGAL_DIR,
-                 is_review_state=None):
+                 is_review_state=None, legal: LegalDetails | None = None):
         self._secrets = [s for s in app_secrets if s]
         self._token_file = Path(token_file)
         self._log = Path(deletion_log)
@@ -117,6 +158,7 @@ class MetaCallbackHandler:
         self._on_revoke = on_revoke          # (now) -> None: сброс прав в БД мониторинга
         self._clock = clock
         self._legal = Path(legal_dir)
+        self._details = legal or LegalDetails()
         # Ожидаемый state выдаёт `oauth_cli auth-url` (data/threads/oauth_state);
         # принятый код пишется рядом для `oauth_cli exchange --code-file`.
         self._state_file = self._token_file.parent / "oauth_state"
@@ -135,7 +177,7 @@ class MetaCallbackHandler:
         path = self._legal / filename if filename else None
         if path is None or not path.exists():
             return Response(404, "text/plain; charset=utf-8", "not found")
-        html = path.read_text(encoding="utf-8").replace("[BASE_URL]", escape(self._base))
+        html = render_legal(path.read_text(encoding="utf-8"), self._details, self._base)
         return Response(200, "text/html; charset=utf-8", html)
 
     def oauth_callback(self, query: str) -> Response:
@@ -252,7 +294,7 @@ def handler_from_env(root: Path, *, on_revoke=None, is_review_state=None) -> Met
         app_secrets=secrets_list, token_file=root / "data" / "threads" / "token.json",
         deletion_log=root / "data" / "threads" / "deletion_requests.jsonl",
         status_base_url=os.environ.get("THREADS_CALLBACK_BASE_URL", "http://127.0.0.1:8099"), on_revoke=on_revoke,
-        is_review_state=is_review_state,
+        is_review_state=is_review_state, legal=LegalDetails.from_env(),
     )
 
 

@@ -1,6 +1,6 @@
-# ЧЕРНОВИК — НЕ установлен. Публичные страницы и обратные вызовы Meta для
-# Lead Radar (Threads). Применять только по GO владельца
-# (docs/threads/HOSTING.md, раздел 5), затем:
+# Публичные страницы и обратные вызовы Meta для Lead Radar (Threads).
+# Вариант A установлен на DE 29.12 (GO владельца, docs/threads/HOSTING.md,
+# раздел 5). Применение:
 #   caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
 # (reload, не restart: остальные сайты продолжают работать).
 # Процесс ai-lead-radar-meta-callbacks слушает только 127.0.0.1:8099.

@@ -140,6 +140,11 @@ DE-сервера), если он соответствует требовани�
 - `THREADS_CALLBACK_BASE_URL=https://<host>`;
 - `INVITER_ADMIN_BOT_TOKEN` — уже есть в `.env`: им же монитор отправляет
   отчёты и сигналы о сбоях (`notifications.transport: bot_api`);
+- `THREADS_LEGAL_OPERATOR`, `THREADS_LEGAL_ADDRESS`, `THREADS_LEGAL_EMAIL` —
+  реквизиты оператора на публичных страницах. Пока значения не заданы,
+  страницы их не показывают (никаких вымышленных данных) и сообщают, что
+  реквизиты ещё будут опубликованы. Значения — только от владельца;
+  после изменения — перезапуск `ai-lead-radar-meta-callbacks`;
 - `THREADS_REVIEW_ACCESS_CODE` — только на время App Review; без него поиск
   на `/threads/review` выключен.
 

@@ -11,9 +11,8 @@ h1{font-size:1.6rem}h2{font-size:1.15rem;margin-top:1.8rem}
 </style>
 </head>
 <body>
-<!-- DRAFT: replace every [BRACKETED] value before publishing. -->
 <h1>Lead Radar</h1>
-<p>Lead Radar is an internal tool of <b>[OPERATOR LEGAL NAME]</b> for the Threads account
+<p>Lead Radar is an internal tool<!--if operator--> of <b>{{operator}}</b><!--end--> for the Threads account
 <b>ФармМост | Тбилиси</b>. It helps our team understand public questions about the availability, price and
 delivery of medicines in Tbilisi, Georgia, using aggregated and de-identified statistics, and, optionally, lets our
 staff find public questions to answer manually from our brand account.</p>
@@ -24,6 +23,7 @@ staff find public questions to answer manually from our brand account.</p>
 </ul>
 <p><a href="/threads/privacy">Privacy Policy</a> · <a href="/threads/terms">Terms of Use</a> ·
 <a href="/threads/data-deletion-instructions">Data deletion</a> · <a href="/threads/review">Reviewer demo</a></p>
-<p>Contact: [CONTACT E-MAIL]</p>
+<!--if email--><p>Contact: <b>{{email}}</b></p><!--end-->
+<!--unless details--><p class="note">The operator's legal name, address and contact e-mail are being finalised and will be added to this page.</p><!--end-->
 </body>
 </html>
