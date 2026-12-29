@@ -223,16 +223,16 @@ Telegram присылает боту `/start thq_v_<номер>`. Бот обр�
 
 ## 6. Что нужно для запуска (отдельное GO)
 
-1. Деплой ветки на DE-сервер.
-2. `admin_panel.enabled: true` и перезапуск админ-бота: он запишет свой
-   username для ссылок.
+1. ✅ 29.12: деплой на DE (`main` d354968).
+2. ✅ 29.12: `admin_panel.enabled: true`, админ-бот @Get_8_Status_bot
+   перезапущен; раздел и демо для администраторов работают.
 3. `operator_queue.enabled: true`: только после одобрения
    `threads_keyword_search` (App Review).
 4. Перезапуск `ai-lead-radar.service`: лента стартует только при
-   включённой очереди.
-5. Каждый из четырёх операторов один раз нажимает «Start» в админ-боте
-   (первая ссылка сделает это сама). При первом входе @ao777oa777 сверить
-   его id.
+   включённой очереди. До перезапуска reader работает на прежнем коде, и
+   строки «🔵 Источник — Telegram» в Telegram-лидах ещё нет.
+5. Каждый оператор один раз нажимает «Start» в админ-боте (первая ссылка
+   сделает это сама). @ao777oa777 — после подтверждения личности (§2).
 
 Тесты: `tests/test_threads_lead_feed.py`, `tests/test_threads_demo_mode.py`,
 `tests/test_threads_operator_queue.py`, `tests/test_threads_operator_section.py`,
