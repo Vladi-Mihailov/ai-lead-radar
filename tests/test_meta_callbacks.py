@@ -157,6 +157,14 @@ def test_legal_pages_with_details_render_escaped_values(tmp_path):
     assert "Contact: <b>team@example.org</b>" in handler.legal_page("home").body
     partial = _legal_handler(tmp_path, mc.LegalDetails(email="team@example.org")).legal_page("terms").body
     assert "are being finalised" in partial and "Questions: <b>team@example.org</b>" in partial
+    # Без адреса (владелец не публикует домашний адрес): название и e-mail есть,
+    # примечания нет, адреса и пустых запятых нет.
+    no_address = _legal_handler(tmp_path, mc.LegalDetails(operator="IP Test", email="team@example.org"))
+    for name in _PAGES:
+        body = no_address.legal_page(name).body
+        assert "are being finalised" not in body and "Address:" not in body and "{{" not in body, name
+    assert "operated by <b>IP Test</b>." in no_address.legal_page("privacy").body
+    assert "operated by <b>IP Test</b>. It is used only by" in no_address.legal_page("terms").body.replace("\n", " ")
 
 
 def test_static_routes_are_side_effect_free_and_skip_oauth(tmp_path):
@@ -251,13 +259,15 @@ def test_access_verdict_never_trusts_http_200():
 def test_classify_hits_own_replies_are_not_foreign():
     from reader.threads_monitor.oauth_cli import classify_hits
     own = {"own1"}
-    hits = [("own1", False), ("x_top", False), ("x_reply", True), ("x_unknown", None)]
-    assert classify_hits(hits, own, True) == (1, 1, 2)
-    # Список своих неполный — ни одна публикация не считается чужой.
-    assert classify_hits(hits, own, False) == (1, 0, 3)
+    # is_own: True — своя по owner.id (в т.ч. свой ответ, которого нет в /me/threads),
+    # False — чужая; None — неизвестно, решает только полный список своих.
+    hits = [("own1", None), ("x_foreign", False), ("my_reply", True), ("x_unknown", None)]
+    assert classify_hits(hits, own, True) == (2, 2, 0)
+    # Список своих неполный — без owner.id публикацию чужой не считаем.
+    assert classify_hits(hits, own, False) == (2, 1, 1)
 
 
-def test_access_check_requests_only_id_and_reply_flag(monkeypatch):
+def test_access_check_requests_only_id_and_owner(monkeypatch):
     import asyncio
     import httpx
     from reader.threads_monitor import oauth_cli
@@ -267,11 +277,14 @@ def test_access_check_requests_only_id_and_reply_flag(monkeypatch):
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/me/threads"):
             return httpx.Response(200, json={"data": [{"id": "own1"}, {"id": "own2"}]})
+        if request.url.path.endswith("/me"):
+            return httpx.Response(200, text='{"id": 17841400000000999}')
         if request.url.path.endswith("/keyword_search"):
             seen_fields.append(request.url.params["fields"])
-            data = [{"id": "own1", "is_reply": False}, {"id": "myreply", "is_reply": True}]
+            data = [{"id": "own1", "owner": {"id": "17841400000000999"}},
+                    {"id": "myreply", "owner": {"id": "17841400000000999"}}]
             if request.url.params["q"] == "pharmacy Tbilisi":
-                data.append({"id": "foreign9", "is_reply": False})
+                data.append({"id": "foreign9", "owner": {"id": "17841400000000555"}})
             return httpx.Response(200, json={"data": data})
         return httpx.Response(404, json={})
 
@@ -286,9 +299,9 @@ def test_access_check_requests_only_id_and_reply_flag(monkeypatch):
     own, complete, rows = asyncio.run(oauth_cli.access_check(
         cfg, Store(), [("ru", "лекарства Тбилиси"), ("en", "pharmacy Tbilisi")], search_types=("RECENT",)))
     assert own == {"own1", "own2"} and complete
-    assert set(seen_fields) == {"id,is_reply"}            # ни текста, ни авторов, ни ссылок
+    assert set(seen_fields) == {"id,owner"}               # ни текста, ни ссылок; is_reply не запрашивается
     assert [(r.query, r.total, r.own, r.foreign, r.unverified) for r in rows] == [
-        ("лекарства Тбилиси", 2, 1, 0, 1), ("pharmacy Tbilisi", 3, 1, 1, 1)]
+        ("лекарства Тбилиси", 2, 2, 0, 0), ("pharmacy Tbilisi", 3, 2, 1, 0)]
     assert oauth_cli.access_verdict(rows[:1], len(own), complete).startswith("🟡")   # свой ответ ≠ доступ
     assert oauth_cli.access_verdict(rows, len(own), complete).startswith("🟢")
 

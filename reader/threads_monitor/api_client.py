@@ -2,8 +2,14 @@
 
 - GET /{version}/keyword_search: q, search_type (RECENT|TOP), search_mode
   KEYWORD, since (unix), limit ≤ 100, fields. Запрашиваются ТОЛЬКО поля из
-  api.fields (по умолчанию id,text,timestamp,media_type) — username и
-  permalink не запрашиваются вовсе.
+  api.fields (по умолчанию id,text,timestamp,media_type) и owner — username
+  и permalink не запрашиваются вовсе (permalink — только в режиме очереди).
+- owner ({id} автора) нужен только чтобы отличить свою публикацию (и свой
+  ответ) от чужой: id сравнивается с id владельца токена (GET /me, лениво,
+  один раз на клиент) и сразу отбрасывается — в ThreadsPost только is_own.
+- is_reply НЕ запрашивается: без threads_read_replies Meta отвечает на него
+  403 (код 10), как только в выдаче есть хоть одна публикация (проверено
+  29.12.2026 на настоящем API).
 - Токен передаётся заголовком Authorization: Bearer (документировано Meta),
   а не в URL, поэтому не попадает в логи httpx/исключений.
 - Ошибки: 429 и коды Graph 4/17/32/613 → ThreadsRateLimited (с Retry-After,
@@ -184,6 +190,8 @@ class ThreadsApiClient:
         # Только режим очереди операторов: поле permalink в keyword_search
         # (в обычном режиме ссылки не запрашиваются вовсе).
         self._with_permalink = with_permalink
+        self._own_id: str | None = None
+        self._own_id_loaded = False
 
     @property
     def base(self) -> str:
@@ -240,6 +248,38 @@ class ThreadsApiClient:
         base = self._cfg.backoff_base_seconds * (2 ** (attempt - 1))
         return min(self._cfg.backoff_max_seconds, base) * (0.8 + 0.4 * random.random())
 
+    async def own_user_id(self) -> str | None:
+        """id владельца токена (GET /me?fields=id, threads_basic); один раз на клиент.
+        Ошибка прав — None (тогда is_own неизвестен), токен/сеть — исключение."""
+        if not self._own_id_loaded:
+            try:
+                response = await self._get(f"{self.base}/me", {"fields": "id"})
+            except ThreadsPermissionMissing:
+                self._own_id_loaded = True
+                return None
+            try:
+                payload = json.loads(response.text, parse_int=str)
+            except ValueError:
+                payload = {}
+            value = payload.get("id") if isinstance(payload, dict) else None
+            self._own_id = str(value) if value not in (None, "") else None
+            self._own_id_loaded = True
+        return self._own_id
+
+    async def _is_own(self, item: dict) -> bool | None:
+        owner = item.get("owner")
+        owner_id = owner.get("id") if isinstance(owner, dict) else None
+        if owner_id in (None, ""):
+            return None
+        own = await self.own_user_id()
+        return None if own is None else str(owner_id) == own
+
+    def _search_fields(self, base: tuple[str, ...]) -> str:
+        fields = [f for f in base if f != "is_reply"]
+        if "owner" not in fields:
+            fields.append("owner")
+        return ",".join(fields)
+
     async def keyword_search(
         self, query: str, *, search_type: str = "RECENT", since: int | None = None, limit: int | None = None,
         until: int | None = None,
@@ -249,7 +289,7 @@ class ThreadsApiClient:
             "q": query,
             "search_type": search_type,
             "search_mode": "KEYWORD",
-            "fields": ",".join(self._cfg.fields + (("permalink",) if self._with_permalink else ())),
+            "fields": self._search_fields(self._cfg.fields + (("permalink",) if self._with_permalink else ())),
             "limit": str(page_limit),
         }
         if since is not None:
@@ -281,11 +321,10 @@ class ThreadsApiClient:
                 if not post_id or not isinstance(text, str) or timestamp is None:
                     result.skipped += 1
                     continue
-                reply = item.get("is_reply")
                 link = item.get("permalink") if self._with_permalink else None
                 result.posts.append(ThreadsPost(
                     id=post_id, text=text, timestamp=timestamp, media_type=item.get("media_type"),
-                    is_reply=reply if isinstance(reply, bool) else None,
+                    is_own=await self._is_own(item),
                     permalink=link if isinstance(link, str) else None,
                 ))
             paging = payload.get("paging") if isinstance(payload, dict) else None
@@ -347,10 +386,11 @@ class ThreadsApiClient:
 
     async def search_ids(self, query: str, *, search_type: str = "RECENT", limit: int = 25
                          ) -> tuple[list[tuple[str, bool | None]], float | None]:
-        """Для проверки прав: только (id, is_reply) из keyword_search — без
-        текста, авторов и ссылок. Одна страница = один запрос в счёт лимита."""
+        """Для проверки прав: только (id, is_own) из keyword_search — без
+        текста и ссылок; owner.id сравнивается со своим id и отбрасывается.
+        Одна страница = один запрос в счёт лимита."""
         params = {"q": query, "search_type": search_type, "search_mode": "KEYWORD",
-                  "fields": "id,is_reply", "limit": str(min(100, limit))}
+                  "fields": "id,owner", "limit": str(min(100, limit))}
         response = await self._get(f"{self.base}/keyword_search", params)
         try:
             payload = response.json()
@@ -359,8 +399,7 @@ class ThreadsApiClient:
         out: list[tuple[str, bool | None]] = []
         for item in (payload.get("data") if isinstance(payload, dict) else None) or []:
             if isinstance(item, dict) and item.get("id"):
-                reply = item.get("is_reply")
-                out.append((str(item["id"]), reply if isinstance(reply, bool) else None))
+                out.append((str(item["id"]), await self._is_own(item)))
         return out, parse_usage_header(response.headers)
 
     async def refresh_long_lived_token(self, token: str) -> tuple[str, int]:

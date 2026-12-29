@@ -557,7 +557,7 @@ async def test_permalink_requested_only_in_queue_mode(base_cfg):
         queue = ThreadsApiClient(http, base_cfg.api, lambda: "tok", with_permalink=True)
         r1 = await plain.keyword_search("q")
         r2 = await queue.keyword_search("q")
-    assert "permalink" not in seen[0] and seen[1].endswith(",permalink")
+    assert "permalink" not in seen[0].split(",") and "permalink" in seen[1].split(",")
     assert r1.posts[0].permalink is None
     assert r2.posts[0].permalink == "https://www.threads.com/@x/post/DAbc12345"
     assert "permalink" not in repr(r2.posts[0])

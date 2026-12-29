@@ -169,14 +169,15 @@ class AccessRow:
 
 
 def classify_hits(hits: list[tuple[str, bool | None]], own: set[str], own_complete: bool) -> tuple[int, int, int]:
-    """(свои, чужие, не проверено). /me/threads содержит только свои
-    публикации верхнего уровня, поэтому ответ (is_reply не False) или
-    неполный список своих не дают права считать публикацию чужой."""
+    """(свои, чужие, не проверено). hits — (id, is_own): is_own получен
+    сравнением owner.id со своим id (True — своя, в т.ч. свой ответ; False —
+    чужая). Если он неизвестен, чужой считается только публикация, которой
+    нет в ПОЛНОМ списке своих (/me/threads)."""
     mine = foreign = unverified = 0
-    for post_id, is_reply in hits:
-        if post_id in own:
+    for post_id, is_own in hits:
+        if is_own is True or (is_own is None and post_id in own):
             mine += 1
-        elif own_complete and is_reply is False:
+        elif is_own is False or (own_complete and post_id not in own):
             foreign += 1
         else:
             unverified += 1
@@ -205,7 +206,8 @@ def access_verdict(rows: list[AccessRow], own_count: int, own_complete: bool = T
 async def access_check(cfg, store: TokenStore, queries: list[tuple[str, str]], *,
                        search_types: tuple[str, ...] = ("RECENT", "TOP"), limit: int = 25):
     """Пробные keyword_search по запросам направления: запрашиваются только
-    поля id и is_reply (без текста, авторов, ссылок); наружу — только счётчики.
+    поля id и owner (owner.id лишь сравнивается со своим id; без текста и
+    ссылок); наружу — только счётчики.
     Возвращает (свои id, список своих полный?, строки)."""
     from reader.threads_monitor.api_client import ThreadsRateLimited
     rows: list[AccessRow] = []
