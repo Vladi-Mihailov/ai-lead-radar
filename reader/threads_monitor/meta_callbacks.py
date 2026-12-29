@@ -298,18 +298,44 @@ def handler_from_env(root: Path, *, on_revoke=None, is_review_state=None) -> Met
     )
 
 
+def static_get(handler: MetaCallbackHandler, raw_path: str, review=None) -> Response | None:
+    """Страницы без побочных эффектов (GET и HEAD): описание, юридические
+    страницы, статус удаления, страница ревьюера. None — маршрут не из них
+    (redirect OAuth пишет код, поэтому на HEAD не отвечает)."""
+    from urllib.parse import urlparse
+    parsed = urlparse(raw_path)
+    path = parsed.path.rstrip("/")
+    if path == "/threads/deletion-status":
+        return handler.status_page((parse_qs(parsed.query).get("code") or [""])[0])
+    if path == "/threads/review" and review is not None:
+        status, html = review.page()
+        return Response(status, "text/html; charset=utf-8", html)
+    if path in ("", "/threads"):
+        return handler.legal_page("home")
+    if path.startswith("/threads/") and path.removeprefix("/threads/") in LEGAL_PAGES:
+        return handler.legal_page(path.removeprefix("/threads/"))
+    return None
+
+
 def serve(handler: MetaCallbackHandler, port: int, review=None) -> None:  # pragma: no cover — ручная проверка
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlparse
 
     class _Http(BaseHTTPRequestHandler):
-        def _reply(self, resp: Response) -> None:
+        def _reply(self, resp: Response, *, body: bool = True) -> None:
             data = resp.body.encode("utf-8")
             self.send_response(resp.status)
             self.send_header("Content-Type", resp.content_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            if body:
+                self.wfile.write(data)
+
+        def do_HEAD(self):
+            # Проверка адресов кабинетом Meta и краулерами: те же статус и
+            # заголовки, что у GET, без тела; только страницы без побочных эффектов.
+            resp = static_get(handler, self.path, review)
+            self._reply(resp or Response(404, "text/plain", "not found"), body=False)
 
         def do_POST(self):
             try:
@@ -331,20 +357,10 @@ def serve(handler: MetaCallbackHandler, port: int, review=None) -> None:  # prag
 
         def do_GET(self):
             parsed = urlparse(self.path)
-            path = parsed.path.rstrip("/")
-            if path == "/threads/deletion-status":
-                self._reply(handler.status_page((parse_qs(parsed.query).get("code") or [""])[0]))
-            elif path == "/threads/oauth/callback":
+            if parsed.path.rstrip("/") == "/threads/oauth/callback":
                 self._reply(handler.oauth_callback(parsed.query))
-            elif path == "/threads/review" and review is not None:
-                status, html = review.page()
-                self._reply(Response(status, "text/html; charset=utf-8", html))
-            elif path in ("", "/threads"):
-                self._reply(handler.legal_page("home"))
-            elif path.startswith("/threads/") and path.removeprefix("/threads/") in LEGAL_PAGES:
-                self._reply(handler.legal_page(path.removeprefix("/threads/")))
-            else:
-                self._reply(Response(404, "text/plain", "not found"))
+                return
+            self._reply(static_get(handler, self.path, review) or Response(404, "text/plain", "not found"))
 
         def log_message(self, *args):   # без IP и параметров в логе
             return
