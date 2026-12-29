@@ -1,9 +1,57 @@
-# Размещение публичных страниц Lead Radar на DE-сервере (план, ничего не изменено)
+# Размещение публичных страниц Lead Radar на DE-сервере
 
-Дата: 28.12.2026, решение по адресу — 29.12.2026. На сервере и в DNS
-**ничего не менялось**. Ниже —
-результаты диагностики только чтением и готовые черновики. Каждый шаг
-внедрения — отдельный GO владельца.
+Дата: 28.12.2026, решение по адресу и установка варианта A — 29.12.2026
+(GO владельца «первый этап production-деплоя»). DNS не менялся.
+
+## 0. Установлено 29.12.2026
+
+- Код: `main` d354968 (PR #109, #110) в `/home/leadradar/ai-lead-radar`
+  (ff-only от c0f7a50, git от имени leadradar; локальные правки
+  `config/config.yaml` сохранены). Перезапущен только админ-бот (05:24 UTC):
+  раздел «💊 Медицина | Тбилиси» и демо для администраторов. Рабочая очередь,
+  монитор и таймеры (`ai-lead-radar-threads-*`) **не** установлены;
+  `ai-lead-radar.service` не перезапускался.
+- `ai-lead-radar-meta-callbacks` (127.0.0.1:8099), переменные —
+  `/etc/ai-lead-radar/threads-meta.env` (root, 600): ID и секрет приложения
+  Threads, redirect и базовый адрес. `THREADS_LEGAL_*` не заданы: реквизитов
+  от владельца ещё нет.
+- Caddy: один `handle /threads*` в блоке rDNS-хоста (после `/max/setup/*`),
+  `caddy validate` + `reload` без простоя; `/max/*` отвечают как раньше.
+- Резервные копии до изменений: `/home/leadradar/backups/threads-release-20261229/`
+  (users.db и ai_lead_radar.db через backup API + integrity_check,
+  config.yaml, .env), `/etc/caddy/Caddyfile.bak-pre-threads-20261229052153`,
+  снимок PID/портов — `/root/threads-release-20261229/`.
+- Откат (каждый шаг независим):
+  - страницы: удалить блок `handle /threads*` (или вернуть
+    `Caddyfile.bak-pre-threads-20261229052153`), затем `caddy validate` и
+    `systemctl reload caddy`; `systemctl disable --now ai-lead-radar-meta-callbacks`;
+  - раздел: `admin_panel.enabled: false` в `config/threads_directions.yaml`
+    на сервере (от leadradar), затем `systemctl restart ai-lead-radar-inviter-admin-bot`;
+  - код: revert-PR в `main` и `merge --ff-only` (на сервере `reset --hard`
+    запрещён). До перезапуска reader и остальные сервисы работают на прежнем
+    коде (c0f7a50).
+- Кабинет Meta (сохранено и перепроверено после перезагрузки страницы):
+
+  | Поле | Значение |
+  |---|---|
+  | App Domains | `static.121.90.31.2.clients.your-server.de` |
+  | Privacy Policy URL | `https://static.121.90.31.2.clients.your-server.de/threads/privacy` |
+  | Terms of Service URL | `https://static.121.90.31.2.clients.your-server.de/threads/terms` |
+  | User data deletion → Data deletion instructions URL | `https://static.121.90.31.2.clients.your-server.de/threads/data-deletion-instructions/` (со слэшем, см. ниже) |
+  | App icon | `docs/threads/assets/app_icon_1024_meta.png` (с полями: окно обрезки Meta срезает края) |
+  | Threads → Redirect Callback URLs | `https://static.121.90.31.2.clients.your-server.de/threads/oauth/callback` (+ прежний `https://localhost/...` — убрать после первой авторизации через сервер) |
+  | Threads → Uninstall callback URL | `https://static.121.90.31.2.clients.your-server.de/threads/deauthorize` |
+  | Threads → Delete callback URL | `https://static.121.90.31.2.clients.your-server.de/threads/data-deletion` |
+
+  Категория не выбрана. Tech Provider не активирован, App Review не отправлялся.
+- Наблюдения:
+  - Кабинет проверяет адрес удаления запросом HEAD. Встроенный сервер
+    отвечал 501, поэтому сохранение отклонялось («should represent a valid
+    URL»). Исправлено в PR #110: HEAD = статус и заголовки GET.
+  - Неудачную проверку Meta закэшировала: Sharing Debugger показывал 403, а
+    до сервера соединений не доходило (tcpdump). Тот же адрес со слэшем на
+    конце Meta открывает с кодом 200, его и сохранили. Краулер Meta открывает
+    `/threads/privacy` и `/threads/terms` с кодом 200.
 
 ## 1. Что нужно разместить
 
