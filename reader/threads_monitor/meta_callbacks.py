@@ -111,7 +111,9 @@ class LegalDetails:
 
     @property
     def complete(self) -> bool:
-        return bool(self.operator and self.address and self.email)
+        """Название и e-mail заданы. Адрес необязателен: владелец не публикует
+        домашний адрес ИП (решение 29.12), страница тогда просто без адреса."""
+        return bool(self.operator and self.email)
 
 
 # <!--if email-->…<!--end--> выводится только при заданном значении,

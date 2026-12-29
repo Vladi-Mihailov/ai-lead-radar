@@ -15,9 +15,11 @@ from reader.threads_monitor.geo import GEO_CLASSES
 
 VALID_MODES = ("demand_analytics",)
 VALID_SEARCH_TYPES = ("RECENT", "TOP")
-# is_reply — булев признак ответа (не данные автора): нужен, чтобы свой ответ
-# в выдаче не «подтверждал» доступ к чужим публикациям.
-ALLOWED_FIELDS = ("id", "text", "timestamp", "media_type", "is_reply")
+# Поля публикации, которые можно перечислить в api.fields. Свою публикацию от
+# чужой клиент отличает сам по owner.id (сравнение со своим id, id автора не
+# хранится). is_reply не допускается: без threads_read_replies Meta отвечает
+# на него 403 (код 10), как только выдача не пуста.
+ALLOWED_FIELDS = ("id", "text", "timestamp", "media_type")
 # id попадает в callback_data кнопок админки (≤ 64 байт) — только [a-z0-9_].
 DIRECTION_ID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 
@@ -61,7 +63,7 @@ class ApiConfig:
     # (каждый — запрос в счёт лимита); если и после стольких дозапросов ответ
     # полный, окно помечается обрезанным (coverage: query_truncated).
     max_window_splits: int = 3
-    fields: tuple[str, ...] = ("id", "text", "timestamp", "media_type", "is_reply")
+    fields: tuple[str, ...] = ("id", "text", "timestamp", "media_type")
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     token: TokenConfig = field(default_factory=TokenConfig)
 

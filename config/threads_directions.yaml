@@ -33,10 +33,11 @@ api:
   # полный — окно помечается обрезанным, режим источника «частичные данные».
   max_window_splits: 3
   # Только эти поля запрашиваются у API: username/permalink НЕ запрашиваются
-  # вовсе (минимизация данных, см. docs/threads/ARCHITECTURE.md).
-  # is_reply — только чтобы свой ответ в выдаче не «подтверждал» доступ к
-  # чужим публикациям (/me/threads ответов не содержит).
-  fields: [id, text, timestamp, media_type, is_reply]
+  # вовсе (минимизация данных, см. docs/threads/ARCHITECTURE.md). Клиент
+  # добавляет owner, чтобы отличить свою публикацию (и свой ответ) от чужой:
+  # owner.id сравнивается с id владельца токена и не хранится. is_reply
+  # недопустим: без threads_read_replies Meta отвечает 403, если выдача не пуста.
+  fields: [id, text, timestamp, media_type]
   keyword_search_budget:
     # Лимит Meta на keyword search для одного пользователя-владельца токена
     # (скользящее окно). Проверить по docs/threads/THREADS_API_LIMITS.md

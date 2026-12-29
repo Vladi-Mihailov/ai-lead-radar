@@ -250,9 +250,12 @@ class ThreadsCollectorJob(Job):
         # Свои публикации (в т.ч. только что опубликованные) не подтверждают
         # публичный поиск и не входят в статистику спроса.
         unsure = await self.access.sync_recent(result.posts, now, getattr(self._client, "own_posts_since", None))
-        self.access.observe(
-            [(p.id, None if str(p.id) in unsure else getattr(p, "is_reply", None)) for p in result.posts], now)
-        demand_posts = [p for p in result.posts if not self.access.is_own(p.id) and str(p.id) not in unsure]
+        self.access.observe([(p.id, getattr(p, "is_own", None)) for p in result.posts], now, unsure=unsure)
+        demand_posts = [
+            p for p in result.posts
+            if getattr(p, "is_own", None) is not True and not self.access.is_own(p.id)
+            and (str(p.id) not in unsure or getattr(p, "is_own", None) is False)
+        ]
         if len(demand_posts) != len(result.posts):
             self._repo.incr(day, "", cov.C_OWN_EXCLUDED, len(result.posts) - len(demand_posts))
         if self._alerts.current() not in (None, "ok"):

@@ -157,22 +157,35 @@ class AccessTracker:
         self._own_at = now
         return set()
 
-    def observe(self, posts: Iterable, now: datetime) -> str:
-        """posts — пары (id, is_reply) или просто id (is_reply неизвестен).
-        Чужой считается только публикация верхнего уровня (is_reply False),
-        которой нет в ПОЛНОМ списке своих: /me/threads не содержит ответов,
-        поэтому свой ответ в выдаче не должен «подтверждать» публичный поиск."""
+    def observe(self, posts: Iterable, now: datetime, unsure: Iterable[str] = ()) -> str:
+        """posts — пары (id, is_own) или просто id (is_own неизвестен).
+        is_own — сравнение owner.id публикации с id владельца токена: True —
+        своя (в т.ч. свой ответ), False — подтверждённо чужая. Если он
+        неизвестен, чужой считается публикация, которой нет в ПОЛНОМ списке
+        своих; unsure — свежие публикации, которые могут быть своими (список
+        своих ещё не обновлён): по ним вывода нет."""
         pairs = [(str(p[0]), p[1]) if isinstance(p, tuple) else (str(p), None) for p in posts]
+        doubtful = {str(pid) for pid in unsure}
         current = rights(self._repo, now)
-        if not pairs or self._own is None:
+        if not pairs:
             return current
-        if self._own_complete and any(pid not in self._own and is_reply is False for pid, is_reply in pairs):
+
+        def foreign(pid: str, is_own) -> bool:
+            if is_own is not None:
+                return is_own is False
+            return (self._own is not None and self._own_complete and pid not in self._own
+                    and pid not in doubtful)
+
+        def mine(pid: str, is_own) -> bool:
+            return is_own is True or (is_own is None and self._own is not None and pid in self._own)
+
+        if any(foreign(pid, is_own) for pid, is_own in pairs):
             self._repo.set_state(STATE_RIGHTS, RIGHTS_PUBLIC)
             self._repo.set_state(STATE_PUBLIC_SEEN_AT, format_time(now))
             self._repo.set_state(STATE_RIGHTS_AT, format_time(now))
             return RIGHTS_PUBLIC
-        if not all(pid in self._own for pid, _ in pairs):
-            return current          # есть неотличимые от своих (ответы / неполный список) — без вывода
+        if not all(mine(pid, is_own) for pid, is_own in pairs):
+            return current          # есть неотличимые от своих (неполный список / свежие) — без вывода
         if current != RIGHTS_PUBLIC:
             self._repo.set_state(STATE_RIGHTS, RIGHTS_OWN)
             self._repo.set_state(STATE_RIGHTS_AT, format_time(now))

@@ -29,9 +29,10 @@ class ThreadsPost:
     text: str
     timestamp: datetime
     media_type: str | None = None
-    # True/False из поля is_reply; None — поле не пришло (тогда публикация
-    # не может подтвердить права на чужие публикации).
-    is_reply: bool | None = None
+    # Своя ли публикация: owner.id из ответа сравнивается в api_client с id
+    # владельца токена (GET /me), сам id автора не хранится. True — своя
+    # (в т.ч. свой ответ), False — подтверждённо чужая, None — неизвестно.
+    is_own: bool | None = None
     # Только в режиме очереди операторов (operator_queue.enabled): ссылка
     # живёт в памяти и попадает в очередь лишь для спроса в Тбилиси.
     permalink: str | None = field(default=None, repr=False, compare=False)

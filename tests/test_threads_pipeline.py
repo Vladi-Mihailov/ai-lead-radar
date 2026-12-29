@@ -94,14 +94,14 @@ async def _ingest(runtime, posts, now=NOW):
 # ---------------- конфигурация ----------------
 
 @pytest.mark.parametrize(
-    "field", ["username", "permalink", "owner", "shortcode", "owner{username}", "quoted_post", "Username"],
+    "field", ["username", "permalink", "owner", "shortcode", "owner{username}", "quoted_post", "Username", "is_reply"],
 )
 def test_config_forbids_author_and_link_fields(tmp_path, field):
     raw = CONFIG.read_text(encoding="utf-8")
-    original = "fields: [id, text, timestamp, media_type, is_reply]"
+    original = "fields: [id, text, timestamp, media_type]"
     assert original in raw
     bad = tmp_path / "threads.yaml"
-    bad.write_text(raw.replace(original, f'fields: [id, text, timestamp, media_type, is_reply, "{field}"]'), encoding="utf-8")
+    bad.write_text(raw.replace(original, f'fields: [id, text, timestamp, media_type, "{field}"]'), encoding="utf-8")
     with pytest.raises(ThreadsConfigError):
         load_threads_config(bad, root=PROJECT_ROOT)
 
@@ -260,9 +260,52 @@ async def test_api_client_uses_bearer_and_minimal_fields(cfg):
     assert seen["auth"] == "Bearer TESTTOKEN-abcdef123456"
     assert "access_token" not in seen["params"]
     assert seen["params"]["search_type"] == "RECENT"
-    assert seen["params"]["fields"] == "id,text,timestamp,media_type,is_reply"
+    assert seen["params"]["fields"] == "id,text,timestamp,media_type,owner"
     assert int(seen["params"]["since"]) >= 1688540400
     assert len(result.posts) == 1
+
+
+async def test_api_client_marks_own_posts_by_owner_and_never_asks_is_reply(cfg):
+    """Реальный API 29.12: is_reply без threads_read_replies → 403 (код 10) при
+    непустой выдаче. Своё отличаем по owner.id (сравнение с GET /me), id автора
+    в ThreadsPost не попадает."""
+    calls = []
+
+    def handler(request: httpx.Request):
+        calls.append((request.url.path, dict(request.url.params)))
+        if request.url.path.endswith("/me"):
+            return httpx.Response(200, text='{"id": 17841400000000999}')
+        assert "is_reply" not in request.url.params["fields"]
+        return httpx.Response(200, json={"data": [
+            {"id": "1", "text": "моя публикация", "timestamp": "2026-12-29T07:00:00+0000",
+             "owner": {"id": "17841400000000999"}},
+            {"id": "2", "text": "где купить оземпик", "timestamp": "2026-12-29T07:01:00+0000",
+             "owner": {"id": "17841400000000555"}},
+            {"id": "3", "text": "без owner", "timestamp": "2026-12-29T07:02:00+0000"},
+        ]})
+
+    client, http, _ = _client(handler, cfg)
+    first = await client.keyword_search("оземпик", search_type="RECENT", since=1)
+    second = await client.keyword_search("оземпик", search_type="TOP", since=1)
+    await http.aclose()
+    assert [p.is_own for p in first.posts] == [True, False, None]
+    assert [p.is_own for p in second.posts] == [True, False, None]
+    assert sum(1 for path, _ in calls if path.endswith("/me")) == 1          # свой id — один раз на клиент
+    assert all("17841400000000555" not in repr(p) for p in first.posts)      # id автора не хранится
+    assert not hasattr(first.posts[0], "owner")
+
+
+async def test_api_client_own_id_permission_error_leaves_is_own_unknown(cfg):
+    def handler(request: httpx.Request):
+        if request.url.path.endswith("/me"):
+            return httpx.Response(403, json={"error": {"code": 10, "message": "no"}})
+        return httpx.Response(200, json={"data": [
+            {"id": "2", "text": "x", "timestamp": "2026-12-29T07:01:00+0000", "owner": {"id": "5"}}]})
+
+    client, http, _ = _client(handler, cfg)
+    result = await client.keyword_search("x", search_type="RECENT", since=1)
+    await http.aclose()
+    assert [p.is_own for p in result.posts] == [None]
 
 
 async def test_api_client_follows_paging_cursor_up_to_limit(cfg):
