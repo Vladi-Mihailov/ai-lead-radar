@@ -833,24 +833,33 @@ async def run() -> None:
         support_repository = ProtocolSupportRepository(settings.app.users_db_file)
         support = ProtocolSupportService(
             support_repository, BotProfile(key="ge", username=_BOT_USERNAME, flag="🇬🇪"),
-            TelethonSupportGateway(client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False)),
+            TelethonSupportGateway(
+                client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False),
+                # меню именно этого клиента: кнопка eSIM — только допущенным (иначе как раньше)
+                user_main_menu_for=lambda user_id: main_menu_keyboard(is_trusted=False, user_id=user_id),
+            ),
             support_chat_id=settings.public_bot.support_chat_id, is_trusted=controller.is_trusted,
         )
         # «📶 Интернет в Грузии» (reader/esim_shop): GESHTRAFBOT_ESIM_ENABLED по умолчанию
-        # выключен — тогда esim_shop=None, меню и обработчики в точности прежние.
+        # выключен — тогда esim_shop=None, меню и обработчики в точности прежние. Включён —
+        # кнопка и раздел только у допущенных (GESHTRAFBOT_ESIM_ALLOWED_IDS / _PUBLIC=1).
         esim_shop = build_esim_shop(
-            "GE", os.environ, main_menu=lambda trusted: main_menu_keyboard(is_trusted=trusted),
+            "GE", os.environ,
+            main_menu=lambda trusted, user_id: main_menu_keyboard(is_trusted=trusted, user_id=user_id),
             main_menu_text=GE_MAIN_MENU_TEXT, reset_conversation=controller.reset_conversation,
+            stars_spool_path=settings.app.users_db_file.parent / "esim_stars_ge.sqlite3",
         )
         if esim_shop is not None:
-            public_bot_keyboards.ESIM_MENU_LABEL = esim_shop.label
-            logger.info("✔ Раздел eSIM включён (%s)", esim_shop.label)
+            public_bot_keyboards.ESIM_MENU_LABEL_FOR = esim_shop.menu_label_for
+            logger.info("✔ Раздел eSIM включён (%s): %s", esim_shop.label, esim_shop.settings.audience)
         register(
             client, controller, known_users_repository, support=support,
             manager_chat_id=settings.public_bot.support_chat_id,
             notification_paused=notification_control.is_paused,
             esim=esim_shop,
         )
+        if esim_shop is not None:
+            esim_shop.attach_payment_handlers(client)   # только при GESHTRAFBOT_ESIM_STARS=1
         register_support_group_handlers(client, support)
 
         delivery_service = ClientDeliveryService(

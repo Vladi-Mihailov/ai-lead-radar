@@ -145,12 +145,15 @@ class Bot:
         keyboards = ge_keyboards if code == "GE" else tr_keyboards
         self.fixture = GeFixture(tmp) if code == "GE" else TrFixture()
         controller = self.fixture.controller
-        self.shop = build_esim_shop(code, env, main_menu=lambda t: keyboards.main_menu_keyboard(is_trusted=t),
+        # Демо без списка допущенных — раздел для всех вымышленных клиентов (в проде так только с _PUBLIC=1).
+        env = {"GESHTRAFBOT_ESIM_PUBLIC": "1", "TURKEYBOT_ESIM_PUBLIC": "1", **env}
+        self.shop = build_esim_shop(code, env,
+                                    main_menu=lambda t, uid: keyboards.main_menu_keyboard(is_trusted=t, user_id=uid),
                                     main_menu_text="Главное меню бота штрафов.",
                                     reset_conversation=controller.reset_conversation)
         if self.shop is None:
             raise SystemExit(f"eSIM section of {code} is off: check alr.env")
-        keyboards.ESIM_MENU_LABEL = self.shop.label
+        keyboards.ESIM_MENU_LABEL_FOR = self.shop.menu_label_for
         self.client = _FakeTelethonClient()
         register = ge_register if code == "GE" else tr_register
         known = self.fixture.known_users_repository if code == "GE" else None

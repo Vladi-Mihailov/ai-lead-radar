@@ -68,9 +68,13 @@ def _display_name(sender) -> str | None:
 
 
 class TelethonSupportGateway:
-    def __init__(self, client, *, user_main_menu: Callable[[], list]):
+    def __init__(self, client, *, user_main_menu: Callable[[], list],
+                 user_main_menu_for: Callable[[int], list] | None = None):
+        """user_main_menu_for(user_id) — меню именно этого пользователя (например, с кнопкой
+        раздела, доступного не всем); не задано — user_main_menu(), как раньше."""
         self._client = client
         self._user_main_menu = user_main_menu
+        self._user_main_menu_for = user_main_menu_for
 
     async def post_to_group(self, chat_id: int, text: str, *, media: object | None, close_dialog_id: int,
                             reply_to: int | None) -> int:
@@ -84,7 +88,12 @@ class TelethonSupportGateway:
 
     async def send_to_user(self, user_id: int, text: str, *, media: object | None = None,
                            main_menu: bool = False) -> None:
-        buttons = self._user_main_menu() if main_menu else None
+        if not main_menu:
+            buttons = None
+        elif self._user_main_menu_for is not None:
+            buttons = self._user_main_menu_for(user_id)
+        else:
+            buttons = self._user_main_menu()
         if media is not None:
             await self._client.send_file(user_id, media, caption=text, buttons=buttons)
         else:

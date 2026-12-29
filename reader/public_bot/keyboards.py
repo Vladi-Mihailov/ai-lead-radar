@@ -32,6 +32,7 @@ page в my-car-* callback'ах — ТОЛЬКО для навигации (ку�
 """
 
 import re
+from collections.abc import Callable
 
 from telethon import Button
 
@@ -151,12 +152,23 @@ _MY_CAR_CHECK_NOW_ONCE_PREFIX = b"mycarchecknowonce:"
 _MY_CAR_RESUME_PREFIX = b"mycarresume:"
 
 
-# «📶 Интернет в Грузии» (reader/esim_shop): main.py ставит подпись, только если
-# GESHTRAFBOT_ESIM_ENABLED включён. None (по умолчанию) — меню в точности прежнее.
-ESIM_MENU_LABEL: str | None = None
+# «📶 Интернет в Грузии» (reader/esim_shop): main.py ставит функцию, только если
+# GESHTRAFBOT_ESIM_ENABLED включён: user_id -> подпись кнопки или None (пользователь не
+# допущен). None (по умолчанию) или user_id=None — меню в точности прежнее.
+ESIM_MENU_LABEL_FOR: Callable[[int], str | None] | None = None
 
 
-def main_menu_keyboard(*, is_trusted: bool = False) -> list[list[Button]]:
+def _esim_menu_label(user_id: int | None) -> str | None:
+    hook = ESIM_MENU_LABEL_FOR
+    if hook is None or user_id is None:
+        return None
+    try:
+        return hook(user_id)
+    except Exception:  # noqa: BLE001 - сбой раздела eSIM не ломает главное меню
+        return None
+
+
+def main_menu_keyboard(*, is_trusted: bool = False, user_id: int | None = None) -> list[list[Button]]:
     """is_trusted — управляет SEARCH_LABEL/STATISTICS_LABEL, доступными
     только trusted_operator_user_ids (см. reader/public_bot/handlers.py —
     единственное место, откуда сюда приходит True):
@@ -186,7 +198,10 @@ def main_menu_keyboard(*, is_trusted: bool = False) -> list[list[Button]]:
 
     "📸 Проверить протокол" (PROTOCOL_CHECK_LABEL) в меню БОЛЬШЕ НЕ
     показывается (скрыта); сам flow не удалён — текст этой кнопки по-прежнему
-    распознаётся в ConversationController._handle_menu_label."""
+    распознаётся в ConversationController._handle_menu_label.
+
+    user_id — для кнопки раздела eSIM (только допущенным, см. ESIM_MENU_LABEL_FOR)."""
+    esim_label = _esim_menu_label(user_id)
     rows = [
         [Button.text(ADD_CAR_LABEL, resize=True), Button.text(MY_CARS_LABEL, resize=True)],
         # ОСАГО выше, межстрановой переход на штрафы ниже (см. задачу
@@ -199,15 +214,15 @@ def main_menu_keyboard(*, is_trusted: bool = False) -> list[list[Button]]:
         # (менеджеры работают через группу поддержки, см. reader/protocol_support).
         rows.append([Button.text(STATISTICS_LABEL, resize=True), Button.text(SEARCH_LABEL, resize=True)])
         rows.append([Button.text(HELP_LABEL, resize=True), Button.text(TURKEY_BOT_LINK_LABEL, resize=True)])
-        if ESIM_MENU_LABEL:
-            rows.append([Button.text(ESIM_MENU_LABEL, resize=True)])
+        if esim_label:
+            rows.append([Button.text(esim_label, resize=True)])
         return rows
     # Пользователь: «👨‍💼 Оператор» — на месте «ℹ️ Справка» (сразу под
     # «🔎 Проверить сейчас»), «ℹ️ Справка» — отдельной последней строкой.
     rows.append([Button.text(OPERATOR_LABEL, resize=True), Button.text(TURKEY_BOT_LINK_LABEL, resize=True)])
     last = [Button.text(HELP_LABEL, resize=True)]
-    if ESIM_MENU_LABEL:
-        last.append(Button.text(ESIM_MENU_LABEL, resize=True))
+    if esim_label:
+        last.append(Button.text(esim_label, resize=True))
     rows.append(last)
     return rows
 

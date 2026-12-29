@@ -257,7 +257,8 @@ def register(
         trusted = controller.is_trusted(event.sender_id)
         if await handle_private_support(
             event, support, is_trusted=trusted, reset_state=lambda: controller.reset_conversation(event.chat_id),
-            main_menu=main_menu_keyboard(is_trusted=trusted), main_menu_text=START_GREETING_TEXT,
+            main_menu=main_menu_keyboard(is_trusted=trusted, user_id=event.sender_id),
+            main_menu_text=START_GREETING_TEXT,
         ):
             return
 
@@ -271,8 +272,9 @@ def register(
             await _notify_manager_new_user(event, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
 
-        # «📶 Интернет в Грузии» и /start esim_<код> — раздел eSIM (без номера авто).
-        if esim is not None and esim.wants_message(text):
+        # «📶 Интернет в Грузии» и /start esim_<код> — раздел eSIM (без номера авто),
+        # только для допущенных: у остальных текст идёт в логику штрафов как раньше.
+        if esim is not None and esim.wants_message(text, event.sender_id):
             await esim.handle_message(event, is_trusted=is_trusted)
             return
 
@@ -1070,7 +1072,7 @@ async def _send_reply(
     ни одним существующим call site'ом."""
     buttons = None
     if reply.show_main_menu:
-        buttons = main_menu_keyboard(is_trusted=is_trusted)
+        buttons = main_menu_keyboard(is_trusted=is_trusted, user_id=getattr(event, "sender_id", None))
     elif reply.add_car_confirm_plate is not None:
         buttons = add_car_confirm_keyboard(
             reply.add_car_confirm_plate, client_name_button=getattr(reply, "add_car_client_name_button", False),

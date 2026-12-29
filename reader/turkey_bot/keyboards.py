@@ -16,6 +16,7 @@ TurkeyUserCarsRepository.get_owned_car(car_id, telegram_user_id=
 event.sender_id), тот же принцип, что и раньше."""
 
 import re
+from collections.abc import Callable
 
 from telethon import Button
 
@@ -107,12 +108,25 @@ def cancel_keyboard() -> list[list[Button]]:
     return [[Button.inline(CANCEL_BUTTON_LABEL, CANCEL_CALLBACK_DATA)]]
 
 
-# «📶 Интернет в Турции» (reader/esim_shop): main.py ставит подпись, только если
-# TURKEYBOT_ESIM_ENABLED включён. None (по умолчанию) — меню в точности прежнее.
-ESIM_MENU_LABEL: str | None = None
+# «📶 Интернет в Турции» (reader/esim_shop): main.py ставит функцию, только если
+# TURKEYBOT_ESIM_ENABLED включён: user_id -> подпись кнопки или None (пользователь не
+# допущен). None (по умолчанию) или user_id=None — меню в точности прежнее.
+ESIM_MENU_LABEL_FOR: Callable[[int], str | None] | None = None
 
 
-def main_menu_keyboard(*, is_trusted: bool = False, is_admin: bool = False) -> list[list[Button]]:
+def _esim_menu_label(user_id: int | None) -> str | None:
+    hook = ESIM_MENU_LABEL_FOR
+    if hook is None or user_id is None:
+        return None
+    try:
+        return hook(user_id)
+    except Exception:  # noqa: BLE001 - сбой раздела eSIM не ломает главное меню
+        return None
+
+
+def main_menu_keyboard(
+    *, is_trusted: bool = False, is_admin: bool = False, user_id: int | None = None,
+) -> list[list[Button]]:
     """Макет обычного пользователя:
       ROW 1: ADD_CAR_LABEL | MY_CARS_LABEL
       ROW 2: CHECK_NOW_LABEL | OSAGO_TR_LABEL
@@ -138,15 +152,18 @@ def main_menu_keyboard(*, is_trusted: bool = False, is_admin: bool = False) -> l
     доступен через handle_stop_monitoring(), просто без кнопки в меню.
 
     "🇬🇪 Штрафы Грузии" — обычная reply-кнопка (см. georgian_bot_link_keyboard
-    докстрок ниже про то, почему она не может сама быть URL-кнопкой)."""
+    докстрок ниже про то, почему она не может сама быть URL-кнопкой).
+
+    user_id — для кнопки раздела eSIM (только допущенным, см. ESIM_MENU_LABEL_FOR)."""
+    esim_label = _esim_menu_label(user_id)
     rows = [[Button.text(ADD_CAR_LABEL, resize=True), Button.text(MY_CARS_LABEL, resize=True)]]
     if is_trusted:
         # Меню менеджера НЕ меняется: «👨‍💼 Оператор» — только у пользователей.
         rows.append([Button.text(CHECK_NOW_LABEL, resize=True), Button.text(SEARCH_LABEL, resize=True)])
         rows.append([Button.text(STATISTICS_LABEL, resize=True), Button.text(OSAGO_TR_LABEL, resize=True)])
         rows.append([Button.text(HELP_LABEL, resize=True), Button.text(GEORGIAN_BOT_LINK_LABEL, resize=True)])
-        if ESIM_MENU_LABEL:
-            rows.append([Button.text(ESIM_MENU_LABEL, resize=True)])
+        if esim_label:
+            rows.append([Button.text(esim_label, resize=True)])
         if is_admin:
             rows.append([
                 Button.text(texts.ORPHAN_LINKS_LABEL, resize=True),
@@ -158,8 +175,8 @@ def main_menu_keyboard(*, is_trusted: bool = False, is_admin: bool = False) -> l
     rows.append([Button.text(CHECK_NOW_LABEL, resize=True), Button.text(OSAGO_TR_LABEL, resize=True)])
     rows.append([Button.text(OPERATOR_LABEL, resize=True), Button.text(GEORGIAN_BOT_LINK_LABEL, resize=True)])
     last = [Button.text(HELP_LABEL, resize=True)]
-    if ESIM_MENU_LABEL:
-        last.append(Button.text(ESIM_MENU_LABEL, resize=True))
+    if esim_label:
+        last.append(Button.text(esim_label, resize=True))
     rows.append(last)
     if is_admin:
         # Администратор (не менеджер) — «🔗 Привязки без менеджера».
