@@ -25,9 +25,11 @@ Meta — и формат запроса Deauthorize. Поэтому подпис
     /, /threads                          — описание приложения (docs/threads/legal/index.html)
     /threads/terms                       — условия использования
     /threads/review                      — страница для проверяющего Meta (review_demo.py; поиск — POST)
+    /threads/review/connect, POST /threads/review/logout — вход через Threads и выход (только память процесса)
     /threads/privacy                     — политика конфиденциальности (docs/threads/legal)
     /threads/data-deletion-instructions  — инструкция по удалению данных
-    /threads/oauth/callback              — redirect URI окна авторизации (код → data/threads/oauth_code.txt)
+    /threads/oauth/callback              — redirect URI окна авторизации (код оператора → data/threads/oauth_code.txt;
+                                           state страницы ревьюера → обмен на токен вошедшего, только в памяти)
     POST /threads/deauthorize, POST /threads/data-deletion, /threads/deletion-status
 
 Локальная проверка (НЕ боевой сервер, без HTTPS):
@@ -138,6 +140,7 @@ class Response:
     status: int
     content_type: str
     body: str
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 LEGAL_DIR = Path(__file__).resolve().parent.parent.parent / "docs" / "threads" / "legal"
@@ -150,7 +153,7 @@ LEGAL_PAGES = {
 class MetaCallbackHandler:
     def __init__(self, *, app_secrets: list[bytes], token_file: Path, deletion_log: Path, status_base_url: str,
                  on_revoke=None, clock=lambda: datetime.now(timezone.utc), legal_dir: Path = LEGAL_DIR,
-                 is_review_state=None, legal: LegalDetails | None = None):
+                 is_review_state=None, legal: LegalDetails | None = None, on_user_forget=None):
         self._secrets = [s for s in app_secrets if s]
         self._token_file = Path(token_file)
         self._log = Path(deletion_log)
@@ -167,9 +170,12 @@ class MetaCallbackHandler:
         # доступа ДРУГИМ пользователем приложения (тестировщик, проверяющий
         # Meta) не должен стирать токен оператора.
         self._owner_file = self._token_file.parent / "token_owner"
-        # Авторизация со страницы ревьюера (review_demo.ReviewDemo.is_review_state):
-        # код проверяющего не сохраняется и не обменивается.
+        # Авторизация со страницы ревьюера (review_demo.ReviewDemo.is_review_state)
+        # обрабатывает сама страница (serve → review.callback); сюда такой код
+        # попадает, только если страница не подключена, — он не сохраняется.
         self._is_review_state = is_review_state
+        # (user_id) -> None: отзыв доступа удаляет сессии страницы ревьюера в памяти.
+        self._on_user_forget = on_user_forget
 
     def legal_page(self, name: str) -> Response:
         """Публичные страницы для App Review: политика и инструкция по удалению."""
@@ -190,10 +196,9 @@ class MetaCallbackHandler:
         code = (params.get("code") or [""])[0].split("#", 1)[0].strip()
         state = (params.get("state") or [""])[0].split("#", 1)[0].strip()
         if code and self._is_review_state is not None and self._is_review_state(state):
-            return Response(200, "text/html; charset=utf-8", _page(
-                "Threads account connected (review)",
-                "Authorization completed. For this demo the authorization code is not stored or exchanged. "
-                "Return to /threads/review to continue."))
+            return Response(400, "text/html; charset=utf-8", _page(
+                "Authorization not accepted",
+                "This authorization was not completed. Please start again from /threads/review."))
         expected = self._state_file.read_text(encoding="utf-8").strip() if self._state_file.exists() else ""
         if not code or not expected or not hmac.compare_digest(state.encode(), expected.encode()) \
                 or len(code) > 2048:
@@ -230,6 +235,8 @@ class MetaCallbackHandler:
         return not owner or str(payload.get("user_id", "")) == owner
 
     def _forget_token(self, payload: dict) -> None:
+        if self._on_user_forget is not None:
+            self._on_user_forget(str(payload.get("user_id", "")))
         if not self._is_token_owner(payload):
             return          # о пользователе, кроме владельца токена, мы ничего не храним
         self._token_file.unlink(missing_ok=True)
@@ -286,7 +293,8 @@ def _page(title: str, text: str) -> str:
             f"<body><h1>{escape(title)}</h1><p>{escape(text)}</p></body></html>")
 
 
-def handler_from_env(root: Path, *, on_revoke=None, is_review_state=None) -> MetaCallbackHandler:
+def handler_from_env(root: Path, *, on_revoke=None, is_review_state=None,
+                     on_user_forget=None) -> MetaCallbackHandler:
     """Секреты — только из окружения (THREADS_APP_SECRET и, на случай если
     вызовы подписаны секретом приложения Meta, META_APP_SECRET)."""
     secrets_list = [os.environ.get(name, "").encode("utf-8") for name in ("THREADS_APP_SECRET", "META_APP_SECRET")]
@@ -294,22 +302,25 @@ def handler_from_env(root: Path, *, on_revoke=None, is_review_state=None) -> Met
         app_secrets=secrets_list, token_file=root / "data" / "threads" / "token.json",
         deletion_log=root / "data" / "threads" / "deletion_requests.jsonl",
         status_base_url=os.environ.get("THREADS_CALLBACK_BASE_URL", "http://127.0.0.1:8099"), on_revoke=on_revoke,
-        is_review_state=is_review_state, legal=LegalDetails.from_env(),
+        is_review_state=is_review_state, legal=LegalDetails.from_env(), on_user_forget=on_user_forget,
     )
 
 
-def static_get(handler: MetaCallbackHandler, raw_path: str, review=None) -> Response | None:
+def review_response(reply) -> Response:
+    return Response(reply.status, "text/html; charset=utf-8", reply.body, tuple(reply.headers))
+
+
+def static_get(handler: MetaCallbackHandler, raw_path: str, review=None, cookies: str = "") -> Response | None:
     """Страницы без побочных эффектов (GET и HEAD): описание, юридические
     страницы, статус удаления, страница ревьюера. None — маршрут не из них
-    (redirect OAuth пишет код, поэтому на HEAD не отвечает)."""
+    (redirect OAuth пишет код или обменивает его, поэтому на HEAD не отвечает)."""
     from urllib.parse import urlparse
     parsed = urlparse(raw_path)
     path = parsed.path.rstrip("/")
     if path == "/threads/deletion-status":
         return handler.status_page((parse_qs(parsed.query).get("code") or [""])[0])
     if path == "/threads/review" and review is not None:
-        status, html = review.page()
-        return Response(status, "text/html; charset=utf-8", html)
+        return review_response(review.page(cookies))
     if path in ("", "/threads"):
         return handler.legal_page("home")
     if path.startswith("/threads/") and path.removeprefix("/threads/") in LEGAL_PAGES:
@@ -327,6 +338,8 @@ def serve(handler: MetaCallbackHandler, port: int, review=None) -> None:  # prag
             self.send_response(resp.status)
             self.send_header("Content-Type", resp.content_type)
             self.send_header("Content-Length", str(len(data)))
+            for name, value in resp.headers:
+                self.send_header(name, value)
             self.end_headers()
             if body:
                 self.wfile.write(data)
@@ -350,17 +363,28 @@ def serve(handler: MetaCallbackHandler, port: int, review=None) -> None:  # prag
                 self._reply(handler.data_deletion(body))
             elif path == "/threads/review" and review is not None:
                 import asyncio
-                status, html = asyncio.run(review.submit(body))
-                self._reply(Response(status, "text/html; charset=utf-8", html))
+                self._reply(review_response(asyncio.run(review.submit(body, self.headers.get("Cookie", "")))))
+            elif path == "/threads/review/logout" and review is not None:
+                self._reply(review_response(review.logout(self.headers.get("Cookie", ""))))
             else:
                 self._reply(Response(404, "text/plain", "not found"))
 
         def do_GET(self):
             parsed = urlparse(self.path)
-            if parsed.path.rstrip("/") == "/threads/oauth/callback":
-                self._reply(handler.oauth_callback(parsed.query))
+            path = parsed.path.rstrip("/")
+            cookies = self.headers.get("Cookie", "")
+            if path == "/threads/oauth/callback":
+                state = (parse_qs(parsed.query).get("state") or [""])[0].split("#", 1)[0].strip()
+                if review is not None and review.is_review_state(state):
+                    import asyncio
+                    self._reply(review_response(asyncio.run(review.callback(parsed.query, cookies))))
+                else:
+                    self._reply(handler.oauth_callback(parsed.query))
                 return
-            self._reply(static_get(handler, self.path, review) or Response(404, "text/plain", "not found"))
+            if path == "/threads/review/connect" and review is not None:
+                self._reply(review_response(review.connect()))
+                return
+            self._reply(static_get(handler, self.path, review, cookies) or Response(404, "text/plain", "not found"))
 
         def log_message(self, *args):   # без IP и параметров в логе
             return
@@ -379,31 +403,84 @@ def main() -> None:  # pragma: no cover
         load_dotenv(root / ".env")          # THREADS_APP_SECRET и др. — как у остальных процессов
         review = review_from_env(root)
         handler = handler_from_env(root, on_revoke=_revoke_rights(root),
-                                   is_review_state=review.is_review_state)
+                                   is_review_state=review.is_review_state, on_user_forget=review.forget_user)
         serve(handler, args.port, review=review)
 
 
+class ReviewAuthError(Exception):
+    """Threads не выдал токен по коду со страницы ревьюера (деталей не показываем)."""
+
+
+def make_review_exchange(api, app_id: str, secret: str, redirect_uri: str, *, transport=None):
+    """Код со страницы ревьюера → краткосрочный токен ВОШЕДШЕГО пользователя и
+    его username (GET /me, threads_basic). Токен возвращается вызывающему и
+    живёт только в памяти; здесь ничего не пишется и не логируется."""
+    from reader.threads_monitor.review_demo import Connected
+
+    async def exchange(code: str) -> Connected:
+        import httpx
+        async with httpx.AsyncClient(timeout=30, transport=transport) as http:
+            r = await http.post(f"{api.base_url}/oauth/access_token", data={
+                "client_id": app_id, "client_secret": secret, "code": code,
+                "grant_type": "authorization_code", "redirect_uri": redirect_uri,
+            })
+            if r.status_code != 200:
+                raise ReviewAuthError(f"HTTP {r.status_code}")
+            data = json.loads(r.text, parse_int=str)      # user_id — длинное число
+            token = str(data.get("access_token") or "") if isinstance(data, dict) else ""
+            if not token:
+                raise ReviewAuthError("no access token")
+            user_id = str(data.get("user_id") or "")
+            username = ""
+            me = await http.get(f"{api.base_url}/{api.api_version}/me", params={"fields": "id,username"},
+                                headers={"Authorization": f"Bearer {token}"})
+            if me.status_code == 200:
+                profile = json.loads(me.text, parse_int=str)
+                if isinstance(profile, dict):
+                    username = str(profile.get("username") or "")
+                    user_id = user_id or str(profile.get("id") or "")
+            expires = str(data.get("expires_in") or "")
+        return Connected(token, user_id, username, int(expires) if expires.isdigit() else None)
+
+    return exchange
+
+
+def make_review_search(api, *, transport=None):
+    """Поиск страницы ревьюера токеном вошедшего пользователя: одна страница
+    до 25 публикаций, ссылка «Open in Threads»; результаты не сохраняются."""
+    from reader.threads_monitor.review_demo import TokenExpired
+
+    async def search(token: str, query: str) -> list:
+        import httpx
+        from reader.threads_monitor.api_client import ThreadsApiClient, ThreadsTokenInvalid
+        async with httpx.AsyncClient(transport=transport) as http:
+            client = ThreadsApiClient(http, replace(api, max_pages_per_query=1), lambda: token, with_permalink=True)
+            try:
+                return (await client.keyword_search(query, search_type="TOP", limit=25)).posts
+            except ThreadsTokenInvalid:
+                raise TokenExpired() from None
+
+    return search
+
+
 def review_from_env(root: Path):  # pragma: no cover — обвязка процесса
-    """Страница ревьюера: поиск — токеном бизнес-аккаунта из data/threads/token.json,
-    только при заданном THREADS_REVIEW_ACCESS_CODE."""
+    """Страница ревьюера: вход через Threads, поиск — краткосрочным токеном
+    ВОШЕДШЕГО пользователя (только память процесса). Токен бизнес-аккаунта
+    странице не нужен. THREADS_REVIEW_PAGE=off выключает вход и поиск
+    (например, после одобрения)."""
+    from reader.threads_monitor.config import load_threads_config
     from reader.threads_monitor.review_demo import ReviewDemo
 
-    async def search(query: str) -> list:
-        import httpx
-        from reader.threads_monitor.api_client import ThreadsApiClient
-        from reader.threads_monitor.config import load_threads_config
-        from reader.threads_monitor.token_store import TokenStore
-        cfg = load_threads_config(root / "config" / "threads_directions.yaml", root=root)
-        tokens = TokenStore(cfg.resolve(cfg.api.token.file), env_var=cfg.api.token.env_var,
-                            expires_env_var=cfg.api.token.expires_at_env_var)
-        async with httpx.AsyncClient() as http:
-            client = ThreadsApiClient(http, replace(cfg.api, max_pages_per_query=1), tokens.current_token,
-                                      with_permalink=True)
-            return (await client.keyword_search(query, search_type="TOP", limit=25)).posts
-
+    cfg = load_threads_config(root / "config" / "threads_directions.yaml", root=root)
+    app_id = os.environ.get("THREADS_APP_ID", "")
+    secret = os.environ.get("THREADS_APP_SECRET", "")
+    redirect = os.environ.get("THREADS_REDIRECT_URI", "")
+    enabled = os.environ.get("THREADS_REVIEW_PAGE", "on").strip().lower() not in ("off", "0", "false", "no")
     return ReviewDemo(
-        search=search, access_code=os.environ.get("THREADS_REVIEW_ACCESS_CODE", ""),
-        app_id=os.environ.get("THREADS_APP_ID", ""), redirect_uri=os.environ.get("THREADS_REDIRECT_URI", ""),
+        exchange=make_review_exchange(cfg.api, app_id, secret, redirect) if enabled and secret else None,
+        search_with=make_review_search(cfg.api) if enabled else None,
+        app_id=app_id if enabled else "", redirect_uri=redirect,
+        secure_cookies=os.environ.get("THREADS_CALLBACK_BASE_URL", "").startswith("https://"),
     )
 
 
