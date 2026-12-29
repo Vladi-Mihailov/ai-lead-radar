@@ -6,7 +6,9 @@ id доставок, id пользователей и типы ошибок. Ф�
 - на логгеры раздела — всё: коды активации (`LPA:1$…`), коды привязки (`esim_<код>`,
   `esim:claim:<код>`), значения ключей и заголовков доступа, `phk_…`, длинные токены/base64;
 - на логгер httpx (общий для всего бота) — только конкретные шаблоны eSIM, без «длинных токенов»,
-  чтобы не менять журнал других частей бота.
+  чтобы не менять журнал других частей бота;
+- на `reader.esim_shop.stars.charges` (предупреждения с id платежа Stars для разбора и возврата) — тоже
+  только конкретные шаблоны: длинный telegram_payment_charge_id должен остаться читаемым.
 Запросы к сервису заказов и так не несут секретов в URL (всё в теле), поэтому строка httpx
 «HTTP Request: POST http://127.0.0.1:18090/v1/…» остаётся как есть.
 """
@@ -53,7 +55,7 @@ _ESIM_LOGGERS = ("reader.esim_shop", "reader.esim_shop.shop", "reader.esim_shop.
 
 
 def install_esim_log_redaction() -> None:
-    targets = [(name, True) for name in _ESIM_LOGGERS] + [("httpx", False)]
+    targets = [(name, True) for name in _ESIM_LOGGERS] + [("httpx", False), ("reader.esim_shop.stars.charges", False)]
     for name, strict in targets:
         target = logging.getLogger(name)
         if not any(isinstance(f, EsimRedactFilter) for f in target.filters):

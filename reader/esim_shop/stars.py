@@ -21,7 +21,10 @@
   возврат (CHARGE_ALREADY_REFUNDED) — не ошибка;
 - возврат, сделанный мимо сервиса (служебное сообщение о возврате в чате), — POST
   /v1/payments/stars/refunded с теми же повторами.
-В лог не пишутся payload, id платежей и ключи — только id пользователя и итог.
+В лог не пишутся payload и ключи. id платежа (telegram_payment_charge_id) — только в одном предупреждении о
+платеже, который сервис записал, но не принял как оплату заказа (orphan, review, late, unknown_order) или уже
+знал (duplicate): по нему администратор находит платёж для возврата (логгер `reader.esim_shop.stars.charges`
+без маскировки длинных строк). В остальных строках — только id пользователя и итог.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from telethon.tl import functions, types
 
 logger = logging.getLogger(__name__)
+charges_logger = logging.getLogger(__name__ + ".charges")   # строки с id платежа (см. docstring)
 
 CURRENCY = "XTR"
 PRECHECKOUT_DEADLINE_SECONDS = 7.0     # Telegram ждёт ответ 10 с; запас на сам ответ
@@ -67,8 +71,11 @@ BACKFILL_INTERVAL_SECONDS = 600.0
 _BACKFILL_LOOKBACK_SECONDS = 7 * 24 * 3600
 _BACKFILL_PAGES = 5
 _ALREADY_REFUNDED = "CHARGE_ALREADY_REFUNDED"
-DONE_STATUSES = frozenset({"accepted", "duplicate", "review", "late", "unknown_order", "recorded"})
-_WARN_STATUSES = frozenset({"review", "late", "unknown_order"})
+# Контракт v2 (5.3): orphan — платёж без заказа этого бота сохранён сервисом для возврата администратором;
+# duplicate — этот charge id уже принят. Всё это «записано»: больше не отправлять.
+DONE_STATUSES = frozenset({"accepted", "duplicate", "review", "late", "orphan", "unknown_order", "recorded"})
+_WARN_STATUSES = frozenset({"review", "late", "orphan", "unknown_order"})
+_WARN_PAYMENT_STATUSES = _WARN_STATUSES | {"duplicate"}
 
 
 # --- данные -------------------------------------------------------------------------------------------
@@ -157,7 +164,7 @@ class StarsRefundNotice:
 
 @dataclass(frozen=True)
 class ConfirmOutcome:
-    """status: accepted | duplicate | review | late | unknown_order | recorded — сервис записал,
+    """status: accepted | duplicate | review | late | orphan | unknown_order | recorded — сервис записал,
     больше не отправлять; retry — повторить позже."""
     status: str
     ref: str | None = None
@@ -224,12 +231,14 @@ class HttpStarsBackend:
 
 
 def _outcome(status: int, data: Any, *, default: str) -> ConfirmOutcome:
-    """200 — записано (статус из ответа), 404 — сервис не знает заказ; всё остальное — повтор."""
+    """200 — записано (статус из ответа: accepted/duplicate/review/late/orphan…); 404 с
+    {"error": "unknown_order"} — сервис первой версии контракта v2 не знает заказ (теперь это 200 orphan).
+    Всё остальное (сеть, 5xx, 400/422, 404 без этого тела — например, нет маршрута) — повтор."""
     ref = data.get("ref") if isinstance(data, dict) and isinstance(data.get("ref"), str) else None
     if status == 200:
         reported = data.get("status") if isinstance(data, dict) else None
         return ConfirmOutcome(reported if reported in DONE_STATUSES else default, ref)
-    if status == 404:
+    if status == 404 and isinstance(data, dict) and data.get("error") == "unknown_order":
         return ConfirmOutcome("unknown_order", ref)
     return ConfirmOutcome("retry")
 
@@ -481,7 +490,14 @@ class StarsPayments:
         if outcome.done:
             if not self.spool.mark(item, "done", now, result=outcome.status, attempts=attempts):
                 return                                 # уже записана другим путём
-            if outcome.status in _WARN_STATUSES:
+            if isinstance(item, StarsPayment) and outcome.status in _WARN_PAYMENT_STATUSES:
+                # Одно предупреждение с id платежа: по нему администратор найдёт платёж (возврат — раздел 5.4).
+                charges_logger.warning(
+                    "eSIM Stars: платёж %s пользователя %s записан сервисом со статусом %s — %s",
+                    item.telegram_charge_id, item.user_id, outcome.status,
+                    "уже был принят, повтор безопасен" if outcome.status == "duplicate"
+                    else "eSIM не покупается, нужен разбор (возможен возврат)")
+            elif outcome.status in _WARN_STATUSES:
                 logger.warning("eSIM Stars: %s пользователя %s записана сервисом со статусом %s — нужен разбор",
                                what, item.user_id, outcome.status)
             else:

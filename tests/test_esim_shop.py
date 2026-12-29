@@ -993,12 +993,26 @@ async def test_confirm_statuses_and_stuck_payments(tmp_path, caplog):
     for index, (reply, expected) in enumerate([((200, {"ok": True, "status": "duplicate"}), "duplicate"),
                                                ((200, {"ok": True, "status": "review"}), "review"),
                                                ((200, {"ok": True, "status": "late"}), "late"),
+                                               ((200, {"ok": True, "status": "orphan", "ref": None}), "orphan"),
                                                ((404, {"error": "unknown_order"}), "unknown_order")]):
         orders.payment_replies = [reply]
         payment = StarsPayments.payment_from_update(_payment_update(charge=f"tg-charge-{index}"))
         assert await shop.stars.on_payment(payment) == expected
-        assert shop.stars.spool.state(f"tg-charge-{index}") == "done"
+        assert shop.stars.spool.state(f"tg-charge-{index}") == "done"           # done: no retry
+    assert len(orders.calls_to("/v1/payments/stars/confirm")) == 5
     assert "статусом review" in caplog.text and "статусом unknown_order" in caplog.text
+    # orphan / duplicate: exactly one WARNING each, with the charge id (for the admin refund) and no payload.
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert [r.getMessage() for r in warnings if "tg-charge-3" in r.getMessage()] == [
+        f"eSIM Stars: платёж tg-charge-3 пользователя {USER} записан сервисом со статусом orphan — "
+        "eSIM не покупается, нужен разбор (возможен возврат)"]
+    assert len([r for r in warnings if "tg-charge-0" in r.getMessage() and "duplicate" in r.getMessage()]) == 1
+    assert PAYLOAD not in caplog.text
+    # A long charge id stays readable once redaction is installed (the strict filter would mask >= 48 chars).
+    long_charge = "stx" + "A1b2C3d4" * 10
+    orders.payment_replies = [(200, {"ok": True, "status": "orphan"})]
+    await shop.stars.on_payment(StarsPayments.payment_from_update(_payment_update(charge=long_charge)))
+    assert long_charge in caplog.text
 
     # Сервис долго недоступен: повторы не прекращаются (пауза до 1 ч), через 72 ч — одна ошибка в журнал,
     # и только после очередной попытки (без попытки запись не бросается).
@@ -1132,10 +1146,14 @@ async def test_http_stars_backend_maps_statuses(tmp_path):
     payment = StarsPayments.payment_from_update(_payment_update())
     statuses = []
     for reply in [(200, {"ok": True, "status": "accepted", "ref": "C-1"}), (200, {"ok": True, "status": "duplicate"}),
-                  (200, {"ok": True}), (404, {}), (422, {}), (401, {}), (429, {}), (500, {}), "down"]:
+                  (200, {"ok": True, "status": "orphan", "ref": None}), (200, {"ok": True}),
+                  (404, {"error": "unknown_order"}), (404, {"detail": "Not Found"}), (400, {}), (422, {}), (401, {}),
+                  (429, {}), (500, {}), "down"]:
         orders.payment_replies = [reply]
         statuses.append((await backend.confirm_payment(payment)).status)
-    assert statuses == ["accepted", "duplicate", "accepted", "unknown_order", "retry", "retry", "retry", "retry", "retry"]
+    # 404 without {"error": "unknown_order"} (e.g. a build without the route) and 400 are retried, never dropped.
+    assert statuses == ["accepted", "duplicate", "orphan", "accepted", "unknown_order", "retry", "retry", "retry",
+                        "retry", "retry", "retry", "retry"]
     orders.payment_replies = [(200, {"ok": True, "status": "accepted", "ref": "C-1"})]
     assert (await backend.confirm_payment(payment)).ref == "C-1"
     orders.precheckout = (200, {"ok": True})
@@ -1145,6 +1163,7 @@ async def test_http_stars_backend_maps_statuses(tmp_path):
     orders.refund_replies = [(200, {"ok": True, "status": "duplicate"})]
     assert (await backend.report_refund(refund)).status == "duplicate"
     assert ConfirmOutcome("retry").done is False and ConfirmOutcome("late").done is True
+    assert ConfirmOutcome("orphan").done is True and ConfirmOutcome("duplicate").done is True
 
 
 def test_spool_is_idempotent_by_kind_and_charge_id(tmp_path):
@@ -1202,7 +1221,8 @@ async def test_background_retry_skips_a_payment_the_handler_is_still_sending(tmp
     handler = asyncio.ensure_future(shop.stars.on_payment(StarsPayments.payment_from_update(_payment_update())))
     await asyncio.sleep(0)
     now[0] += 600                                    # far beyond the 60 s reservation
-    assert await shop.stars.retry_due() == 0 and calls == [CHARGE]
+    # (a timeout, not a hang, if the background retry wrongly waits on the same payment)
+    assert await asyncio.wait_for(shop.stars.retry_due(), 2) == 0 and calls == [CHARGE]
     release.set()
     assert await handler == "accepted" and shop.stars.spool.state(CHARGE) == "done"
     now[0] += 600
@@ -1563,7 +1583,7 @@ async def test_double_tap_is_served_once_per_user(tmp_path):
     second = FakeCallbackEvent(b"esim:c:5_30:539")
     task = asyncio.ensure_future(shop.handle_callback(first, is_trusted=False))
     await asyncio.sleep(0)
-    await shop.handle_callback(second, is_trusted=False)
+    await asyncio.wait_for(shop.handle_callback(second, is_trusted=False), 2)   # answered at once
     assert second.calls == [("answer", (BUSY_TOAST,), {})] and BUSY_TOAST == "Подождите…"
     other = FakeCallbackEvent(b"esim:my", sender_id=42)                 # another user is not blocked
     shop.settings = type(shop.settings)(**{**shop.settings.__dict__, "allowed_ids": frozenset({USER, 42})})
