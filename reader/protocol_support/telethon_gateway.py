@@ -10,6 +10,7 @@
   вызывается в начале обычного обработчика: True — сообщение обработано
   здесь и в обычную логику проверки штрафов/дорог не идёт."""
 
+import dataclasses
 import logging
 from collections.abc import Callable
 
@@ -68,9 +69,13 @@ def _display_name(sender) -> str | None:
 
 
 class TelethonSupportGateway:
-    def __init__(self, client, *, user_main_menu: Callable[[], list]):
+    def __init__(self, client, *, user_main_menu: Callable[[], list],
+                 user_main_menu_for: Callable[[int], list] | None = None):
+        """user_main_menu_for(user_id) — меню именно этого пользователя (например, с кнопкой
+        раздела, доступного не всем); не задано — user_main_menu(), как раньше."""
         self._client = client
         self._user_main_menu = user_main_menu
+        self._user_main_menu_for = user_main_menu_for
 
     async def post_to_group(self, chat_id: int, text: str, *, media: object | None, close_dialog_id: int,
                             reply_to: int | None) -> int:
@@ -84,7 +89,12 @@ class TelethonSupportGateway:
 
     async def send_to_user(self, user_id: int, text: str, *, media: object | None = None,
                            main_menu: bool = False) -> None:
-        buttons = self._user_main_menu() if main_menu else None
+        if not main_menu:
+            buttons = None
+        elif self._user_main_menu_for is not None:
+            buttons = self._user_main_menu_for(user_id)
+        else:
+            buttons = self._user_main_menu()
         if media is not None:
             await self._client.send_file(user_id, media, caption=text, buttons=buttons)
         else:
@@ -135,9 +145,12 @@ def register_support_group_handlers(client, service: ProtocolSupportService) -> 
 
 
 async def handle_private_support(event, support: ProtocolSupportService | None, *, is_trusted: bool,
-                                 reset_state: Callable[[], None], main_menu: list, main_menu_text: str) -> bool:
+                                 reset_state: Callable[[], None], main_menu: list, main_menu_text: str,
+                                 forward_text: Callable[[str], str] | None = None) -> bool:
     """True — сообщение обработано режимом оператора (в обычную логику бота
-    не передавать). Менеджеры (trusted) кнопки «Оператор» не имеют."""
+    не передавать). Менеджеры (trusted) кнопки «Оператор» не имеют.
+    forward_text — что переслать менеджерам вместо текста клиента (например, без одноразового кода
+    из ссылки /start esim_<код>); не задано — текст как есть."""
     text = (getattr(event, "raw_text", None) or "").strip()
     user_id = event.sender_id
 
@@ -164,6 +177,8 @@ async def handle_private_support(event, support: ProtocolSupportService | None, 
         return True
 
     message = message_from_event(event)
+    if forward_text is not None and message.text:
+        message = dataclasses.replace(message, text=forward_text(message.text))
     if message.kind == KIND_UNSUPPORTED:
         await event.respond(texts.UNSUPPORTED_USER_TEXT, buttons=operator_chat_keyboard())
         return True

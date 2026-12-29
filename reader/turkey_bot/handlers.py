@@ -86,8 +86,12 @@ def register(
     controller: ConversationController,
     known_users_repository: TurkeyBotKnownUsersRepository | None = None,
     support: ProtocolSupportService | None = None,
+    esim=None,
 ) -> None:
-    """Регистрирует NewMessage/CallbackQuery handlers на уже
+    """esim — reader.esim_shop.EsimShop или None (раздел «📶 Интернет в Турции»
+    выключен: обработчики ведут себя в точности как раньше).
+
+    Регистрирует NewMessage/CallbackQuery handlers на уже
     сконфигурированном bot-mode TelegramClient (см.
     reader/turkey_bot/main.py)."""
 
@@ -109,9 +113,14 @@ def register(
         # «👨‍💼 Оператор» / открытый диалог с оператором — раньше обычной
         # логики (в т.ч. раньше «голого номера» как запроса проверки).
         trusted = controller.is_trusted(event.sender_id)
+        # Ссылка /start esim_<код> при открытом диалоге с оператором: допущенному — сразу в раздел eSIM,
+        # остальным — менеджерам уходит только «/start» (одноразовый код в группу не попадает).
+        if esim is not None and await esim.handle_claim_during_support(event, support, is_trusted=trusted):
+            return
         if await handle_private_support(
             event, support, is_trusted=trusted, reset_state=lambda: controller.reset_conversation(event.chat_id),
-            main_menu=main_menu_keyboard(is_trusted=trusted), main_menu_text=MAIN_MENU_TEXT,
+            main_menu=main_menu_keyboard(is_trusted=trusted, user_id=event.sender_id), main_menu_text=MAIN_MENU_TEXT,
+            forward_text=esim.support_forward_text if esim is not None else None,
         ):
             return
 
@@ -126,6 +135,12 @@ def register(
         _record_known_user(event.sender_id, event.chat_id, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
         is_admin = _is_admin(controller, event.sender_id)
+
+        # «📶 Интернет в Турции» и /start esim_<код> — раздел eSIM (без номера авто),
+        # только для допущенных: у остальных текст идёт в логику штрафов как раньше.
+        if esim is not None and esim.wants_message(text, event.sender_id):
+            await esim.handle_message(event, is_trusted=is_trusted)
+            return
 
         reply = await controller.handle_text(
             text, chat_id=event.chat_id, telegram_user_id=event.sender_id,
@@ -142,6 +157,10 @@ def register(
         _record_known_user(event.sender_id, event.chat_id, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
         is_admin = _is_admin(controller, event.sender_id)
+
+        if esim is not None and isinstance(event.data, bytes) and event.data.startswith(b"esim:"):
+            await esim.handle_callback(event, is_trusted=is_trusted)
+            return
 
         if event.data == CANCEL_CALLBACK_DATA:
             # «❌ Отмена» под вводом имени/Telegram сама возвращает к «👤 Данные
@@ -501,7 +520,9 @@ def _drop_client_data_step(controller, chat_id: int) -> None:
         drop(chat_id)
 
 
-def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool, is_admin: bool = False):
+def _first_message_buttons(
+    reply: BotReply, *, is_trusted: bool, has_extra: bool, is_admin: bool = False, user_id: int | None = None,
+):
     """Приоритет клавiатур на ПЕРВОМ отправленном сообщении (Telethon не
     может совместить несколько видов сразу) — show_cancel_button >
     my_cars/check-picker > manager_cars_page_options > manager_car_detail_page >
@@ -604,7 +625,7 @@ def _first_message_buttons(reply: BotReply, *, is_trusted: bool, has_extra: bool
     if reply.debt_refresh_available and not has_extra:
         return debt_refresh_button_keyboard()
     if reply.show_main_menu and not has_extra:
-        return main_menu_keyboard(is_trusted=is_trusted, is_admin=is_admin)
+        return main_menu_keyboard(is_trusted=is_trusted, is_admin=is_admin, user_id=user_id)
     return None
 
 
@@ -682,7 +703,10 @@ async def _send_reply(
     или нет."""
     has_extra = bool(reply.extra_texts)
 
-    first_buttons = _first_message_buttons(reply, is_trusted=is_trusted, is_admin=is_admin, has_extra=has_extra)
+    user_id = getattr(event, "sender_id", None)
+    first_buttons = _first_message_buttons(
+        reply, is_trusted=is_trusted, is_admin=is_admin, has_extra=has_extra, user_id=user_id,
+    )
     # Отчёт статистики (debt_report_id задан: 📊 Статистика, листание, итог
     # проверки) печатает имена пользователей из Telegram-профиля как есть, а в
     # имени бывает ссылка — Telegram построил бы из неё карточку-превью внутри
@@ -733,7 +757,7 @@ async def _send_reply(
         elif is_last_extra and reply.debt_refresh_available:
             extra_buttons = debt_refresh_button_keyboard()
         elif is_last_extra and reply.show_main_menu:
-            extra_buttons = main_menu_keyboard(is_trusted=is_trusted, is_admin=is_admin)
+            extra_buttons = main_menu_keyboard(is_trusted=is_trusted, is_admin=is_admin, user_id=user_id)
         else:
             extra_buttons = None
 

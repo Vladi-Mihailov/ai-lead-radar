@@ -86,7 +86,10 @@ from reader.public_bot.payable_amount_service import (
 )
 from reader.public_bot.full_check_service import FullCheckService
 from reader.public_bot.handlers import register
+from reader.esim_shop import build_esim_shop, build_stars_recovery, run_esim_delivery_poller, run_stars_recovery
+from reader.public_bot import keyboards as public_bot_keyboards
 from reader.public_bot.keyboards import main_menu_keyboard
+from reader.public_bot.texts import MAIN_MENU_TEXT as GE_MAIN_MENU_TEXT
 from reader.public_bot.known_users_repository import (
     BotKnownUsersRepository,
 )
@@ -525,6 +528,8 @@ async def run() -> None:
     )
 
     support_repository = None
+    esim_shop = None
+    stars_recovery = None
     # None, пока не сконструирован ниже (только когда реально нужен) —
     # ТОТ ЖЕ приём, что и у support_repository выше: виден в finally,
     # даже если исключение произошло ДО соответствующего присваивания.
@@ -829,14 +834,37 @@ async def run() -> None:
         support_repository = ProtocolSupportRepository(settings.app.users_db_file)
         support = ProtocolSupportService(
             support_repository, BotProfile(key="ge", username=_BOT_USERNAME, flag="🇬🇪"),
-            TelethonSupportGateway(client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False)),
+            TelethonSupportGateway(
+                client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False),
+                # меню именно этого клиента: кнопка eSIM — только допущенным (иначе как раньше)
+                user_main_menu_for=lambda user_id: main_menu_keyboard(is_trusted=False, user_id=user_id),
+            ),
             support_chat_id=settings.public_bot.support_chat_id, is_trusted=controller.is_trusted,
         )
+        # «📶 Интернет в Грузии» (reader/esim_shop): GESHTRAFBOT_ESIM_ENABLED по умолчанию
+        # выключен — тогда esim_shop=None, меню и обработчики в точности прежние. Включён —
+        # кнопка и раздел только у допущенных (GESHTRAFBOT_ESIM_ALLOWED_IDS / _PUBLIC=1).
+        esim_stars_spool = settings.app.users_db_file.parent / "esim_stars_ge.sqlite3"
+        esim_shop = build_esim_shop(
+            "GE", os.environ,
+            main_menu=lambda trusted, user_id: main_menu_keyboard(is_trusted=trusted, user_id=user_id),
+            main_menu_text=GE_MAIN_MENU_TEXT, reset_conversation=controller.reset_conversation,
+            stars_spool_path=esim_stars_spool,
+        )
+        if esim_shop is not None:
+            public_bot_keyboards.ESIM_MENU_LABEL_FOR = esim_shop.menu_label_for
+            logger.info("✔ Раздел eSIM включён (%s): %s", esim_shop.label, esim_shop.settings.audience)
+        # Принятые, но не записанные сервисом оплаты Stars — повтор и при выключенном разделе/Stars
+        # (файла очереди нет — None, ничего не делается).
+        stars_recovery = build_stars_recovery("GE", os.environ, spool_path=esim_stars_spool, shop=esim_shop)
         register(
             client, controller, known_users_repository, support=support,
             manager_chat_id=settings.public_bot.support_chat_id,
             notification_paused=notification_control.is_paused,
+            esim=esim_shop,
         )
+        if esim_shop is not None:
+            esim_shop.attach_payment_handlers(client)   # только при GESHTRAFBOT_ESIM_STARS=1
         register_support_group_handlers(client, support)
 
         delivery_service = ClientDeliveryService(
@@ -870,6 +898,11 @@ async def run() -> None:
         ]
         if collector_api_coroutine is not None:
             background_tasks.append(collector_api_coroutine)
+        if esim_shop is not None:
+            # Никогда не падает (fail-open): сбой eSIM не останавливает бота штрафов.
+            background_tasks.append(run_esim_delivery_poller(esim_shop, client))
+        if stars_recovery is not None:
+            background_tasks.append(run_stars_recovery(stars_recovery))   # завершается, когда очередь пуста
         if daily_recheck_service is not None:
             background_tasks.append(run_daily_recheck_loop(daily_recheck_service))
         if payable_amount_service is not None and payable_amount_service.auto_enabled:
@@ -912,6 +945,10 @@ async def run() -> None:
             payable_amount_repository.close()
         if max_ge_hooks is not None:
             max_ge_hooks.close()
+        if esim_shop is not None:
+            await esim_shop.aclose()
+        if stars_recovery is not None:
+            await stars_recovery.aclose()
 
 
 def main() -> None:

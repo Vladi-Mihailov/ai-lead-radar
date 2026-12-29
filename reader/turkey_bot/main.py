@@ -80,7 +80,10 @@ from reader.protocol_support.service import BotProfile, ProtocolSupportService
 from reader.protocol_support.telethon_gateway import TelethonSupportGateway, register_support_group_handlers
 from reader.turkey_bot.handlers import register
 from reader.max_bot.turkey.embedded import create_monitoring_hook, run_max_turkey
+from reader.esim_shop import build_esim_shop, build_stars_recovery, run_esim_delivery_poller, run_stars_recovery
+from reader.turkey_bot import keyboards as turkey_bot_keyboards
 from reader.turkey_bot.keyboards import main_menu_keyboard
+from reader.turkey_bot.texts import MAIN_MENU_TEXT as TR_MAIN_MENU_TEXT
 from reader.turkey_bot.kgm.route import kgm_check_factory_from_env
 from reader.turkey_bot.known_users_repository import (
     TurkeyBotKnownUsersRepository,
@@ -253,6 +256,8 @@ async def run() -> None:
     )
 
     support_repository = None
+    esim_shop = None
+    stars_recovery = None
     try:
         controller = ConversationController(
             conversation_state_repository, garage_repository, run_repository,
@@ -275,10 +280,35 @@ async def run() -> None:
         support_repository = ProtocolSupportRepository(settings.app.users_db_file)
         support = ProtocolSupportService(
             support_repository, BotProfile(key="tr", username=_BOT_USERNAME, flag="🇹🇷"),
-            TelethonSupportGateway(client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False)),
+            TelethonSupportGateway(
+                client, user_main_menu=lambda: main_menu_keyboard(is_trusted=False),
+                # меню именно этого клиента: кнопка eSIM — только допущенным (иначе как раньше)
+                user_main_menu_for=lambda user_id: main_menu_keyboard(is_trusted=False, user_id=user_id),
+            ),
             support_chat_id=settings.public_bot.support_chat_id, is_trusted=controller.is_trusted,
         )
-        register(client, controller, known_users_repository, support=support)
+        # «📶 Интернет в Турции» (reader/esim_shop): TURKEYBOT_ESIM_ENABLED по умолчанию
+        # выключен — тогда esim_shop=None, меню и обработчики в точности прежние. Включён —
+        # кнопка и раздел только у допущенных (TURKEYBOT_ESIM_ALLOWED_IDS / _PUBLIC=1).
+        esim_stars_spool = settings.app.users_db_file.parent / "esim_stars_tr.sqlite3"
+        esim_shop = build_esim_shop(
+            "TR", os.environ,
+            main_menu=lambda trusted, user_id: main_menu_keyboard(
+                is_trusted=trusted, is_admin=bool(getattr(controller, "is_admin", lambda _uid: False)(user_id)),
+                user_id=user_id,
+            ),
+            main_menu_text=TR_MAIN_MENU_TEXT, reset_conversation=controller.reset_conversation,
+            stars_spool_path=esim_stars_spool,
+        )
+        if esim_shop is not None:
+            turkey_bot_keyboards.ESIM_MENU_LABEL_FOR = esim_shop.menu_label_for
+            logger.info("✔ Раздел eSIM включён (%s): %s", esim_shop.label, esim_shop.settings.audience)
+        # Принятые, но не записанные сервисом оплаты Stars — повтор и при выключенном разделе/Stars
+        # (файла очереди нет — None, ничего не делается).
+        stars_recovery = build_stars_recovery("TR", os.environ, spool_path=esim_stars_spool, shop=esim_shop)
+        register(client, controller, known_users_repository, support=support, esim=esim_shop)
+        if esim_shop is not None:
+            esim_shop.attach_payment_handlers(client)   # только при TURKEYBOT_ESIM_STARS=1
         register_support_group_handlers(client, support)
 
         notifier = _TelethonNotifier(client)
@@ -310,6 +340,10 @@ async def run() -> None:
         await _run_concurrently([
             client.run_until_disconnected(),
             scheduler.run_forever(),
+            # Выключен (esim_shop=None) — сразу завершается; включён — никогда не падает.
+            run_esim_delivery_poller(esim_shop, client),
+            # Нечего повторять (None) — сразу завершается; иначе — пока очередь Stars не опустеет.
+            run_stars_recovery(stars_recovery),
             # Выключен — сразу завершается; включён — ошибки MAX логируются и
             # MAX-часть перезапускается сама, Telegram-бот не останавливается.
             run_max_turkey(
@@ -328,6 +362,10 @@ async def run() -> None:
         client_link_repository.close_db()
         gib_daily_budget.close()
         gib_check_queue.close()
+        if esim_shop is not None:
+            await esim_shop.aclose()
+        if stars_recovery is not None:
+            await stars_recovery.aclose()
 
 
 def main() -> None:

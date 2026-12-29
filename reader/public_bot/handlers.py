@@ -137,8 +137,12 @@ def register(
     support: ProtocolSupportService | None = None,
     manager_chat_id: int | None = None,
     notification_paused: Callable[[], bool] | None = None,
+    esim=None,
 ) -> None:
-    """Регистрирует NewMessage/CallbackQuery handlers на уже
+    """esim — reader.esim_shop.EsimShop или None (раздел «📶 Интернет в Грузии»
+    выключен: обработчики ведут себя в точности как раньше).
+
+    Регистрирует NewMessage/CallbackQuery handlers на уже
     сконфигурированном bot-mode TelegramClient (см. reader/public_bot/
     main.py). incoming=True + e.is_private — тот же принцип, что и у
     CommandDispatcher (реагировать только на реальные входящие сообщения
@@ -251,9 +255,15 @@ def register(
         # баг "Fix the Georgia public bot /start greeting": раньше здесь
         # был голый MAIN_MENU_TEXT без подсказки).
         trusted = controller.is_trusted(event.sender_id)
+        # Ссылка /start esim_<код> при открытом диалоге с оператором: допущенному — сразу в раздел eSIM,
+        # остальным — менеджерам уходит только «/start» (одноразовый код в группу не попадает).
+        if esim is not None and await esim.handle_claim_during_support(event, support, is_trusted=trusted):
+            return
         if await handle_private_support(
             event, support, is_trusted=trusted, reset_state=lambda: controller.reset_conversation(event.chat_id),
-            main_menu=main_menu_keyboard(is_trusted=trusted), main_menu_text=START_GREETING_TEXT,
+            main_menu=main_menu_keyboard(is_trusted=trusted, user_id=event.sender_id),
+            main_menu_text=START_GREETING_TEXT,
+            forward_text=esim.support_forward_text if esim is not None else None,
         ):
             return
 
@@ -266,6 +276,12 @@ def register(
         if is_new_user:
             await _notify_manager_new_user(event, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
+
+        # «📶 Интернет в Грузии» и /start esim_<код> — раздел eSIM (без номера авто),
+        # только для допущенных: у остальных текст идёт в логику штрафов как раньше.
+        if esim is not None and esim.wants_message(text, event.sender_id):
+            await esim.handle_message(event, is_trusted=is_trusted)
+            return
 
         reply = await controller.handle_text(
             text,
@@ -303,6 +319,10 @@ def register(
         if is_new_user:
             await _notify_manager_new_user(event, username, first_name, last_name)
         is_trusted = controller.is_trusted(event.sender_id)
+
+        if esim is not None and isinstance(data, bytes) and data.startswith(b"esim:"):
+            await esim.handle_callback(event, is_trusted=is_trusted)
+            return
 
         # Любая другая кнопка закрывает ввод/подтверждение «Данных клиента»
         # (см. ConversationController.drop_task_client_step): ответ, набранный
@@ -1057,7 +1077,7 @@ async def _send_reply(
     ни одним существующим call site'ом."""
     buttons = None
     if reply.show_main_menu:
-        buttons = main_menu_keyboard(is_trusted=is_trusted)
+        buttons = main_menu_keyboard(is_trusted=is_trusted, user_id=getattr(event, "sender_id", None))
     elif reply.add_car_confirm_plate is not None:
         buttons = add_car_confirm_keyboard(
             reply.add_car_confirm_plate, client_name_button=getattr(reply, "add_car_client_name_button", False),
