@@ -35,7 +35,13 @@ from reader.turkey_bot.monitoring.monitoring_service import TurkeyMonitoringServ
 from reader.turkey_bot.monitoring.subscription_repository import (  # noqa: E402
     TurkeyMonitoringSubscriptionRepository,
 )
-from reader.turkey_bot.texts import GIB_RATE_LIMITED_LINE, format_unified_check_result  # noqa: E402
+from reader.turkey_bot.texts import (  # noqa: E402
+    CATEGORY_UNAVAILABLE_TEXT,
+    RESULT_INCOMPLETE_WARNING,
+    RESULT_STATUS_HAS_DEBT,
+    format_unified_check_details,
+    format_unified_check_result,
+)
 from reader.turkey_bot.unified.check_service import UnifiedTurkeyCheckService  # noqa: E402
 from reader.turkey_bot.unified.models import ProviderStatus  # noqa: E402
 from reader.turkey_bot.unified.run_repository import TurkeyCheckRunRepository  # noqa: E402
@@ -366,10 +372,18 @@ async def test_manual_check_with_429_shows_the_limit_and_still_checks_avrasya_an
     assert result.provider_result("avrasya").status == ProviderStatus.NO_DEBT
     assert result.provider_result("kgm").status == ProviderStatus.HAS_DEBT
     assert gib.submits == [_PLATE]  # без повторов CAPTCHA и без второй попытки
-    text = format_unified_check_result(result)
-    [gib_line] = [line for line in text.split("\n") if line.startswith("🚔 GİB")]
-    assert gib_line == f"🚔 GİB (Штрафы) — {GIB_RATE_LIMITED_LINE}"
-    assert "150 ₺" in text and "Итоговая сумма может быть неполной" in text
+    # Главный экран: штрафы — «не удалось проверить» (не 0 ₺), KGM — как
+    # обычно, итог — нижняя граница; причина (ограничение сайта) — в «📋 Подробнее».
+    lines = format_unified_check_result(result).split("\n")
+    [fines_line] = [line for line in lines if line.startswith("👮 Штрафы ГИБДД Турции")]
+    assert fines_line == f"👮 Штрафы ГИБДД Турции — {CATEGORY_UNAVAILABLE_TEXT}"
+    assert lines[2] == RESULT_STATUS_HAS_DEBT
+    assert "🛣 Платные дороги и мосты — 150 ₺" in lines
+    assert "💰 Итого к оплате — не менее 150 ₺" in lines and RESULT_INCOMPLETE_WARNING in lines
+    details = format_unified_check_details(result).split("\n")
+    fines = details.index(fines_line)
+    assert details[fines + 1] == "Причина: сайт временно ограничил число проверок."
+    assert "rate_limited" not in "\n".join(details) and "0 ₺" not in fines_line
 
 
 async def test_during_the_pause_gib_is_not_contacted_and_resumes_with_one_request_after_it():

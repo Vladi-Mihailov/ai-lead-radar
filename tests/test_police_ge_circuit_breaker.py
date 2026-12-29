@@ -191,3 +191,67 @@ def test_successful_probe_resets_cooldown_back_to_initial():
     for _ in range(3):
         breaker.record_transport_failure(now=second_probe_time)
     assert breaker.opened_until == second_probe_time + timedelta(minutes=15)
+
+
+# ---- Инцидент 2026-12-23: проверка доступности не расходует пробный билет,
+# ---- потерянный билет истекает по probe_lease ----
+
+
+def _open(breaker: PoliceGeCircuitBreaker, at: datetime = _T0) -> None:
+    for _ in range(3):
+        breaker.record_transport_failure(now=at)
+
+
+def test_would_allow_does_not_consume_the_half_open_probe():
+    breaker = _make_breaker()
+    _open(breaker)
+    after_cooldown = _T0 + timedelta(minutes=16)
+
+    assert breaker.would_allow(now=_T0 + timedelta(minutes=5)) is False
+    assert breaker.would_allow(now=after_cooldown) is True
+    assert breaker.would_allow(now=after_cooldown) is True  # повторные проверки ничего не расходуют
+    assert breaker.allow_request(now=after_cooldown) is True  # билет достаётся реальному запросу
+    assert breaker.allow_request(now=after_cooldown) is False
+    assert breaker.would_allow(now=after_cooldown) is False  # проба в полёте
+
+
+def test_gate_then_request_reaches_police_ge_incident_2026_12_23():
+    """GeorgiaCollectorJob.run(): session.is_available() (гейт), затем
+    search_by_plate() -> allow_request(). До исправления второй вызов
+    возвращал False навсегда."""
+    breaker = _make_breaker()
+    _open(breaker)
+    t = _T0 + timedelta(minutes=55)
+
+    assert breaker.would_allow(now=t) is True
+    assert breaker.allow_request(now=t) is True
+    breaker.record_success(now=t + timedelta(seconds=1))
+    assert breaker.is_open is False
+
+
+def test_lost_half_open_probe_is_reissued_after_lease(caplog):
+    breaker = _make_breaker(probe_lease=timedelta(minutes=5))
+    _open(breaker)
+    t = _T0 + timedelta(minutes=16)
+
+    assert breaker.allow_request(now=t) is True  # билет выдан, результат не записан
+    assert breaker.allow_request(now=t + timedelta(minutes=4)) is False
+    assert breaker.would_allow(now=t + timedelta(minutes=4)) is False
+    assert breaker.would_allow(now=t + timedelta(minutes=5)) is True
+    with caplog.at_level("WARNING"):
+        assert breaker.allow_request(now=t + timedelta(minutes=5)) is True  # новый билет
+    assert "probe lease expired" in caplog.text
+    breaker.record_success(now=t + timedelta(minutes=5, seconds=2))
+    assert breaker.is_open is False
+    assert breaker.allow_request(now=t + timedelta(minutes=6)) is True
+
+
+def test_reissued_probe_failure_still_escalates_cooldown():
+    breaker = _make_breaker(probe_lease=timedelta(minutes=5))
+    _open(breaker)
+    t = _T0 + timedelta(minutes=16)
+    assert breaker.allow_request(now=t) is True  # потерянный билет
+    t2 = t + timedelta(minutes=6)
+    assert breaker.allow_request(now=t2) is True  # перевыпущенный билет
+    breaker.record_transport_failure(now=t2)
+    assert breaker.opened_until == t2 + timedelta(minutes=30)

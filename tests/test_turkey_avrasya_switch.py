@@ -109,18 +109,14 @@ _MISCONFIGURED_LOG = (
     "автоматические проверки ВЫКЛЮЧЕНЫ — бот не отправляет запросы на avrasyatuneli.com"
 )
 
-_GIB = "🚔 GİB (Штрафы)"
-_AVRASYA = "🚇 Avrasya (Тунели)"
-_KGM = "🛣 KGM (Платные дороги, включая тунели)"
-_PAUSED_LINE = f"{_AVRASYA} — ⏸ проверка временно приостановлена"
-_SITE_DOWN_LINE = f"{_AVRASYA} — ⚠️ временно не удалось проверить: сайт не отвечает"
-_AVRASYA_LAST_DEBT = "⚠️ Avrasya: последняя известная задолженность 120 ₺, проверка 07.12.2026"
+# Экран результата (задача 28.12.2026): тоннель — раздел KGM, выключенная
+# прямая проверка Avrasya не показывается вовсе — ни строкой, ни последними
+# известными данными, ни в итоге.
+_FINES = "👮 Штрафы ГИБДД Турции"
+_TUNNEL = "🚇 Евразийский тоннель"
+_ROADS = "🛣 Платные дороги и мосты"
 _AVRASYA_DETAIL = "Проезд без оплаты\nК оплате: 120 ₺"
-_NOTE_OFF_NONE = (
-    "ℹ️ GİB в ручной проверке не запрашивается: он проверяется автоматически раз в день (21:00 по времени "
-    "Турции) по очереди — только для автомобилей с включённым мониторингом. Мониторинг этого автомобиля "
-    "выключен, поэтому сохранённых данных GİB нет. Включите мониторинг кнопкой ниже."
-)
+_HIDDEN_WORDING = ("Avrasya", "приостановлена", "disabled", "120")
 
 # Все режимы, в которых бот запрашивает Avrasya (production): ручная проверка
 # и обновление менеджера — без GİB; плановый проход — со всеми или без GİB
@@ -401,8 +397,9 @@ async def test_disabled_avrasya_is_never_requested_in_any_mode(mode, providers):
     for name in wanted:
         if name != "avrasya":
             assert result.provider_result(name).status == ProviderStatus.NO_DEBT
-    # Не «долга нет»: без ответивших провайдеров — ERROR, с ними — PARTIAL.
-    expected = OverallStatus.ERROR if wanted == ("avrasya",) else OverallStatus.PARTIAL
+    # Выключенный источник — не сбой (unified/models.py::is_switched_off):
+    # итог — по ответившим провайдерам; без них — ERROR, не «долга нет».
+    expected = OverallStatus.ERROR if wanted == ("avrasya",) else OverallStatus.NO_DEBT
     assert result.overall_status == expected
     assert result.total_amount == 0
 
@@ -634,24 +631,21 @@ async def test_the_test_clone_gets_the_same_switch(startup, caplog, value, enabl
 
 # ---- Тексты ----
 
-def test_disabled_avrasya_has_its_own_line_with_the_existing_display_name():
-    assert texts.AVRASYA_DISABLED_LINE == "⏸ проверка временно приостановлена"
-    assert texts._UNIFIED_PROVIDER_DISPLAY["avrasya"] == _AVRASYA
-
+def test_disabled_avrasya_is_not_shown_and_the_tunnel_comes_from_kgm():
     text = texts.format_unified_check_result(_unified(_ok("gib"), _failed("avrasya", "disabled"), _ok("kgm")))
 
-    avrasya_lines = [line for line in text.split("\n") if line.startswith(_AVRASYA)]
-    assert avrasya_lines == [_PAUSED_LINE]
-    for wording in ("сайт не отвечает", "задолженност", "не удалось проверить"):
-        assert wording not in avrasya_lines[0]
-    assert "disabled" not in text
+    assert text.split("\n")[2] == texts.RESULT_STATUS_NO_DEBT
+    assert f"{_TUNNEL} — 0 ₺" in text.split("\n")
+    assert "💰 Итого к оплате — 0 ₺" in text.split("\n")
+    for wording in (*_HIDDEN_WORDING, "сайт не отвечает", "не удалось проверить", "неполн"):
+        assert wording not in text
 
 
 def test_disabled_is_avrasya_only_wording():
-    """Код "disabled" бывает только у Avrasya; у другого провайдера он
-    остался бы обычной строкой без причины — и тоже без кода."""
+    """Код "disabled" выключателя бывает только у Avrasya; у GİB он остался
+    бы обычным «не удалось проверить» — и тоже без кода."""
     text = texts.format_unified_check_result(_unified(_failed("gib", "disabled"), _ok("avrasya"), _ok("kgm")))
-    assert f"{_GIB} — ⚠️ временно не удалось проверить" in text.split("\n")
+    assert f"{_FINES} — {texts.CATEGORY_UNAVAILABLE_TEXT}" in text.split("\n")
     assert "приостановлена" not in text and "disabled" not in text
 
 
@@ -673,46 +667,43 @@ _SAVED_GIB = ProviderResultAt(result=_ok("gib", Decimal("500.00"), at=_SEEN_AT),
         id="owner_with_last_known",
     ),
 ])
-def test_everything_but_the_avrasya_line_is_the_same_as_for_any_other_avrasya_error(others, kwargs):
-    """Итог, «не означает, что задолженности нет», последние известные данные
-    и подвал — ровно как у сегодняшней ошибки Avrasya."""
-    def render(avrasya):
-        providers = tuple(sorted((*others, avrasya), key=lambda p: ("gib", "avrasya", "kgm").index(p.provider)))
-        return texts.format_unified_check_result(_unified(*providers), **kwargs)
+def test_a_disabled_or_failing_direct_avrasya_renders_exactly_as_no_avrasya_at_all(others, kwargs):
+    """Тоннель — раздел KGM: прямая проверка Avrasya, выключенная или
+    упавшая, ничего не меняет на экране и в «Подробнее» — ни строки, ни
+    последних известных данных, ни итога."""
+    def render(*avrasya, details=False):
+        providers = tuple(sorted((*others, *avrasya), key=lambda p: ("gib", "avrasya", "kgm").index(p.provider)))
+        render_fn = texts.format_unified_check_details if details else texts.format_unified_check_result
+        return render_fn(_unified(*providers), **kwargs)
 
-    disabled = render(_failed("avrasya", "disabled"))
-    site_down = render(_failed("avrasya", "transport_error"))
-
-    assert disabled.replace(_PAUSED_LINE, _SITE_DOWN_LINE) == site_down
-    lines = disabled.split("\n")
-    assert lines.count(_PAUSED_LINE) == 1
-    assert lines.count(texts.UNCHECKED_IS_NOT_NO_DEBT_LINE) == 1
-    assert lines[2] in ("Итоговая сумма не определена", "Итоговая сумма может быть неполной")
-    assert not any(line.startswith("Итого:") for line in lines)
-    avrasya_lines = [line for line in lines if line.startswith(_AVRASYA)]
-    assert _PAUSED_LINE in avrasya_lines
-    assert not any("сайт не отвечает" in line or "задолженностей нет" in line for line in avrasya_lines)
-    assert "disabled" not in disabled
+    for details in (False, True):
+        absent = render(details=details)
+        assert render(_failed("avrasya", "disabled"), details=details) == absent
+        assert render(_failed("avrasya", "transport_error"), details=details) == absent
+        # Строки KGM этого файла описаны тем же текстом «… 120 ₺» (_ok), поэтому
+        # сумма проверяется только на главном экране.
+        for wording in _HIDDEN_WORDING if not details else _HIDDEN_WORDING[:-1]:
+            assert wording not in absent
 
 
-def test_the_paused_line_adds_no_telethon_markup_only_the_plate_is_bold():
-    text = texts.format_unified_check_result(
-        _unified(_failed("avrasya", "disabled"), _ok("kgm")), gib_not_requested=True,
-        last_known={"avrasya": _LAST_KNOWN_AVRASYA},
-    )
+def test_the_result_adds_no_telethon_markup_only_the_plate_is_bold():
+    for render in (texts.format_unified_check_result, texts.format_unified_check_details):
+        text = render(
+            _unified(_failed("avrasya", "disabled"), _ok("kgm")), gib_not_requested=True,
+            last_known={"avrasya": _LAST_KNOWN_AVRASYA},
+        )
 
-    plain, entities = markdown.parse(text)
+        plain, entities = markdown.parse(text)
 
-    assert all(isinstance(entity, MessageEntityBold) for entity in entities)
-    surrogated = add_surrogate(plain)
-    assert [del_surrogate(surrogated[e.offset:e.offset + e.length]) for e in entities] == ["ZZ", "TST"]
-    assert _PAUSED_LINE in plain.split("\n")
-    assert "**" not in plain and "__" not in plain
+        assert all(isinstance(entity, MessageEntityBold) for entity in entities)
+        surrogated = add_surrogate(plain)
+        assert [del_surrogate(surrogated[e.offset:e.offset + e.length]) for e in entities] == ["ZZ", "TST"]
+        assert "**" not in plain and "__" not in plain
 
 
-async def test_owner_sees_the_paused_line_and_the_last_known_avrasya_debt_never_in_the_total(tmp_path):
+async def test_owner_never_sees_the_last_known_direct_avrasya_debt(tmp_path):
     repos = _Repos(tmp_path)
-    ids = _seed_history(repos, _OWNER, avrasya=Decimal("120.00"), kgm=Decimal("386.00"))
+    _seed_history(repos, _OWNER, avrasya=Decimal("120.00"), kgm=Decimal("386.00"))
     car = repos.garage.add_car(telegram_user_id=_OWNER, car_number=_PLATE)
     bot = _disabled_bot(kgm_amount=Decimal("386.00"))
 
@@ -721,32 +712,26 @@ async def test_owner_sees_the_paused_line_and_the_last_known_avrasya_debt_never_
     assert reply.text == "\n".join([
         f"🚗 {texts.format_plate_for_telegram(_PLATE)}",
         "",
-        "Итоговая сумма может быть неполной",
-        f"{_GIB} — ❔ сохранённых данных нет",
-        _PAUSED_LINE,
-        _AVRASYA_LAST_DEBT,
-        f"{_KGM} — 386 ₺",
-        texts.UNCHECKED_IS_NOT_NO_DEBT_LINE,
-        texts.LAST_KNOWN_NOTE_LINE,
-        _NOTE_OFF_NONE,
+        texts.RESULT_STATUS_HAS_DEBT,
         "",
-        "Детализация:",
+        f"{_FINES} — {texts.CATEGORY_NO_DATA_MONITORING_OFF_TEXT}",
+        f"{_TUNNEL} — 0 ₺",
+        f"{_ROADS} — 386 ₺",
         "",
-        f"{_AVRASYA} — последняя известная проверка 07.12.2026, сейчас не подтверждено",
-        _AVRASYA_DETAIL,
+        "💰 Итого к оплате — не менее 386 ₺",
+        texts.RESULT_FINES_NO_DATA_WARNING,
         "",
-        "Проверено: 16.12.2026 13:00",
+        "🕐 Проверено 16.12.2026 в 13:00",
     ])
     assert bot.avrasya.factory_calls == 0 and bot.gib.factory_calls == 0 and bot.kgm.factory_calls == 1
-    # Показанные последние данные — виденные (PR #99): первая плановая
-    # проверка не пришлёт тот же долг как новый.
-    assert _seen(repos.runs, _OWNER) == {"avrasya": ids["avrasya"]}
+    # Прямая Avrasya не показана — и не отмечена виденной.
+    assert _seen(repos.runs, _OWNER) == {}
     saved = repos.runs.get_latest_for_owner(plate=_PLATE, telegram_user_id=_OWNER)
     assert saved.provider_result("avrasya").error_type == "disabled"
-    assert saved.overall_status == OverallStatus.PARTIAL
+    assert saved.overall_status == OverallStatus.HAS_DEBT
 
 
-async def test_a_stranger_gets_the_paused_line_but_no_foreign_last_known_data(tmp_path):
+async def test_a_stranger_gets_the_same_screen_and_no_foreign_last_known_data(tmp_path):
     repos = _Repos(tmp_path)
     _seed_history(repos, _OWNER, avrasya=Decimal("120.00"), kgm=Decimal("386.00"))
     car = repos.garage.add_car(telegram_user_id=_STRANGER, car_number=_PLATE)
@@ -754,24 +739,16 @@ async def test_a_stranger_gets_the_paused_line_but_no_foreign_last_known_data(tm
 
     reply = await _check_now(_controller(repos, bot.service), car, _STRANGER)
 
-    assert reply.text == "\n".join([
-        f"🚗 {texts.format_plate_for_telegram(_PLATE)}",
-        "",
-        "Итоговая сумма может быть неполной",
-        f"{_GIB} — ❔ сохранённых данных нет",
-        _PAUSED_LINE,
-        f"{_KGM} — 386 ₺",
-        texts.UNCHECKED_IS_NOT_NO_DEBT_LINE,
-        _NOTE_OFF_NONE,
-        "",
-        "Проверено: 16.12.2026 13:00",
-    ])
+    lines = reply.text.split("\n")
+    assert lines[4:7] == [
+        f"{_FINES} — {texts.CATEGORY_NO_DATA_MONITORING_OFF_TEXT}", f"{_TUNNEL} — 0 ₺", f"{_ROADS} — 386 ₺",
+    ]
     assert "120" not in reply.text and "07.12" not in reply.text
     assert _seen(repos.runs, _STRANGER) == {}
     assert bot.avrasya.factory_calls == 0
 
 
-async def test_search_shows_the_paused_line_and_the_plate_wide_last_known_data(tmp_path):
+async def test_search_never_shows_the_disabled_avrasya_or_its_last_known_data(tmp_path):
     repos = _Repos(tmp_path)
     _seed_history(repos, _OWNER, avrasya=Decimal("120.00"))
     car = repos.garage.add_car(telegram_user_id=_OWNER, car_number=_PLATE)
@@ -782,27 +759,21 @@ async def test_search_shows_the_paused_line_and_the_plate_wide_last_known_data(t
     reply = await _search(controller, _PLATE)
 
     lines = reply.text.split("\n")
-    paused = lines.index(_PAUSED_LINE)
-    assert lines[paused + 1:paused + 5] == [
-        _AVRASYA_LAST_DEBT, f"{_KGM} — задолженностей нет", texts.UNCHECKED_IS_NOT_NO_DEBT_LINE,
-        texts.LAST_KNOWN_NOTE_LINE,
-    ]
-    assert "Итоговая сумма может быть неполной" in lines
-    assert "сайт не отвечает" not in reply.text and "disabled" not in reply.text
+    assert f"{_TUNNEL} — 0 ₺" in lines and f"{_ROADS} — 0 ₺" in lines
+    for wording in (*_HIDDEN_WORDING, "сайт не отвечает"):
+        assert wording not in reply.text
     assert _seen(repos.runs, _MANAGER) == {}  # Поиск отметок «виденный» не ставит
     assert bot.avrasya.factory_calls == 0
 
 
-def test_history_never_turns_a_paused_avrasya_into_no_debt():
+def test_history_ignores_the_disabled_avrasya_and_says_fines_were_not_checked():
     run = _unified(_failed("avrasya", "disabled"), _ok("kgm"))
     [message] = texts.format_history_messages(_PLATE, [run])
-    assert message.split("\n")[-1] == (
-        "16.12 13:00 — без GİB (не запрашивался): частично проверено (0 ₺, не все службы ответили)"
-    )
-    assert "задолженностей не найдено" not in message and "disabled" not in message
+    assert message.split("\n")[-1] == "16.12 13:00 — ✅ задолженностей нет · штрафы не проверялись"
+    assert "disabled" not in message and "Avrasya" not in message
 
 
-async def test_the_manager_refresh_never_requests_avrasya_and_names_it_in_the_summary(tmp_path):
+async def test_the_manager_refresh_never_requests_avrasya_and_does_not_call_the_car_partial(tmp_path):
     repos = _Repos(tmp_path)
     _seed_history(repos, _OWNER, kgm=Decimal("386.00"))  # долг KGM — машина в списке задолженности
     repos.garage.add_car(telegram_user_id=_OWNER, car_number=_PLATE)
@@ -814,14 +785,10 @@ async def test_the_manager_refresh_never_requests_avrasya_and_names_it_in_the_su
     outcome = await refresh.refresh()
 
     assert (bot.avrasya.factory_calls, bot.gib.factory_calls, bot.kgm.factory_calls) == (0, 0, 1)
-    assert outcome.partial_car_numbers == (_PLATE,)
-    assert outcome.partial_failed_providers == (("avrasya",),)
+    # KGM ответил полностью: выключенная Avrasya не делает проверку частичной.
+    assert outcome.partial_car_numbers == () and outcome.failed == 0
     summary = texts.format_debt_refresh_summary(outcome)
-    assert (
-        f"Частично: {texts.format_plate_for_telegram(_PLATE)} (Avrasya — последняя успешная проверка 07.12.2026)"
-        in summary.split("\n")
-    )
-    assert "сайт не отвечает" not in summary and "disabled" not in summary
+    assert "Avrasya" not in summary and "сайт не отвечает" not in summary and "disabled" not in summary
 
 
 # ---- Мониторинг ----

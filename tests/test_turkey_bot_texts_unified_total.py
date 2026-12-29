@@ -55,8 +55,9 @@ def test_all_providers_error_does_not_show_zero_total():
 
     rendered = texts.format_unified_check_result(result)
 
-    assert "Итого: 0" not in rendered
-    assert "Итоговая сумма не определена" in rendered
+    assert "💰 Итого к оплате — не определено" in rendered
+    assert "0 ₺" not in rendered
+    assert texts.RESULT_STATUS_FAILED in rendered
 
 
 def test_partial_does_not_show_confirmed_zero_total():
@@ -69,8 +70,9 @@ def test_partial_does_not_show_confirmed_zero_total():
 
     rendered = texts.format_unified_check_result(result)
 
-    assert "Итого: 0" not in rendered
-    assert "Итоговая сумма может быть неполной" in rendered
+    assert "💰 Итого к оплате — не определено" in rendered
+    assert "💰 Итого к оплате — 0 ₺" not in rendered
+    assert texts.RESULT_INCOMPLETE_WARNING in rendered
 
 
 def test_partial_with_debt_does_not_show_that_debt_as_confirmed_total():
@@ -92,8 +94,8 @@ def test_partial_with_debt_does_not_show_that_debt_as_confirmed_total():
 
     rendered = texts.format_unified_check_result(result)
 
-    assert "Итого: 500" not in rendered
-    assert "Итоговая сумма может быть неполной" in rendered
+    assert "💰 Итого к оплате — не менее 500 ₺" in rendered
+    assert texts.RESULT_INCOMPLETE_WARNING in rendered
 
 
 def test_has_debt_still_shows_normal_total():
@@ -106,9 +108,8 @@ def test_has_debt_still_shows_normal_total():
 
     rendered = texts.format_unified_check_result(result)
 
-    assert "Итого: 5 477 ₺" in rendered
-    assert "Итоговая сумма не определена" not in rendered
-    assert "Итоговая сумма может быть неполной" not in rendered
+    assert "💰 Итого к оплате — 5 477 ₺" in rendered
+    assert "не менее" not in rendered and "не определено" not in rendered and "неполн" not in rendered
 
 
 def test_no_debt_ux_unchanged():
@@ -121,6 +122,6 @@ def test_no_debt_ux_unchanged():
 
     rendered = texts.format_unified_check_result(result)
 
-    assert "Итого: 0 ₺" in rendered
-    assert "Итоговая сумма не определена" not in rendered
-    assert "Итоговая сумма может быть неполной" not in rendered
+    assert "💰 Итого к оплате — 0 ₺" in rendered
+    assert texts.RESULT_STATUS_NO_DEBT in rendered
+    assert "не определено" not in rendered and "неполн" not in rendered

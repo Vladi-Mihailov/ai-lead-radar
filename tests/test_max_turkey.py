@@ -291,8 +291,9 @@ async def test_manual_check_requests_only_kgm_never_gib_or_avrasya(tmp_path):
     assert world.gib.submits == [] and world.avrasya.submits == [] and world.kgm.submits == [PLATE]
     assert world.budget.used_today() == 0
     text = world.last_text()
-    assert "⏸ проверка временно приостановлена" in text
-    assert "Avrasya" in text and "KGM" in text
+    # Тоннель — раздел KGM; выключенная прямая проверка Avrasya не показывается.
+    assert "🚇 Евразийский тоннель —" in text and "🛣 Платные дороги и мосты —" in text
+    assert "Avrasya" not in text and "приостановлена" not in text
 
 
 async def test_check_result_never_shows_gib_or_history_of_telegram_users_or_other_max_users(tmp_path):
@@ -929,3 +930,24 @@ async def test_manager_and_linking_actions_do_not_exist(tmp_path, payload):
     world = World(tmp_path)
     await world.press(payload)
     assert world.api.calls and world.api.calls[-1]["op"] == "answer" and world.api.calls[-1]["message"] is None
+
+
+async def test_an_old_direct_avrasya_debt_is_not_shown_and_gives_no_payment_button(tmp_path):
+    """Прямая проверка Avrasya выключена: её давний долг не «последние
+    известные данные» и не кнопка оплаты под «✅ Задолженностей не
+    обнаружено» (тоннель — раздел KGM)."""
+    from reader.max_bot.turkey.service import MAX_RUN_OWNER
+
+    world = World(tmp_path)
+    car = world.max_car(PLATE, USER, monitoring=False)
+    old = _unified(PLATE, _provider("avrasya", "has_debt", "1125"), _provider("kgm", "no_debt"))
+    run_id = world.runs.save(old, telegram_user_id=MAX_RUN_OWNER, telegram_chat_id=MAX_RUN_OWNER,
+                             initiator="max_manual")
+    world.repo.grant_run(USER, run_id, PLATE)
+
+    view = await world.service.check_now(car)
+
+    assert "avrasya" not in view.last_known and not view.has_debt
+    reply = world.bot._check_reply(car, view)
+    labels = [button.text for row in reply.keyboard for button in row]
+    assert kb.PAYMENT_HELP_LABEL not in labels and "1 125" not in reply.text

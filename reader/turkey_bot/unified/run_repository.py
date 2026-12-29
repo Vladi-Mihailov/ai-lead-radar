@@ -143,18 +143,27 @@ def _decimal_or_none(text: str | None) -> Decimal | None:
     return Decimal(text) if text is not None else None
 
 
+def _item_to_dict(item: DebtItem) -> dict[str, str | None]:
+    row = {"reference": item.reference, "amount": str(item.amount), "description": item.description}
+    if item.operator is not None:
+        # Только у строк KGM с 28.12.2026: снимки других провайдеров и
+        # прежние снимки остаются байт-в-байт прежними.
+        row["operator"] = item.operator
+    return row
+
+
 def _items_to_json(items: tuple[DebtItem, ...]) -> str:
-    return json.dumps(
-        [{"reference": i.reference, "amount": str(i.amount), "description": i.description} for i in items],
-        ensure_ascii=False,
-    )
+    return json.dumps([_item_to_dict(i) for i in items], ensure_ascii=False)
 
 
 def _items_from_json(raw: str | None) -> tuple[DebtItem, ...]:
     if not raw:
         return ()
     return tuple(
-        DebtItem(reference=row["reference"], amount=Decimal(row["amount"]), description=row["description"])
+        DebtItem(
+            reference=row["reference"], amount=Decimal(row["amount"]), description=row["description"],
+            operator=row.get("operator"),
+        )
         for row in json.loads(raw)
     )
 
@@ -235,6 +244,20 @@ class TurkeyCheckRunRepository:
             providers=tuple(self._row_to_provider_result(row) for row in provider_rows),
         )
 
+    def get_run_for_users(
+        self, run_id: int, *, plate: str, telegram_user_ids: Iterable[int] | None,
+    ) -> UnifiedCheckResult | None:
+        """Проверка run_id, только если она этого номера и сохранена под
+        одним из этих пользователей (None — любая проверка номера, только
+        trusted-пути): «📋 Подробнее» не откроет чужую проверку по
+        подделанному callback."""
+        user_filter, ids = _user_filter(telegram_user_ids)
+        row = self._conn.execute(
+            f"SELECT r.id FROM turkey_check_runs r WHERE r.id = ? AND r.plate = ? {user_filter}",
+            (run_id, plate, *ids),
+        ).fetchone()
+        return self.get_run(row[0]) if row is not None else None
+
     def list_by_plate(self, plate: str, *, limit: int = 10) -> list[UnifiedCheckResult]:
         """Последние `limit` завершённых проверок этого номера, НОВЫЕ
         первыми (см. design report п.7: 📜 История) — вне зависимости от
@@ -269,19 +292,26 @@ class TurkeyCheckRunRepository:
 
     def latest_successful_provider_result(
         self, plate: str, provider: str, *, telegram_user_ids: Iterable[int] | None,
+        before: datetime | None = None,
     ) -> tuple[int, ProviderResultAt] | None:
         """(id, результат) последнего УСПЕШНОГО ответа провайдера по номеру
         среди runs этих пользователей (None — по всему номеру, только
         trusted-пути); порядок — как у get_latest_provider_results_for_plate.
         Для сохранённого результата GİB в «🔎 Проверить сейчас» и последних
-        известных данных провайдера, который в проверке не ответил."""
+        известных данных провайдера, который в проверке не ответил.
+        before — не позже этого момента (экран сохранённой проверки:
+        «📋 Подробнее» / «⬅️ Назад» показывают данные на момент той
+        проверки, а не появившиеся позже)."""
         user_filter, ids = _user_filter(telegram_user_ids)
+        before_filter, before_args = "", ()
+        if before is not None:
+            before_filter, before_args = "AND r.finished_at <= ? ", (before.astimezone(timezone.utc).isoformat(),)
         row = self._conn.execute(
             f"SELECT pr.id, {_PROVIDER_RESULT_COLUMNS}, r.finished_at "
             "FROM turkey_check_runs r CROSS JOIN turkey_provider_results pr ON pr.run_id = r.id "
-            f"WHERE r.plate = ? AND pr.provider = ? AND pr.status != 'error' {user_filter}"
+            f"WHERE r.plate = ? AND pr.provider = ? AND pr.status != 'error' {before_filter}{user_filter}"
             "ORDER BY r.finished_at DESC, r.id DESC, pr.id DESC LIMIT 1",
-            (plate, provider, *ids),
+            (plate, provider, *before_args, *ids),
         ).fetchone()
         if row is None:
             return None

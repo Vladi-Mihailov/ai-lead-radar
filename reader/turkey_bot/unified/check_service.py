@@ -286,6 +286,10 @@ def _kgm_item_description(item: KgmDebtItem) -> str:
     elif item.entry_station:
         lines.append(item.entry_station)
     lines.append(f"Стоимость: {_format_try_amount(item.base_toll)}")
+    if item.payable_amount > item.base_toll:
+        # Сайт отдаёт стоимость проезда и сумму к оплате; разница — штраф за
+        # оплату после срока «Без штрафа до» (у тоннеля 225 -> 1 125 ₺).
+        lines.append(f"Штраф: {_format_try_amount(item.payable_amount - item.base_toll)}")
     lines.append(f"К оплате: {_format_try_amount(item.payable_amount)}")
     if item.penalty_free_deadline is not None:
         lines.append(f"Без штрафа до: {item.penalty_free_deadline.strftime('%d.%m.%Y')}")
@@ -377,7 +381,10 @@ def _kgm_outcome_to_result(outcome: KgmSubmitOutcome, *, checked_at: datetime) -
         penalty = total - principal if total > principal else Decimal(0)
         # KgmDebtItem не несёт стабильного id — reference всегда None.
         items = tuple(
-            DebtItem(reference=None, amount=item.payable_amount, description=_kgm_item_description(item))
+            DebtItem(
+                reference=None, amount=item.payable_amount, description=_kgm_item_description(item),
+                operator=operator.operator_key,
+            )
             for operator in outcome.operators
             for item in operator.items
         )
@@ -392,7 +399,10 @@ def _kgm_outcome_to_result(outcome: KgmSubmitOutcome, *, checked_at: datetime) -
         # (почему не HAS_DEBT/NO_DEBT). total_amount — сумма разобранных
         # строк (нижняя граница), principal/penalty неизвестны.
         items = tuple(
-            DebtItem(reference=None, amount=item.payable_amount, description=_kgm_item_description(item))
+            DebtItem(
+                reference=None, amount=item.payable_amount, description=_kgm_item_description(item),
+                operator=operator.operator_key,
+            )
             for operator in outcome.operators
             for item in operator.items
         )

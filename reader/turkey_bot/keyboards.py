@@ -66,6 +66,12 @@ _CAR_OPEN_PREFIX = b"turkeycaropen:"
 _CAR_OPEN_BY_PLATE_PREFIX = b"turkeycaropenplate:"
 _CAR_ACTION_PREFIX = b"turkeycaraction:"
 _HELP_CALLBACK_PREFIX = b"turkeyhelp:"
+# Экран результата проверки (задача 28.12.2026): «📋 Подробнее» (details) и
+# «⬅️ Назад» с подробностей к результату (result) — run_id той самой
+# сохранённой проверки. Владение car_id и право видеть run_id
+# перепроверяются в ConversationController.handle_result_action.
+_RESULT_ACTION_PREFIX = b"turkeyres:"
+_RESULT_ACTIONS = frozenset({"details", "result"})
 
 _HELP_SECTIONS = frozenset({"menu", "terms", "gib", "avrasya", "payment"})
 # "delete" заменён двухшаговым подтверждением (см. задачу, п.7: "Если
@@ -191,6 +197,48 @@ def decode_car_open_by_plate_callback(data: bytes | None) -> str | None:
 
 def encode_car_action_callback(action: str, car_id: int) -> bytes:
     return _CAR_ACTION_PREFIX + f"{action}:{car_id}".encode("ascii")
+
+
+def encode_result_action_callback(action: str, car_id: int, run_id: int) -> bytes:
+    return _RESULT_ACTION_PREFIX + f"{action}:{car_id}:{run_id}".encode("ascii")
+
+
+def decode_result_action_callback(data: bytes | None) -> tuple[str, int, int] | None:
+    if not data or not data.startswith(_RESULT_ACTION_PREFIX):
+        return None
+    try:
+        action, car_id_text, run_id_text = data[len(_RESULT_ACTION_PREFIX):].decode("ascii").split(":")
+        if action not in _RESULT_ACTIONS:
+            return None
+        return action, int(car_id_text), int(run_id_text)
+    except ValueError:
+        return None
+
+
+def result_screen_keyboard(
+    *, car_id: int, run_id: int, has_debt: bool, details: bool,
+    cta_buttons: tuple[tuple[str, str], ...] | None = None, offer_monitoring_car_id: int | None = None,
+) -> list[list[Button]]:
+    """Под результатом проверки (задача 28.12.2026), по кнопке в строке:
+      долг:     [💳 Оплатить…][🚗 ОСАГО…] / [📋 Подробнее] / [🔄 Проверить повторно]
+      без долга: [🔄 Проверить повторно] / [📋 Подробнее]
+      затем [▶️ Включить мониторинг] (если предложен) и [⬅️ Назад] к карточке.
+    «📋 Подробнее»: [кнопки оплаты] / [🔄 Проверить повторно] / [⬅️ Назад] к
+    результату той же проверки."""
+    rows: list[list[Button]] = []
+    if cta_buttons:
+        rows.append([Button.url(label, url) for label, url in cta_buttons])
+    recheck = [Button.inline(texts.RECHECK_LABEL, encode_car_action_callback("check", car_id))]
+    if details:
+        rows.append(recheck)
+        rows.append([Button.inline(BACK_LABEL, encode_result_action_callback("result", car_id, run_id))])
+        return rows
+    more = [Button.inline(texts.DETAILS_LABEL, encode_result_action_callback("details", car_id, run_id))]
+    rows += [more, recheck] if has_debt else [recheck, more]
+    if offer_monitoring_car_id is not None:
+        rows.append(monitoring_offer_row(offer_monitoring_car_id))
+    rows.append([Button.inline(BACK_LABEL, encode_car_open_callback(car_id))])
+    return rows
 
 
 def decode_car_action_callback(data: bytes | None) -> tuple[str, int] | None:
