@@ -9,10 +9,14 @@
   с коротким текстом;
 - successful_payment: сначала записать платёж в локальную очередь (SQLite рядом с БД бота), затем
   POST /v1/payments/stars/confirm; таймаут, сеть и любой ответ кроме 200/404 — повтор с паузами
-  (в обработчике и потом в фоне, в том числе после перезапуска). Ключ идемпотентности —
-  telegram_payment_charge_id: повтор того же обновления Telegram второй раз ничего не делает, повтор
-  запроса сервис принимает как `duplicate`. Клиенту бот сам ничего не пишет: уведомление и выдача
-  приходят через outbox;
+  (в обработчике и потом в фоне, в том числе после перезапуска и при выключенном разделе — см.
+  shop.build_stars_recovery). Повторы не прекращаются (пауза растёт до 1 ч); через 72 ч — одна ошибка
+  в журнал. Ключ идемпотентности — telegram_payment_charge_id: повтор того же обновления Telegram
+  второй раз ничего не делает, повтор запроса сервис принимает как `duplicate`. Клиенту бот сам ничего
+  не пишет: уведомление и выдача приходят через outbox;
+- оплата, пришедшая, пока бот был остановлен (Telethon без catch_up её не получит): при запуске и раз в
+  10 мин бот читает свои входящие транзакции Stars (payments.getStarsTransactions) и ставит в очередь
+  оплаты раздела (payload `esim:…`), которых в очереди нет, — дальше обычный путь подтверждения;
 - возврат по просьбе сервиса (доставка `stars_refund`): payments.refundStarsCharge, повторный
   возврат (CHARGE_ALREADY_REFUNDED) — не ошибка;
 - возврат, сделанный мимо сервиса (служебное сообщение о возврате в чате), — POST
@@ -54,9 +58,14 @@ TERMS_TEXT = (
 )
 
 _RETRY_IN_HANDLER = (0.0, 1.0, 3.0)
-_GIVE_UP_AFTER_SECONDS = 72 * 3600
+_ALERT_AFTER_SECONDS = 72 * 3600        # одна ошибка в журнал; повторы продолжаются
+_MAX_BACKOFF_SECONDS = 3600.0
 _KEEP_DONE_SECONDS = 30 * 24 * 3600
-_IN_HANDLER_RESERVE_SECONDS = 60.0      # пока обработчик сам повторяет, фон эту запись не берёт
+_IN_HANDLER_RESERVE_SECONDS = 60.0      # запись только что из обработчика: фон её пока не берёт
+ESIM_PAYLOAD_PREFIX = "esim:"           # контракт v2, 5.1: payload счёта раздела
+BACKFILL_INTERVAL_SECONDS = 600.0
+_BACKFILL_LOOKBACK_SECONDS = 7 * 24 * 3600
+_BACKFILL_PAGES = 5
 _ALREADY_REFUNDED = "CHARGE_ALREADY_REFUNDED"
 DONE_STATUSES = frozenset({"accepted", "duplicate", "review", "late", "unknown_order", "recorded"})
 _WARN_STATUSES = frozenset({"review", "late", "unknown_order"})
@@ -235,8 +244,14 @@ class StarsSpool:
     Ключ — (вид, telegram charge id): повтор обновления не создаёт вторую запись. Записанные
     хранятся 30 дней (защита от повтора), неподтверждённые — пока сервис не ответит."""
 
-    def __init__(self, path: str | Path) -> None:
-        self._db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+    def __init__(self, path: str | Path, *, create: bool = True) -> None:
+        """create=False — только существующий файл (восстановление при выключенном разделе: файл не
+        создаётся, если его нет; sqlite3.OperationalError)."""
+        if create or str(path) == ":memory:":
+            self._db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+        else:
+            self._db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True,
+                                       isolation_level=None, check_same_thread=False)
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS esim_stars_queue ("
             " kind TEXT NOT NULL, charge_id TEXT NOT NULL, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,"
@@ -244,7 +259,12 @@ class StarsSpool:
             " total_amount INTEGER NOT NULL DEFAULT 0, provider_charge_id TEXT NOT NULL DEFAULT '',"
             " state TEXT NOT NULL DEFAULT 'pending', result TEXT, attempts INTEGER NOT NULL DEFAULT 0,"
             " next_attempt_at REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,"
-            " PRIMARY KEY (kind, charge_id))")
+            " alerted_at REAL, PRIMARY KEY (kind, charge_id))")
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(esim_stars_queue)")}
+        if "alerted_at" not in columns:            # очередь первой версии
+            self._db.execute("ALTER TABLE esim_stars_queue ADD COLUMN alerted_at REAL")
+        # Первая версия бросала повторы через 72 ч (state='stuck'): такие записи снова в работе.
+        self._db.execute("UPDATE esim_stars_queue SET state = 'pending' WHERE state = 'stuck'")
 
     def add(self, item: StarsPayment | StarsRefundNotice, now: float) -> bool:
         if isinstance(item, StarsPayment):
@@ -264,26 +284,38 @@ class StarsSpool:
                                (kind, charge_id)).fetchone()
         return row[0] if row else None
 
-    def due(self, now: float, limit: int = 20) -> list[tuple[StarsPayment | StarsRefundNotice, int, float]]:
+    def has_payload(self, payload: str) -> bool:
+        """Есть ли оплата с этим payload (счёт раздела однозначен) — в любом состоянии."""
+        return self._db.execute("SELECT 1 FROM esim_stars_queue WHERE kind = ? AND payload = ? LIMIT 1",
+                                (_PAYMENT, payload)).fetchone() is not None
+
+    def due(self, now: float, limit: int = 20) -> list[tuple[StarsPayment | StarsRefundNotice, int, float, bool]]:
+        """(запись, попыток, создана, уже было предупреждение 72 ч) — незаписанные, у которых подошёл срок."""
         rows = self._db.execute(
             "SELECT kind, charge_id, user_id, chat_id, payload, currency, total_amount, provider_charge_id, attempts,"
-            " created_at FROM esim_stars_queue WHERE state = 'pending' AND next_attempt_at <= ?"
-            " ORDER BY created_at LIMIT ?", (now, limit)).fetchall()
-        out: list[tuple[StarsPayment | StarsRefundNotice, int, float]] = []
-        for kind, charge_id, user_id, chat_id, payload, currency, amount, provider, attempts, created in rows:
+            " created_at, alerted_at FROM esim_stars_queue WHERE state = 'pending' AND next_attempt_at <= ?"
+            " ORDER BY next_attempt_at, created_at LIMIT ?", (now, limit)).fetchall()
+        out: list[tuple[StarsPayment | StarsRefundNotice, int, float, bool]] = []
+        for kind, charge_id, user_id, chat_id, payload, currency, amount, provider, attempts, created, alerted in rows:
             item = (StarsPayment(user_id=user_id, chat_id=chat_id, payload=payload, currency=currency,
                                  total_amount=amount, telegram_charge_id=charge_id, provider_charge_id=provider)
                     if kind == _PAYMENT else StarsRefundNotice(user_id=user_id, telegram_charge_id=charge_id))
-            out.append((item, attempts, created))
+            out.append((item, attempts, created, alerted is not None))
         return out
 
     def mark(self, item: StarsPayment | StarsRefundNotice, state: str, now: float, *, result: str | None = None,
-             attempts: int | None = None, next_attempt_at: float = 0.0) -> None:
-        kind = _PAYMENT if isinstance(item, StarsPayment) else _REFUND
-        self._db.execute(
+             attempts: int | None = None, next_attempt_at: float = 0.0) -> bool:
+        """Только из 'pending': записанную ('done') ничто не вернёт в очередь. False — записи нет или она
+        уже не в очереди."""
+        cursor = self._db.execute(
             "UPDATE esim_stars_queue SET state = ?, result = COALESCE(?, result), attempts = COALESCE(?, attempts),"
-            " next_attempt_at = ?, updated_at = ? WHERE kind = ? AND charge_id = ?",
-            (state, result, attempts, next_attempt_at, now, kind, item.telegram_charge_id))
+            " next_attempt_at = ?, updated_at = ? WHERE kind = ? AND charge_id = ? AND state = 'pending'",
+            (state, result, attempts, next_attempt_at, now, _kind(item), item.telegram_charge_id))
+        return cursor.rowcount == 1
+
+    def mark_alerted(self, item: StarsPayment | StarsRefundNotice, now: float) -> None:
+        self._db.execute("UPDATE esim_stars_queue SET alerted_at = ? WHERE kind = ? AND charge_id = ?",
+                         (now, _kind(item), item.telegram_charge_id))
 
     def prune(self, now: float) -> None:
         self._db.execute("DELETE FROM esim_stars_queue WHERE state = 'done' AND updated_at < ?",
@@ -296,11 +328,16 @@ class StarsSpool:
         self._db.close()
 
 
+def _kind(item: StarsPayment | StarsRefundNotice) -> str:
+    return _PAYMENT if isinstance(item, StarsPayment) else _REFUND
+
+
 # --- обработка ----------------------------------------------------------------------------------------------
 
 
 def _backoff(attempts: int) -> float:
-    return float(min(600, 15 * 2 ** max(0, attempts - 1)))
+    """15 с, 30 с, 1 мин … до 1 ч — и дальше раз в час, пока сервис не запишет."""
+    return float(min(_MAX_BACKOFF_SECONDS, 15 * 2 ** min(max(0, attempts - 1), 12)))
 
 
 class StarsPayments:
@@ -315,6 +352,8 @@ class StarsPayments:
         self._clock = clock
         self._sleep = sleep
         self._lock = asyncio.Lock()
+        self._inflight: set[tuple[str, str]] = set()   # обработчик сам повторяет — фон не трогает
+        self._backfill_error: str | None = None
 
     # счёт
     @staticmethod
@@ -405,16 +444,21 @@ class StarsPayments:
             logger.info("eSIM Stars: повтор уведомления (%s) пользователя %s — пропущен", what, payment.user_id)
             return "duplicate_update"
         logger.info("eSIM Stars: %s пользователя %s получена, отправляем сервису", what, payment.user_id)
-        outcome = ConfirmOutcome("retry")
-        attempts = 0
-        for delay in _RETRY_IN_HANDLER:
-            if delay:
-                await self._sleep(delay)
-            attempts += 1
-            outcome = await self._send(payment)
-            if outcome.done:
-                break
-        self._settle(payment, outcome, attempts)
+        key = (_kind(payment), payment.telegram_charge_id)
+        self._inflight.add(key)
+        try:
+            outcome = ConfirmOutcome("retry")
+            attempts = 0
+            for delay in _RETRY_IN_HANDLER:
+                if delay:
+                    await self._sleep(delay)
+                attempts += 1
+                outcome = await self._send(payment)
+                if outcome.done:
+                    break
+            self._settle(payment, outcome, attempts)
+        finally:
+            self._inflight.discard(key)
         return outcome.status
 
     async def _send(self, item: StarsPayment | StarsRefundNotice) -> ConfirmOutcome:
@@ -435,35 +479,98 @@ class StarsPayments:
         now = self._clock()
         what = "оплата" if isinstance(item, StarsPayment) else "возврат"
         if outcome.done:
-            self.spool.mark(item, "done", now, result=outcome.status, attempts=attempts)
+            if not self.spool.mark(item, "done", now, result=outcome.status, attempts=attempts):
+                return                                 # уже записана другим путём
             if outcome.status in _WARN_STATUSES:
                 logger.warning("eSIM Stars: %s пользователя %s записана сервисом со статусом %s — нужен разбор",
                                what, item.user_id, outcome.status)
             else:
                 logger.info("eSIM Stars: %s пользователя %s записана сервисом (%s)", what, item.user_id, outcome.status)
             return
-        self.spool.mark(item, "pending", now, attempts=attempts, next_attempt_at=now + _backoff(attempts))
-        logger.warning("eSIM Stars: сервис не записал %s пользователя %s (попытка %s) — повтор позже",
-                       what, item.user_id, attempts)
+        if not self.spool.mark(item, "pending", now, attempts=attempts, next_attempt_at=now + _backoff(attempts)):
+            return
+        logger.warning("eSIM Stars: сервис не записал %s пользователя %s (попытка %s) — повтор через %s с",
+                       what, item.user_id, attempts, int(_backoff(attempts)))
 
     async def retry_due(self) -> int:
-        """Фоновый повтор незаписанных оплат/возвратов (в том числе после перезапуска бота)."""
+        """Фоновый повтор незаписанных оплат/возвратов (в том числе после перезапуска бота). Повторы не
+        прекращаются; запись старше 72 ч — одна ошибка в журнал (и только после попытки)."""
         if self._lock.locked():
             return 0
         async with self._lock:
             now = self._clock()
             done = 0
-            for item, attempts, created_at in self.spool.due(now):
-                if now - created_at > _GIVE_UP_AFTER_SECONDS:
-                    self.spool.mark(item, "stuck", now)
-                    logger.error("eSIM Stars: сервис не записал оплату/возврат пользователя %s за 72 ч — "
-                                 "нужен разбор вручную", item.user_id)
+            for item, attempts, created_at, alerted in self.spool.due(now):
+                if (_kind(item), item.telegram_charge_id) in self._inflight:
                     continue
                 outcome = await self._send(item)
                 self._settle(item, outcome, attempts + 1)
                 done += outcome.done
+                if not outcome.done and not alerted and now - created_at >= _ALERT_AFTER_SECONDS:
+                    self.spool.mark_alerted(item, now)
+                    logger.error("eSIM Stars: сервис 72 ч не записывает %s пользователя %s (попыток: %s) — "
+                                 "нужен разбор; повторы продолжаются раз в час",
+                                 "оплату" if isinstance(item, StarsPayment) else "возврат", item.user_id,
+                                 attempts + 1)
             self.spool.prune(now)
             return done
+
+    # оплаты, пришедшие, пока бот был остановлен
+    @staticmethod
+    def payment_from_transaction(tx: Any) -> StarsPayment | None:
+        """Входящая транзакция Stars -> оплата раздела (payload `esim:…`); иначе None.
+        id транзакции — тот же telegram_payment_charge_id, что в successful_payment."""
+        if not isinstance(tx, types.StarsTransaction) or tx.refund or tx.pending or tx.failed:
+            return None
+        peer = tx.peer.peer if isinstance(tx.peer, types.StarsTransactionPeer) else None
+        amount = tx.amount
+        if not isinstance(peer, types.PeerUser) or not isinstance(amount, types.StarsAmount) or amount.nanos:
+            return None
+        payload = bytes(tx.bot_payload or b"").decode("utf-8", "replace")
+        if not payload.startswith(ESIM_PAYLOAD_PREFIX) or not isinstance(tx.id, str) or not tx.id \
+                or not 1 <= amount.amount <= 1_000_000:
+            return None
+        return StarsPayment(user_id=peer.user_id, chat_id=peer.user_id, payload=payload, currency=CURRENCY,
+                            total_amount=amount.amount, telegram_charge_id=tx.id)
+
+    async def backfill(self, telegram) -> int:
+        """Входящие транзакции Stars бота за 7 дней: оплаты раздела, которых нет в очереди (ни по id
+        платежа, ни по payload), — в очередь и сервису обычным путём. Возвращает, сколько найдено."""
+        now = self._clock()
+        found = 0
+        offset = ""
+        try:
+            for _page in range(_BACKFILL_PAGES):
+                status = await telegram(functions.payments.GetStarsTransactionsRequest(
+                    peer=types.InputPeerSelf(), offset=offset, limit=100, inbound=True))
+                history = getattr(status, "history", None) or []
+                older = False
+                for tx in history:
+                    date = getattr(tx, "date", None)
+                    if date is not None and date.timestamp() < now - _BACKFILL_LOOKBACK_SECONDS:
+                        older = True
+                        continue
+                    payment = self.payment_from_transaction(tx)
+                    if payment is None or self.spool.state(payment.telegram_charge_id) is not None \
+                            or self.spool.has_payload(payment.payload):
+                        continue
+                    found += 1
+                    logger.warning("eSIM Stars: оплата пользователя %s пришла, пока бот был остановлен — "
+                                   "отправляем сервису", payment.user_id)
+                    await self.on_payment(payment)
+                offset = getattr(status, "next_offset", None)
+                if older or not offset or not isinstance(offset, str):
+                    break
+        except Exception as exc:  # noqa: BLE001 - не мешает приёму новых оплат; повтор через 10 мин
+            error = f"{type(exc).__name__}:{getattr(exc, 'message', '')}"
+            if error != self._backfill_error:
+                logger.warning("eSIM Stars: транзакции Stars не прочитаны (%s) — повтор через 10 мин", error)
+            self._backfill_error = error
+            return found
+        if self._backfill_error is not None:
+            logger.info("eSIM Stars: транзакции Stars снова читаются")
+            self._backfill_error = None
+        return found
 
     # возврат по просьбе сервиса
     async def refund(self, telegram, user_id: int, charge_id: str) -> str:

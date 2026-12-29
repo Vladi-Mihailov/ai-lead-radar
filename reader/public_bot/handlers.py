@@ -255,10 +255,15 @@ def register(
         # баг "Fix the Georgia public bot /start greeting": раньше здесь
         # был голый MAIN_MENU_TEXT без подсказки).
         trusted = controller.is_trusted(event.sender_id)
+        # Ссылка /start esim_<код> при открытом диалоге с оператором: допущенному — сразу в раздел eSIM,
+        # остальным — менеджерам уходит только «/start» (одноразовый код в группу не попадает).
+        if esim is not None and await esim.handle_claim_during_support(event, support, is_trusted=trusted):
+            return
         if await handle_private_support(
             event, support, is_trusted=trusted, reset_state=lambda: controller.reset_conversation(event.chat_id),
             main_menu=main_menu_keyboard(is_trusted=trusted, user_id=event.sender_id),
             main_menu_text=START_GREETING_TEXT,
+            forward_text=esim.support_forward_text if esim is not None else None,
         ):
             return
 

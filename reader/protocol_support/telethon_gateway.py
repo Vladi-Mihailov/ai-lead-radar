@@ -10,6 +10,7 @@
   вызывается в начале обычного обработчика: True — сообщение обработано
   здесь и в обычную логику проверки штрафов/дорог не идёт."""
 
+import dataclasses
 import logging
 from collections.abc import Callable
 
@@ -144,9 +145,12 @@ def register_support_group_handlers(client, service: ProtocolSupportService) -> 
 
 
 async def handle_private_support(event, support: ProtocolSupportService | None, *, is_trusted: bool,
-                                 reset_state: Callable[[], None], main_menu: list, main_menu_text: str) -> bool:
+                                 reset_state: Callable[[], None], main_menu: list, main_menu_text: str,
+                                 forward_text: Callable[[str], str] | None = None) -> bool:
     """True — сообщение обработано режимом оператора (в обычную логику бота
-    не передавать). Менеджеры (trusted) кнопки «Оператор» не имеют."""
+    не передавать). Менеджеры (trusted) кнопки «Оператор» не имеют.
+    forward_text — что переслать менеджерам вместо текста клиента (например, без одноразового кода
+    из ссылки /start esim_<код>); не задано — текст как есть."""
     text = (getattr(event, "raw_text", None) or "").strip()
     user_id = event.sender_id
 
@@ -173,6 +177,8 @@ async def handle_private_support(event, support: ProtocolSupportService | None, 
         return True
 
     message = message_from_event(event)
+    if forward_text is not None and message.text:
+        message = dataclasses.replace(message, text=forward_text(message.text))
     if message.kind == KIND_UNSUPPORTED:
         await event.respond(texts.UNSUPPORTED_USER_TEXT, buttons=operator_chat_keyboard())
         return True

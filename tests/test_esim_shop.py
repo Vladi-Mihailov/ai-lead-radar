@@ -10,7 +10,11 @@
 - Telegram Stars: счёт XTR, pre_checkout, successful_payment с идемпотентными повторами (и после
   перезапуска), возврат по просьбе сервиса и сообщение о возврате мимо сервиса, /paysupport и /terms;
 - сбой сервиса eSIM не ломает штрафы и наоборот; outbox своим токеном с ack/fail;
-- в логах нет кодов активации, кодов привязки, payload оплаты, id платежей и ключей.
+- в логах нет кодов активации, кодов привязки, payload оплаты, id платежей и ключей;
+- доработки после ревью: незаписанные оплаты Stars повторяются бесконечно (и при выключенном
+  разделе/Stars), пропущенные во время простоя оплаты находятся по транзакциям Stars, недоступный
+  сервис не засыпает журнал, повтор доставки не дублирует QR, код из ссылки не уходит менеджерам,
+  двойное нажатие не выставляет второй счёт.
 Реальный Telegram, реальные токены и реальный сервис заказов не используются.
 """
 
@@ -30,11 +34,13 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from reader.esim_shop import build_esim_shop, load_esim_shop_settings, run_esim_delivery_poller  # noqa: E402
+from reader.esim_shop import build_stars_recovery, run_stars_recovery  # noqa: E402
+from reader.esim_shop import shop as shop_module  # noqa: E402
 from reader.esim_shop import stars as stars_module  # noqa: E402
-from reader.esim_shop.config import parse_allowed_ids  # noqa: E402
+from reader.esim_shop.config import load_orders_connection, parse_allowed_ids  # noqa: E402
 from reader.esim_shop.logfilter import EsimRedactFilter, redact  # noqa: E402
 from reader.esim_shop.render import CAPTION_LIMIT, inline_buttons, split_html  # noqa: E402
-from reader.esim_shop.shop import HIDDEN_TEXT, NOT_AVAILABLE_TOAST, UNAVAILABLE_TEXT  # noqa: E402
+from reader.esim_shop.shop import BUSY_TOAST, HIDDEN_TEXT, NOT_AVAILABLE_TOAST, UNAVAILABLE_TEXT  # noqa: E402
 from reader.esim_shop.stars import (  # noqa: E402
     PAYSUPPORT_TEXT,
     PRECHECKOUT_FORBIDDEN,
@@ -994,12 +1000,32 @@ async def test_confirm_statuses_and_stuck_payments(tmp_path, caplog):
         assert shop.stars.spool.state(f"tg-charge-{index}") == "done"
     assert "статусом review" in caplog.text and "статусом unknown_order" in caplog.text
 
+    # Сервис долго недоступен: повторы не прекращаются (пауза до 1 ч), через 72 ч — одна ошибка в журнал,
+    # и только после очередной попытки (без попытки запись не бросается).
     orders.down = True
-    stuck = StarsPayments.payment_from_update(_payment_update(charge="tg-charge-stuck"))
-    assert await shop.stars.on_payment(stuck) == "retry"
-    now[0] += 73 * 3600
+    slow = StarsPayments.payment_from_update(_payment_update(charge="tg-charge-slow"))
+    assert await shop.stars.on_payment(slow) == "retry"
+    pauses = []
+    for _ in range(12):                                  # ~25 ч: паузы растут и упираются в 1 ч
+        row = shop.stars.spool._db.execute("SELECT next_attempt_at FROM esim_stars_queue WHERE charge_id = ?",
+                                           ("tg-charge-slow",)).fetchone()
+        pauses.append(row[0] - now[0])
+        now[0] = row[0] + 1
+        await shop.stars.retry_due()
+    assert max(pauses) == 3600 and pauses == sorted(pauses) and "72 ч" not in caplog.text
+    now[0] += 70 * 3600                                  # now > 72 h since the payment
+    orders.down = False
+    orders.payment_replies = ["down"]
+    before = len(orders.calls_to("/v1/payments/stars/confirm"))
     await shop.stars.retry_due()
-    assert shop.stars.spool.state("tg-charge-stuck") == "stuck" and "72 ч" in caplog.text
+    assert len(orders.calls_to("/v1/payments/stars/confirm")) == before + 1   # the 72 h mark: one more attempt
+    assert shop.stars.spool.state("tg-charge-slow") == "pending" and caplog.text.count("72 ч") == 1
+    now[0] += 3601
+    orders.payment_replies = ["down"]
+    await shop.stars.retry_due()
+    assert caplog.text.count("72 ч") == 1                                     # one alert, retries go on
+    now[0] += 3601
+    assert await shop.stars.retry_due() == 1 and shop.stars.spool.state("tg-charge-slow") == "done"
 
 
 async def test_refund_made_outside_the_service_is_reported_with_retries(tmp_path):
@@ -1129,15 +1155,426 @@ def test_spool_is_idempotent_by_kind_and_charge_id(tmp_path):
     assert spool.add(refund, 1.0) is True and spool.pending_count() == 2
     assert spool.due(30.0) == [] and len(spool.due(61.0)) == 2   # reserved while the handler retries
     assert spool.state(CHARGE) == "pending" and spool.state(CHARGE, "refund") == "pending"
-    spool.mark(payment, "done", 3.0, result="accepted")
+    assert spool.has_payload(PAYLOAD) and not spool.has_payload("esim:other")
+    assert spool.mark(payment, "done", 3.0, result="accepted") is True
+    # 'done' is never turned back into 'pending' (a late handler/background result changes nothing).
+    assert spool.mark(payment, "pending", 4.0, attempts=9, next_attempt_at=5.0) is False
+    assert spool.state(CHARGE) == "done"
     spool.prune(3.0 + 31 * 24 * 3600)
     assert spool.state(CHARGE) is None and spool.state(CHARGE, "refund") == "pending"
     spool.close()
 
 
+def test_spool_of_the_first_version_is_upgraded_and_stuck_rows_are_retried_again(tmp_path):
+    import sqlite3
+
+    db = sqlite3.connect(tmp_path / "old.sqlite3")
+    db.execute("CREATE TABLE esim_stars_queue (kind TEXT NOT NULL, charge_id TEXT NOT NULL, user_id INTEGER NOT NULL,"
+               " chat_id INTEGER NOT NULL, payload TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL DEFAULT 'XTR',"
+               " total_amount INTEGER NOT NULL DEFAULT 0, provider_charge_id TEXT NOT NULL DEFAULT '',"
+               " state TEXT NOT NULL DEFAULT 'pending', result TEXT, attempts INTEGER NOT NULL DEFAULT 0,"
+               " next_attempt_at REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL,"
+               " PRIMARY KEY (kind, charge_id))")
+    db.execute("INSERT INTO esim_stars_queue (kind, charge_id, user_id, chat_id, payload, total_amount, state,"
+               " created_at, updated_at) VALUES ('payment', ?, ?, ?, ?, 539, 'stuck', 1, 1)", (CHARGE, USER, USER, PAYLOAD))
+    db.commit()
+    db.close()
+    spool = StarsSpool(tmp_path / "old.sqlite3", create=False)
+    assert spool.state(CHARGE) == "pending" and len(spool.due(10.0)) == 1
+    spool.close()
+    with pytest.raises(Exception):
+        StarsSpool(tmp_path / "missing.sqlite3", create=False)          # never created by recovery
+    assert not (tmp_path / "missing.sqlite3").exists()
+
+
+async def test_background_retry_skips_a_payment_the_handler_is_still_sending(tmp_path):
+    now = [1000.0]
+    release = asyncio.Event()
+    calls = []
+
+    class SlowBackend:
+        async def confirm_payment(self, payment):
+            calls.append(payment.telegram_charge_id)
+            await release.wait()                     # e.g. 3 x 60 s timeouts
+            return ConfirmOutcome("accepted")
+
+    shop = _stars_shop(FakeOrders(), tmp_path, backend=SlowBackend(), clock=lambda: now[0])
+    handler = asyncio.ensure_future(shop.stars.on_payment(StarsPayments.payment_from_update(_payment_update())))
+    await asyncio.sleep(0)
+    now[0] += 600                                    # far beyond the 60 s reservation
+    assert await shop.stars.retry_due() == 0 and calls == [CHARGE]
+    release.set()
+    assert await handler == "accepted" and shop.stars.spool.state(CHARGE) == "done"
+    now[0] += 600
+    assert await shop.stars.retry_due() == 0 and calls == [CHARGE]
+
+
+# --- незаписанные оплаты при выключенном разделе / Stars -------------------------------------------------------
+
+ENV_CONN = {"GESHTRAFBOT_ESIM_API_KEY": GE_KEY}          # section and Stars off, connection still valid
+
+
+def _pending_spool(path, charge=CHARGE):
+    spool = StarsSpool(path)
+    spool.add(stars_module.StarsPayment(USER, USER, "esim:9f1c-SECRET", "XTR", 539, charge), 0.0)
+    spool.close()
+
+
+async def test_pending_stars_payments_are_retried_even_when_the_section_is_off(tmp_path, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(shop_module, "DOWN_POLL_SECONDS", (0.01, 0.01))
+    spool_path = tmp_path / "esim_stars_ge.sqlite3"
+    # Nothing to retry: no file -> nothing happens and no file is created (flag off = no change).
+    assert build_stars_recovery("GE", {}, spool_path=spool_path, shop=None) is None
+    assert not spool_path.exists() and caplog.text == ""
+    await run_stars_recovery(None)                                       # returns at once
+
+    _pending_spool(spool_path)
+    orders = FakeOrders()
+    orders.payment_replies = ["down"]
+    recovery = build_stars_recovery("GE", ENV_CONN, spool_path=spool_path, shop=None, http=orders.http)
+    assert recovery is not None and "в очереди 1 неподтверждённых" in caplog.text
+    ticks = iter(range(10_000, 10_000_000, 100))
+    recovery.stars._clock = lambda: float(next(ticks))                 # time moves on between passes
+    recovery.interval = 0.01
+    await asyncio.wait_for(run_stars_recovery(recovery), 5)              # stops once the queue is empty
+    calls = orders.calls_to("/v1/payments/stars/confirm")
+    assert len(calls) == 2 and calls[-1][1]["idempotency-key"] == f"stars:{CHARGE}"
+    assert recovery.stars.spool.pending_count() == 0 and "повтор остановлен" in caplog.text
+    await recovery.aclose()
+    # Empty queue -> nothing to do.
+    assert build_stars_recovery("GE", ENV_CONN, spool_path=spool_path, shop=None) is None
+    assert CHARGE not in caplog.text and GE_KEY not in caplog.text
+
+
+async def test_stars_recovery_cases(tmp_path, caplog):
+    spool_path = tmp_path / "esim_stars_ge.sqlite3"
+    _pending_spool(spool_path)
+    # Pending rows but no valid connection: one error, nothing started.
+    assert build_stars_recovery("GE", {}, spool_path=spool_path, shop=None) is None
+    assert "отправить сервису нельзя" in caplog.text
+    assert load_orders_connection("GE", {**ENV_CONN, "ESIM_ORDERS_URL": "https://esim.example"}) is None
+    assert load_orders_connection("GE", ENV_CONN).allows(USER) is False   # opens the section to nobody
+    # Section on, Stars on: the section itself retries — no separate recovery.
+    orders = FakeOrders()
+    stars_shop = _stars_shop(orders, tmp_path)
+    assert build_stars_recovery("GE", ENV_STARS, spool_path=spool_path, shop=stars_shop) is None
+    # Section on, Stars switched off: recovery takes over.
+    plain = _shop("GE", orders)
+    recovery = build_stars_recovery("GE", ENV_ON, spool_path=spool_path, shop=plain, http=orders.http)
+    assert recovery is not None and recovery.stars.spool.pending_count() == 1
+    await recovery.aclose()
+    # Config became invalid (bad allowlist) — the section is off, the payments are still retried.
+    broken = {**ENV_STARS, "GESHTRAFBOT_ESIM_ALLOWED_IDS": "@owner"}
+    assert build_esim_shop("GE", broken, main_menu=lambda t, u: None, main_menu_text="") is None
+    recovery = build_stars_recovery("GE", broken, spool_path=spool_path, shop=None, http=orders.http)
+    assert recovery is not None
+    await recovery.aclose()
+
+
+async def test_stars_startup_logs_the_pending_count_and_a_broken_spool_keeps_the_section(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    spool_path = tmp_path / "esim_stars_ge.sqlite3"
+    _pending_spool(spool_path)
+    shop = _shop("GE", FakeOrders(), env=ENV_STARS, stars_spool_path=spool_path)
+    assert shop.stars is not None and "в очереди 1 неподтверждённых оплат/возвратов — повтор в фоне" in caplog.text
+    # The spool cannot be opened (a directory): the section works, Stars are off, the bot keeps running.
+    bad = tmp_path / "dir.sqlite3"
+    bad.mkdir()
+    shop = _shop("GE", FakeOrders(), env=ENV_STARS, stars_spool_path=bad)
+    assert shop is not None and shop.stars is None and shop.client.features == ["url_buttons"]
+    assert "раздел без оплаты Stars" in caplog.text
+
+
+def test_building_the_section_never_raises(monkeypatch, caplog):
+    def boom(*_a, **_k):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(shop_module, "load_esim_shop_settings", boom)
+    assert build_esim_shop("GE", ENV_ON, main_menu=lambda t, u: None, main_menu_text="") is None
+    assert "раздел не собран (RuntimeError)" in caplog.text
+
+
+# --- оплаты, пришедшие, пока бот был остановлен --------------------------------------------------------------
+
+def _tx(charge, payload, *, user=USER, amount=539, **flags):
+    return types.StarsTransaction(id=charge, amount=types.StarsAmount(amount=amount, nanos=0), date=None,
+                                  peer=types.StarsTransactionPeer(peer=types.PeerUser(user)),
+                                  bot_payload=payload.encode(), **flags)
+
+
+class StarsHistoryTelegram(FakeTelegram):
+    def __init__(self, pages, **kwargs):
+        super().__init__(**kwargs)
+        self.pages = list(pages)
+
+    async def __call__(self, request):
+        if isinstance(request, functions.payments.GetStarsTransactionsRequest):
+            if self.request_error is not None:
+                raise self.request_error
+            self.requests.append(request)
+            history, next_offset = self.pages.pop(0) if self.pages else ([], None)
+            return types.payments.StarsStatus(balance=types.StarsAmount(amount=0, nanos=0), chats=[], users=[],
+                                              history=history, next_offset=next_offset)
+        return await super().__call__(request)
+
+
+async def test_payments_missed_while_the_bot_was_down_are_found_in_stars_transactions(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    orders = FakeOrders()
+    shop = _stars_shop(orders, tmp_path)
+    await shop.stars.on_payment(stars_module.StarsPayment(USER, USER, "esim:known", "XTR", 539, "tg-known"))
+    telegram = StarsHistoryTelegram([
+        ([_tx("tg-missed", "esim:9f1c-SECRET"), _tx("tg-known", "esim:known"),
+          _tx("tg-other", "donation:1"), _tx("tg-refund", "esim:r", refund=True),
+          _tx("tg-same-payload", "esim:known")], "page-2"),
+        ([_tx("tg-missed-2", "esim:7a2b-SECRET", user=STRANGER, amount=100)], None),
+    ])
+    assert await shop.stars.backfill(telegram) == 2
+    first = telegram.requests[0]
+    assert isinstance(first.peer, types.InputPeerSelf) and first.inbound is True and first.offset == ""
+    assert telegram.requests[1].offset == "page-2"
+    confirmed = {b["telegram_payment_charge_id"]: (b, h) for b, h in orders.calls_to("/v1/payments/stars/confirm")}
+    assert set(confirmed) == {"tg-known", "tg-missed", "tg-missed-2"}
+    body, headers = confirmed["tg-missed"]
+    assert headers["idempotency-key"] == "stars:tg-missed"
+    assert (body["user_id"], body["chat_id"], body["payload"], body["total_amount"]) == (USER, USER, "esim:9f1c-SECRET", 539)
+    assert confirmed["tg-missed-2"][0]["user_id"] == STRANGER          # recorded even if no longer allowlisted
+    # Next pass: everything is in the spool — nothing is sent again.
+    telegram.pages = [([_tx("tg-missed", "esim:9f1c-SECRET")], None)]
+    assert await shop.stars.backfill(telegram) == 0
+    assert len(orders.calls_to("/v1/payments/stars/confirm")) == 3
+    assert "SECRET" not in caplog.text and "tg-missed" not in caplog.text
+
+
+async def test_backfill_errors_are_logged_once_and_never_raise(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    shop = _stars_shop(FakeOrders(), tmp_path)
+    failing = StarsHistoryTelegram([], request_error=RpcError("BOT_METHOD_INVALID"))
+    assert await shop.stars.backfill(failing) == 0
+    assert await shop.stars.backfill(failing) == 0
+    assert caplog.text.count("транзакции Stars не прочитаны") == 1
+    assert await shop.stars.backfill(StarsHistoryTelegram([])) == 0
+    assert "снова читаются" in caplog.text
+    assert await shop.stars.backfill(FakeTelegram()) == 0               # unexpected reply shape
+
+
+async def test_poller_checks_missed_payments_only_with_stars(tmp_path, monkeypatch):
+    pauses = []
+    stop = asyncio.Event()
+
+    async def fake_pause(seconds, _stop):
+        pauses.append(seconds)
+        if len(pauses) >= 2:
+            stop.set()
+
+    monkeypatch.setattr(shop_module, "_pause", fake_pause)
+    telegram = StarsHistoryTelegram([])
+    await run_esim_delivery_poller(_stars_shop(FakeOrders(), tmp_path), telegram, stop=stop)
+    reads = [r for r in telegram.requests if isinstance(r, functions.payments.GetStarsTransactionsRequest)]
+    assert len(reads) == 1                                               # at start-up; then every 10 min
+    stop.clear()
+    pauses.clear()
+    plain = StarsHistoryTelegram([])
+    await run_esim_delivery_poller(_shop("GE", FakeOrders()), plain, stop=stop)
+    assert plain.requests == []
+
+
 # ===================================================================================================
 # 8. Журнал: никаких секретов
 # ===================================================================================================
+
+
+# ===================================================================================================
+# 7b. Недоступный сервис, повтор доставки, ссылка при диалоге с оператором, двойное нажатие
+# ===================================================================================================
+
+
+async def test_order_service_outage_logs_only_transitions_and_slows_the_poller(tmp_path, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    orders = FakeOrders(down=True)
+    shop = _shop("GE", orders)
+    for _ in range(5):
+        await shop.deliver_pending(FakeTelegram())
+        await shop.handle_message(FakeMessageEvent(LABEL_GE), is_trusted=False)
+    assert caplog.text.count("сервис заказов недоступен") == 1 and shop.client.down
+    orders.down = False
+    await shop.deliver_pending(FakeTelegram())
+    assert caplog.text.count("снова доступен") == 1 and "неудачных запросов: 10" in caplog.text
+    assert not shop.client.down and shop.client.failures == 0
+    # 502–504 count as an outage; other unexpected statuses — at most once per 10 min.
+    original = orders._handle
+    statuses = iter([503, 503, 422, 422, 422])
+
+    def flaky(request):
+        original(request)
+        return httpx.Response(next(statuses), json={})
+
+    shop.client._http = httpx.AsyncClient(transport=httpx.MockTransport(flaky))
+    for _ in range(5):
+        await shop.client.claim()
+    assert caplog.text.count("недоступен (HTTP 503)") == 1 and caplog.text.count("HTTP 422") == 1
+
+    pauses = []
+    stop = asyncio.Event()
+
+    async def fake_pause(seconds, _stop):
+        pauses.append(seconds)
+        if len(pauses) >= 3:
+            stop.set()
+
+    monkeypatch.setattr(shop_module, "_pause", fake_pause)
+    orders.down = True
+    shop.client._http = orders.http
+    await run_esim_delivery_poller(shop, FakeTelegram(), stop=stop)
+    assert pauses == [30.0, 60.0, 60.0]
+
+
+class ScriptedTelegram(FakeTelegram):
+    """send_message падает по сценарию: список исключений (None — успех) на каждый вызов."""
+
+    def __init__(self, text_script):
+        super().__init__()
+        self.text_script = list(text_script)
+
+    async def send_message(self, chat_id, text, *, parse_mode=None, buttons=None, link_preview=True, **_):
+        error = self.text_script.pop(0) if self.text_script else None
+        if error is not None:
+            raise error
+        self.sent.append(("text", chat_id, text, buttons))
+
+
+async def test_a_retried_install_delivery_never_sends_the_qr_twice(caplog):
+    orders = FakeOrders()
+    shop = _shop("GE", orders)
+    telegram = ScriptedTelegram([TimeoutError("network")])
+    orders.outbox = [_install_item(51)]
+    await shop.deliver_pending(telegram)                                 # photo sent, text failed
+    assert [s[0] for s in telegram.sent] == ["photo"] and orders.failed == [(51, "TimeoutError", False)]
+    orders.outbox = [_install_item(51)]                                  # the service retries the same delivery
+    await shop.deliver_pending(telegram)
+    assert [s[0] for s in telegram.sent] == ["photo", "text"] and orders.acked == [51]
+
+    # Telegram 400 because of the buttons: the same text without buttons, delivered.
+    telegram = ScriptedTelegram([RpcError("BUTTON_URL_INVALID", 400)])
+    orders.outbox = [_install_item(52)]
+    await shop.deliver_pending(telegram)
+    assert [(s[0], s[3] if s[0] == "text" else None) for s in telegram.sent] == [("photo", None), ("text", None)]
+    assert orders.acked[-1] == 52
+    # 400 without buttons: a retry would not help — permanent, and the photo is not sent again.
+    telegram = ScriptedTelegram([RpcError("MESSAGE_TOO_LONG", 400)])
+    orders.outbox = [{**_install_item(53), "buttons": []}]
+    await shop.deliver_pending(telegram)
+    assert orders.failed[-1] == (53, "RpcError", True)
+
+    # The ack is lost: the service hands the delivery out again — the bot only acknowledges it.
+    original = orders._handle
+
+    def ack_fails(request):
+        response = original(request)
+        return httpx.Response(500, json={}) if request.url.path.endswith("/ack") else response
+
+    shop.client._http = httpx.AsyncClient(transport=httpx.MockTransport(ack_fails))
+    telegram = FakeTelegram()
+    orders.outbox = [_install_item(54)]
+    await shop.deliver_pending(telegram)
+    assert "доставка 54 отправлена, но сервис не принял подтверждение" in caplog.text
+    shop.client._http = orders.http
+    orders.outbox = [_install_item(54)]
+    await shop.deliver_pending(telegram)
+    assert [s[0] for s in telegram.sent] == ["photo", "text"] and orders.acked.count(54) == 2
+    # Same id, different content (e.g. after a service database reset) — a different delivery.
+    orders.outbox = [{**_install_item(54), "text": "другая выдача"}]
+    await shop.deliver_pending(telegram)
+    assert [s[0] for s in telegram.sent] == ["photo", "text", "photo", "text"]
+    assert DEMO_CODE not in caplog.text
+
+
+class FakeSupport:
+    """ProtocolSupportService: открытый диалог у всех; пересланное менеджерам записывается."""
+
+    enabled = True
+
+    def __init__(self):
+        self.forwarded = []
+
+    def open_dialog(self, user_id):
+        return object()
+
+    async def forward_from_user(self, user_id, *, username, display_name, message):
+        self.forwarded.append((user_id, message.text))
+        return True
+
+
+async def _ge_in_dialog(tmp_path, text, sender, esim):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    fx = GeFixture(tmp_path)
+    support = FakeSupport()
+    try:
+        client = _FakeTelethonClient()
+        ge_register(client, fx.controller, known_users_repository=fx.known_users_repository, support=support,
+                    esim=esim)
+        event = FakeMessageEvent(text, sender_id=sender)
+        await client.message_handler(event)
+        return support.forwarded, event.calls
+    finally:
+        fx.close()
+
+
+async def test_claim_link_during_an_operator_dialog_never_reaches_the_managers(tmp_path):
+    link = f"/start esim_{CLAIM_CODE}"
+    orders = FakeOrders()
+    # Allowed user: straight to the eSIM section, nothing forwarded.
+    forwarded, calls = await _ge_in_dialog(tmp_path / "a", link, USER, _shop("GE", orders))
+    assert forwarded == [] and orders.actions() == [f"esim:claim:{CLAIM_CODE}"] and "экран" in calls[0][1]
+    # Not allowed: forwarded as before, but without the one-time code.
+    forwarded, _ = await _ge_in_dialog(tmp_path / "b", link, STRANGER, _shop("GE", orders))
+    assert forwarded == [(STRANGER, "/start")] and len(orders.requests) == 1
+    # Ordinary messages in the dialog are forwarded unchanged.
+    forwarded, _ = await _ge_in_dialog(tmp_path / "c", "где мой QR?", USER, _shop("GE", orders))
+    assert forwarded == [(USER, "где мой QR?")]
+    # Flag off: exactly the old behaviour.
+    forwarded, _ = await _ge_in_dialog(tmp_path / "d", link, STRANGER, None)
+    assert forwarded == [(STRANGER, link)]
+
+    fx = TrFixture()
+    support = FakeSupport()
+    client = _FakeTelethonClient()
+    tr_register(client, fx.controller, known_users_repository=None, support=support, esim=_shop("TR", orders))
+    await client.message_handler(FakeMessageEvent(link, sender_id=STRANGER))
+    await client.message_handler(FakeMessageEvent(link, sender_id=USER))
+    assert support.forwarded == [(STRANGER, "/start")] and orders.actions()[-1] == f"esim:claim:{CLAIM_CODE}"
+
+
+async def test_double_tap_is_served_once_per_user(tmp_path):
+    orders = FakeOrders()
+    shop = _stars_shop(orders, tmp_path)
+    release = asyncio.Event()
+    actions = []
+    real_action = shop.client.action
+
+    async def slow_action(**kwargs):
+        actions.append(kwargs["action"])
+        await release.wait()
+        return await real_action(**kwargs)
+
+    shop.client.action = slow_action
+    first = FakeCallbackEvent(b"esim:c:5_30:539")
+    second = FakeCallbackEvent(b"esim:c:5_30:539")
+    task = asyncio.ensure_future(shop.handle_callback(first, is_trusted=False))
+    await asyncio.sleep(0)
+    await shop.handle_callback(second, is_trusted=False)
+    assert second.calls == [("answer", (BUSY_TOAST,), {})] and BUSY_TOAST == "Подождите…"
+    other = FakeCallbackEvent(b"esim:my", sender_id=42)                 # another user is not blocked
+    shop.settings = type(shop.settings)(**{**shop.settings.__dict__, "allowed_ids": frozenset({USER, 42})})
+    other_task = asyncio.ensure_future(shop.handle_callback(other, is_trusted=False))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(task, other_task)
+    assert actions == ["esim:c:5_30:539", "esim:my"]
+    again = FakeCallbackEvent(b"esim:my")
+    await shop.handle_callback(again, is_trusted=False)                  # free again after the first one
+    assert actions[-1] == "esim:my" and again.calls[0][0] == "answer" and again.calls[0][1] != (BUSY_TOAST,)
 
 
 def test_redaction_filter_removes_codes_keys_and_long_tokens():

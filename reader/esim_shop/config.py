@@ -82,18 +82,54 @@ def parse_allowed_ids(raw: str | None) -> frozenset[int] | None:
     return frozenset(int(t) for t in tokens)
 
 
+def _orders_url(env: Mapping[str, str]) -> str | None:
+    url = env.get("ESIM_ORDERS_URL", "http://127.0.0.1:18090").strip().rstrip("/")
+    # Этап 1: сервис заказов только на этом же хосте (127.0.0.1); внешний адрес — отдельное решение.
+    return url if _is_loopback(url) else None
+
+
+def _api_key(prefix: str, env: Mapping[str, str]) -> str | None:
+    key = env.get(f"{prefix}_ESIM_API_KEY", "").strip()
+    return key if len(key) >= 24 else None
+
+
+def _timings(env: Mapping[str, str]) -> tuple[float, float]:
+    """(timeout, poll interval) в допустимых пределах."""
+    try:
+        interval = float(env.get("ESIM_ORDERS_POLL_SECONDS", "3") or 3)
+    except ValueError:
+        interval = 3.0
+    try:
+        timeout = float(env.get("ESIM_ORDERS_TIMEOUT_SECONDS", "8") or 8)
+    except ValueError:
+        timeout = 8.0
+    return max(2.0, min(timeout, 60.0)), max(1.0, min(interval, 60.0))
+
+
+def load_orders_connection(bot_code: str, env: Mapping[str, str]) -> EsimShopSettings | None:
+    """Только связь с сервисом заказов (адрес и ключ бота), без флагов раздела: для повтора уже принятых
+    оплат Stars, когда раздел или Stars выключены. Раздел такие настройки никому не открывают
+    (allows() — всегда нет). None — адрес не 127.0.0.1 или ключ короче 24 символов (без записи в лог)."""
+    prefix = _PREFIX[bot_code]
+    url, key = _orders_url(env), _api_key(prefix, env)
+    if url is None or key is None:
+        return None
+    timeout, interval = _timings(env)
+    return EsimShopSettings(bot_code=bot_code, label=LABELS[bot_code], orders_url=url, api_key=key,
+                            timeout_seconds=timeout, poll_interval_seconds=interval)
+
+
 def load_esim_shop_settings(bot_code: str, env: Mapping[str, str]) -> EsimShopSettings | None:
     """None — раздел выключен (по умолчанию), скрыт от всех или настроен неверно (предупреждение в лог)."""
     prefix = _PREFIX[bot_code]
     if not _flag(env, f"{prefix}_ESIM_ENABLED"):
         return None
-    url = env.get("ESIM_ORDERS_URL", "http://127.0.0.1:18090").strip().rstrip("/")
-    if not _is_loopback(url):
-        # Этап 1: сервис заказов только на этом же хосте (127.0.0.1); внешний адрес — отдельное решение.
+    url = _orders_url(env)
+    if url is None:
         logger.warning("eSIM: ESIM_ORDERS_URL должен указывать на 127.0.0.1 — раздел выключен")
         return None
-    key = env.get(f"{prefix}_ESIM_API_KEY", "").strip()
-    if len(key) < 24:
+    key = _api_key(prefix, env)
+    if key is None:
         logger.warning("eSIM: %s_ESIM_API_KEY не задан или короче 24 символов — раздел выключен", prefix)
         return None
     allowed = parse_allowed_ids(env.get(f"{prefix}_ESIM_ALLOWED_IDS"))
@@ -110,16 +146,8 @@ def load_esim_shop_settings(bot_code: str, env: Mapping[str, str]) -> EsimShopSe
         logger.warning("eSIM: заданы и %s_ESIM_ALLOWED_IDS, и %s_ESIM_PUBLIC — раздел только для списка; "
                        "для продаж всем очистите список", prefix, prefix)
         public = False
-    try:
-        interval = float(env.get("ESIM_ORDERS_POLL_SECONDS", "3") or 3)
-    except ValueError:
-        interval = 3.0
-    try:
-        timeout = float(env.get("ESIM_ORDERS_TIMEOUT_SECONDS", "8") or 8)
-    except ValueError:
-        timeout = 8.0
+    timeout, interval = _timings(env)
     return EsimShopSettings(bot_code=bot_code, label=LABELS[bot_code], orders_url=url, api_key=key,
-                            timeout_seconds=max(2.0, min(timeout, 60.0)),
-                            poll_interval_seconds=max(1.0, min(interval, 60.0)),
+                            timeout_seconds=timeout, poll_interval_seconds=interval,
                             allowed_ids=allowed, public=public,
                             stars_enabled=_flag(env, f"{prefix}_ESIM_STARS"))
