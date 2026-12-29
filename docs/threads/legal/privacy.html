@@ -35,23 +35,29 @@ optional manual operator review).</p>
 <tr><th>Data</th><th>Source</th><th>What we do with it</th><th>Kept</th></tr>
 <tr><td>Access token of our own Threads account</td><td>Threads login (OAuth)</td>
 <td>Stored in a restricted file on our server to call the API</td><td>Until it expires (60 days, renewable) or access is revoked</td></tr>
-<tr><td>Post ID, text, time and media type of public posts that match our keywords</td><td>Threads keyword search</td>
-<td>Classified automatically in memory by fixed rules (no external AI service) and discarded immediately. <b>Text is never stored.</b></td><td>Not stored</td></tr>
+<tr><td>Post ID, text, time, media type and the author's numeric Threads ID of public posts that match our keywords</td><td>Threads keyword search</td>
+<td>Classified automatically in memory by fixed rules (no external AI service) and discarded immediately. The author ID is used only to recognise our own posts. <b>Text is never stored.</b></td><td>Not stored</td></tr>
 <tr><td>Keyed hash (HMAC) of the post ID and a text-similarity fingerprint</td><td>Computed by us</td>
 <td>Used only to avoid counting the same post twice. Cannot be reversed to the post, its author or its text without our secret key, and is never shared</td><td>Deleted automatically after 30 days</td></tr>
 <tr><td>Daily counts per medicine name and question type</td><td>Computed by us</td>
-<td>Shown to our administrators in a private internal dashboard</td><td>Kept as statistics; they contain no information about any person</td></tr>
+<td>Shown to our administrators in a private internal dashboard (our Telegram bot)</td><td>Kept as statistics; they contain no information about any person</td></tr>
 </table>
-<p>We do <b>not</b> request or store usernames, names, profile information, profile pictures, media, follower
-data, contact details, location of a person, or any health information about an identifiable person, and we do
-not store links to posts except as described in section 2a. We do not build profiles of people and do not try to
-identify authors.</p>
+<p>We do <b>not</b> request or store names, profile information, profile pictures, media, follower data, contact
+details, location of a person, or any health information about an identifiable person. We do not request or store
+usernames as data: a username appears only inside a link to a public post (a Threads web address contains the
+author's public username), and we keep such links only as described in section 2a. We do not build profiles of
+people and do not try to identify authors.</p>
 
 <h2>2a. Optional operator review (only when enabled by us)</h2>
 <p>When this mode is enabled, for a public post that asks about the availability, price, purchase or delivery of a
 medicine in Tbilisi, Lead Radar keeps the <b>link to that public post</b> together with the question type
 (for example “availability”) and the time, for <b>at most 72 hours</b>, and shows it to a short list of our
-authorised staff members in a private internal tool. A staff member may open the post in the Threads app and, at
+authorised staff members in our private internal tool in <b>Telegram</b> (a Telegram bot and our team's Telegram
+account, available only to our staff). Staff members receive a short Telegram notification that contains only a task
+number, the city and the time since the post; the link to the public post is shown only to the one staff member who
+takes the task. Task messages contain no post texts or medicine names; the post link shown to that staff member is a
+Threads web address and, like every Threads link, contains the author's public username. A staff member may open the
+post in the Threads app and, at
 their discretion, publish a <b>public reply from our brand account</b> with general information (for example, that
 a prescription and a doctor are required and which licensed pharmacies to contact). Replies are written manually;
 nothing is posted automatically and we never send private messages to authors. The link is deleted as soon as the
@@ -69,7 +75,8 @@ be re-identified.</p>
 
 <h2>4. What we never do</h2>
 <ul>
-<li>We do not sell, license, rent or share Threads data or statistics derived from it with third parties.</li>
+<li>We do not sell, license, rent or share Threads data or statistics derived from it with third parties. The
+service providers in section 5 only host or transmit data on our behalf.</li>
 <li>We do not use it for advertising targeting, for decisions about any person (including eligibility, credit,
 insurance, employment or housing), or to discriminate on any basis, including health.</li>
 <li>We do not send private messages to authors of posts and do not run any automated outreach; the only
@@ -79,9 +86,13 @@ data about people.</li>
 </ul>
 
 <h2>5. Who can access the data</h2>
-<p>Only our authorised administrators, through a private dashboard restricted to a list of approved accounts.
-Our servers are located in Germany (EU). Secrets are stored in files readable only by
+<p>Only our authorised administrators and staff, through our private Telegram tool restricted to a list of approved
+accounts. Our servers are located in Germany (EU). Secrets are stored in files readable only by
 the service account.</p>
+<p>Service providers: <b>Hetzner Online GmbH</b> (Germany) hosts our server; <b>Telegram</b> transmits our internal
+staff notifications and dashboard messages, which contain only task numbers, the city, times, de-identified counts
+and, for the staff member who takes a task, a link to a public post. Neither receives post texts from us; an
+author's public username reaches Telegram only as part of such a link.</p>
 
 <h2>6. How to revoke access and request deletion</h2>
 <ul>

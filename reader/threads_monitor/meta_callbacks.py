@@ -120,6 +120,7 @@ class LegalDetails:
 # <!--unless details-->…<!--end--> — пока реквизиты неполные. Без вложенности.
 _LEGAL_BLOCK = re.compile(r"<!--(if|unless) (operator|address|email|details)-->(.*?)<!--end-->", re.DOTALL)
 _LEGAL_COMMENT = re.compile(r"<!--(?!if |unless |end-->).*?-->\n?", re.DOTALL)
+_DOUBLE_DOT = re.compile(r"\.(</b>)\.")
 
 
 def render_legal(html: str, details: LegalDetails, base_url: str) -> str:
@@ -134,6 +135,8 @@ def render_legal(html: str, details: LegalDetails, base_url: str) -> str:
     html = _LEGAL_COMMENT.sub("", html)
     for key, value in values.items():
         html = html.replace("{{" + key + "}}", escape(value))
+    # название на точку («IP Mihailov V.M.») + точка конца предложения → одна точка
+    html = _DOUBLE_DOT.sub(r".\1", html)
     return html.replace("[BASE_URL]", escape(base_url))
 
 
