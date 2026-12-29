@@ -176,15 +176,17 @@ def test_queue_enabled_needs_operators(tmp_path):
 
 def test_committed_config_has_owner_roles(base_cfg):
     """Роли из решений владельца 28.12 и 29.12: Владимир и Автострахование —
-    ADMIN, четыре получателя Telegram-лидов (LEAD_FORWARD_TO) — OPERATOR
-    только в направлении; первичные уведомления — от аккаунта ai-lead-radar."""
+    ADMIN, подтверждённые получатели Telegram-лидов (LEAD_FORWARD_TO) — OPERATOR
+    только в направлении; первичные уведомления — от аккаунта ai-lead-radar.
+    @ao777oa777 (6557324579) — только после подтверждения личности."""
     q = base_cfg.operator_queue
-    assert q.operator_ids() == (685137235, 7603387662, 8779341985, 6557324579, 410811386, 8847286898)
-    assert [q.role(uid) for uid in q.operator_ids()] == ["admin", "admin"] + ["operator"] * 4
+    assert q.operator_ids() == (685137235, 7603387662, 8779341985, 410811386, 8847286898)
+    assert 6557324579 not in q.operator_ids()
+    assert [q.role(uid) for uid in q.operator_ids()] == ["admin", "admin"] + ["operator"] * 3
     assert q.admins == (685137235, 7603387662)
     assert q.operator_label(410811386) == "Алёна"
     assert q.delivery == "user_account" and q.notify_on_return is True and q.deep_link_bot == ""
-    assert q.enabled is False
+    assert q.enabled is False and base_cfg.admin_panel_enabled is True and base_cfg.admin_panel_demo is True
     assert 0 < q.warn_before_minutes < q.take_timeout_minutes
 
 

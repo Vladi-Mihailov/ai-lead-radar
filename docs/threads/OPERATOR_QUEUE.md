@@ -121,9 +121,9 @@ Threads keyword search (бизнес-аккаунт @pharmmosttbilisi)
   | 685137235 | Владимир | admin | users.db, 28.12: @Vladi_mihailov |
   | 7603387662 | Автострахование | admin | users.db, 28.12: @tplgee |
   | 8779341985 | alog7575 | operator | LEAD_FORWARD_TO (numeric) |
-  | 6557324579 | ao777oa777 | operator | кэш сессии reader; сверить при первом входе |
+  | — | ao777oa777 | нет роли | username больше не существует (сверка 29.12); роль — после подтверждения личности |
   | 410811386 | Алёна | operator | users.db, 28.12: @alenaogir |
-  | 8847286898 | bdlapq | operator | кэш сессии reader |
+  | 8847286898 | bdlapq | operator | кэш сессий reader и пересылка Telegram-лидов, 29.12 |
 
   Четверо операторов — получатели Telegram-лидов (решение 29.12); роль
   действует только в направлении «💊 Медицина | Тбилиси».

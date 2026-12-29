@@ -143,10 +143,23 @@ def test_menu_label_from_config(fx):
     assert fx.controller.main_menu_extra_labels() == [TITLE]
 
 
-def test_admin_panel_disabled_in_committed_config(monkeypatch):
-    """Деплой ветки не должен сам добавлять раздел в production-бот."""
+def test_admin_panel_enabled_in_committed_config(monkeypatch):
+    """Решение владельца 29.12: раздел и демо включены в production-боте;
+    рабочая очередь — нет (test_committed_config_has_owner_roles)."""
     from reader.inviter_admin_bot import main as bot_main
-    assert bot_main._build_threads_panel(None, lambda uid: True) == (None, None)
+    from reader.threads_monitor import storage
+
+    opened = []
+
+    class _Repo:
+        def __init__(self, path, **kwargs):
+            opened.append(path)
+
+    monkeypatch.setattr(storage, "ThreadsRepository", _Repo)   # БД проекта не создаётся и не меняется
+    controller, repository = bot_main._build_threads_panel(None, lambda uid: True)
+    assert controller is not None and isinstance(repository, _Repo)
+    assert opened == [bot_main.PROJECT_ROOT / "data" / "threads_monitor.db"]
+    assert controller.panel.cfg.admin_panel_demo is True and controller.panel.cfg.operator_queue.enabled is False
 
 
 def test_settings_screen_does_not_write_token_file(fx, tmp_path, monkeypatch):

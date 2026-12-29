@@ -109,10 +109,10 @@ notifications:
     - 7603387662    # Автострахование (ADMIN раздела)
 
 admin_panel:
-  # Раздел в reader/inviter_admin_bot (кнопка с title направления). Выключен,
-  # чтобы деплой ветки не менял production-бот сам по себе: включить
-  # отдельным решением (docs/threads/META_APP_SETUP.md, шаг 7).
-  enabled: false
+  # Раздел в reader/inviter_admin_bot (кнопка с title направления). Включён
+  # решением владельца 29.12 (первый этап production): раздел и демо для
+  # администраторов; рабочая очередь (operator_queue.enabled) — отдельно.
+  enabled: true
   # Демо-режим в «⚙️ Настройки» раздела: только администраторам, синтетические
   # карточки «🧪 ТЕСТ» из отдельной БД data/threads_operator_demo/ — только
   # тем администраторам, кто его включил (не в рабочие карточки).
@@ -153,7 +153,8 @@ operator_queue:
     7603387662: {name: Автострахование, role: admin}
     # Получатели Telegram-лидов (LEAD_FORWARD_TO), решение владельца 29.12.
     8779341985: {name: alog7575, role: operator}
-    6557324579: {name: ao777oa777, role: operator}   # id из кэша сессии reader — сверить при первом входе
+    # @ao777oa777 — роль после подтверждения личности: сверка 29.12 не
+    # подтвердила, кто сейчас пользуется аккаунтом (docs/threads/TELEGRAM_INTEGRATION.md).
     410811386: {name: Алёна, role: operator}         # @alenaogir
     8847286898: {name: bdlapq, role: operator}
   categories: [PURCHASE_REQUEST, AVAILABILITY_REQUEST, DELIVERY_REQUEST, PRICE_REQUEST]
