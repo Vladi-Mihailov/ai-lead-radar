@@ -82,7 +82,7 @@ class EsimOrdersClient:
     def __init__(self, settings: EsimShopSettings, http: httpx.AsyncClient | None = None,
                  features: tuple[str, ...] = (), clock: Callable[[], float] = time.monotonic) -> None:
         self._settings = settings
-        self._http = http or httpx.AsyncClient(timeout=settings.timeout_seconds)
+        self._http = http or httpx.AsyncClient(timeout=settings.timeout_seconds, trust_env=False)
         self.features = list(features)
         self.unauthorized = False          # последний ответ — 401 (неверный ключ бота)
         self.down = False                  # сервис не отвечает (сеть, таймаут, 502–504)
@@ -476,10 +476,29 @@ class EsimShop:
         sent = 0
         self._prune_sent_parts()
         for item in await self.client.claim():
-            delivery_id = item.get("delivery_id")
+            if not isinstance(item, dict):
+                logger.warning("eSIM: пропущен элемент outbox без формата доставки")
+                continue
+            try:
+                delivery_id = int(item.get("delivery_id"))
+            except (TypeError, ValueError):
+                # Без номера доставку нельзя ни подтвердить, ни вернуть: пропуск, остальные идут дальше.
+                logger.warning("eSIM: пропущена доставка без корректного номера")
+                continue
             kind = item.get("kind")
             try:
                 chat_id = int(item["chat_id"])
+            except (KeyError, TypeError, ValueError):
+                logger.warning("eSIM: доставка %s без корректного chat_id, без повтора", delivery_id)
+                await self.client.fail(delivery_id, "bad_chat_id", permanent=True)
+                continue
+            if kind != "stars_refund" and not self.settings.allows(chat_id):
+                # Пока раздел открыт не всем, бот не пишет тем, кого нет в списке, — даже по очереди сервиса.
+                logger.warning("eSIM: доставка %s адресована пользователю вне списка допуска — не отправлена",
+                               delivery_id)
+                await self.client.fail(delivery_id, "not_allowed", permanent=True)
+                continue
+            try:
                 if kind == "stars_refund":
                     await self._refund(telegram, chat_id, item)
                 else:

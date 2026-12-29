@@ -9,8 +9,10 @@ id доставок, id пользователей и типы ошибок. Ф�
   чтобы не менять журнал других частей бота;
 - на `reader.esim_shop.stars.charges` (предупреждения с id платежа Stars для разбора и возврата) — тоже
   только конкретные шаблоны: длинный telegram_payment_charge_id должен остаться читаемым.
-Запросы к сервису заказов и так не несут секретов в URL (всё в теле), поэтому строка httpx
-«HTTP Request: POST http://127.0.0.1:18090/v1/…» остаётся как есть.
+Запросы к сервису заказов и так не несут секретов в URL (всё в теле). Строки httpx об успешном
+опросе очереди и настроек раздела (`POST …/v1/deliveries/claim`, `GET …/v1/ui/config` к локальному
+сервису, ответ 200) идут раз в несколько секунд и ничего не сообщают — их отбрасывает EsimPollNoiseFilter
+(тоже только на логгере httpx). Остальные строки httpx, в том числе ошибки опроса, остаются как есть.
 """
 
 from __future__ import annotations
@@ -54,9 +56,29 @@ _ESIM_LOGGERS = ("reader.esim_shop", "reader.esim_shop.shop", "reader.esim_shop.
                  "reader.esim_shop.config")
 
 
+_POLL_NOISE = re.compile(r'^HTTP Request: (?:GET|POST) http://(?:127\.0\.0\.1|localhost|\[::1\]):\d+'
+                         r'/v1/(?:deliveries/claim|ui/config) "HTTP/1\.1 200')
+
+
+class EsimPollNoiseFilter(logging.Filter):
+    """Отбрасывает INFO-строки httpx об успешном опросе локального сервиса заказов (раз в 3 с)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno != logging.INFO:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        return _POLL_NOISE.match(message) is None
+
+
 def install_esim_log_redaction() -> None:
     targets = [(name, True) for name in _ESIM_LOGGERS] + [("httpx", False), ("reader.esim_shop.stars.charges", False)]
     for name, strict in targets:
         target = logging.getLogger(name)
         if not any(isinstance(f, EsimRedactFilter) for f in target.filters):
             target.addFilter(EsimRedactFilter(strict=strict))
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(f, EsimPollNoiseFilter) for f in httpx_logger.filters):
+        httpx_logger.addFilter(EsimPollNoiseFilter())

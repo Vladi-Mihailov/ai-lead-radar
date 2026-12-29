@@ -38,7 +38,12 @@ from reader.esim_shop import build_stars_recovery, run_stars_recovery  # noqa: E
 from reader.esim_shop import shop as shop_module  # noqa: E402
 from reader.esim_shop import stars as stars_module  # noqa: E402
 from reader.esim_shop.config import load_orders_connection, parse_allowed_ids  # noqa: E402
-from reader.esim_shop.logfilter import EsimRedactFilter, redact  # noqa: E402
+from reader.esim_shop.logfilter import (  # noqa: E402
+    EsimPollNoiseFilter,
+    EsimRedactFilter,
+    install_esim_log_redaction,
+    redact,
+)
 from reader.esim_shop.render import CAPTION_LIMIT, inline_buttons, split_html  # noqa: E402
 from reader.esim_shop.shop import BUSY_TOAST, HIDDEN_TEXT, NOT_AVAILABLE_TOAST, UNAVAILABLE_TEXT  # noqa: E402
 from reader.esim_shop.stars import (  # noqa: E402
@@ -297,7 +302,7 @@ def test_allowlist_public_and_fail_closed_rules():
     assert load_esim_shop_settings("GE", base) is None
     assert build_esim_shop("GE", base, main_menu=lambda t, u: None, main_menu_text="") is None
     # Опечатка в списке не открывает раздел всем, даже при PUBLIC=1.
-    assert load_esim_shop_settings("GE", {**base, "GESHTRAFBOT_ESIM_ALLOWED_IDS": "@vladi",
+    assert load_esim_shop_settings("GE", {**base, "GESHTRAFBOT_ESIM_ALLOWED_IDS": "@owner",
                                           "GESHTRAFBOT_ESIM_PUBLIC": "1"}) is None
     # Публичный режим — только при пустом списке и явном PUBLIC=1.
     public = load_esim_shop_settings("GE", {**base, "GESHTRAFBOT_ESIM_PUBLIC": "1"})
@@ -695,6 +700,61 @@ async def test_outbox_telegram_errors_are_returned_for_retry_or_marked_permanent
     orders.outbox = [_install_item(10)]
     await _shop("GE", orders).deliver_pending(FakeTelegram(fail_with=UserIsBlockedError()))
     assert orders.failed == [(9, "TimeoutError", False), (10, "UserIsBlockedError", True)] and orders.acked == []
+
+
+async def test_outbox_to_a_user_outside_the_allowlist_is_not_sent_and_failed_permanently(caplog):
+    caplog.set_level(logging.DEBUG)
+    orders = FakeOrders()
+    orders.outbox = [{**_install_item(31), "chat_id": STRANGER},
+                     {"delivery_id": 32, "chat_id": STRANGER, "kind": "notice", "text": "✅ Оплата", "buttons": []},
+                     _install_item(33)]
+    telegram = FakeTelegram()
+    assert await _shop("GE", orders).deliver_pending(telegram) == 1
+    assert {s[1] for s in telegram.sent} == {USER}
+    assert orders.failed == [(31, "not_allowed", True), (32, "not_allowed", True)] and orders.acked == [33]
+    assert str(STRANGER) not in caplog.text and DEMO_CODE not in caplog.text
+
+
+async def test_outbox_malformed_ids_do_not_stop_the_batch():
+    orders = FakeOrders()
+    orders.outbox = [{**_install_item(), "delivery_id": "not-a-number"},
+                     {**_install_item(), "delivery_id": None},
+                     "garbage",
+                     {**_install_item(34), "chat_id": "abc"},
+                     {k: v for k, v in _install_item(35).items() if k != "chat_id"},
+                     _install_item(36)]
+    telegram = FakeTelegram()
+    assert await _shop("GE", orders).deliver_pending(telegram) == 1
+    assert {s[1] for s in telegram.sent} == {USER}
+    assert orders.failed == [(34, "bad_chat_id", True), (35, "bad_chat_id", True)] and orders.acked == [36]
+
+
+def test_poll_noise_filter_drops_only_successful_local_poll_lines():
+    def rec(msg, level=logging.INFO):
+        return logging.LogRecord("httpx", level, __file__, 1, msg, None, None)
+
+    noise = EsimPollNoiseFilter()
+    for line in ('HTTP Request: POST http://127.0.0.1:18090/v1/deliveries/claim "HTTP/1.1 200 OK"',
+                 'HTTP Request: GET http://127.0.0.1:18090/v1/ui/config "HTTP/1.1 200 OK"',
+                 'HTTP Request: GET http://localhost:18190/v1/ui/config "HTTP/1.1 200 OK"'):
+        assert noise.filter(rec(line)) is False
+    for line in ('HTTP Request: POST http://127.0.0.1:18090/v1/deliveries/claim "HTTP/1.1 401 Unauthorized"',
+                 'HTTP Request: GET http://127.0.0.1:18090/v1/ui/config "HTTP/1.1 404 Not Found"',
+                 'HTTP Request: POST http://127.0.0.1:18090/v1/deliveries/7/ack "HTTP/1.1 200 OK"',
+                 'HTTP Request: POST http://127.0.0.1:18090/v1/ui/action "HTTP/1.1 200 OK"',
+                 'HTTP Request: POST https://api.example/v1/deliveries/claim "HTTP/1.1 200 OK"',
+                 'HTTP Request: GET https://police.example/fines "HTTP/1.1 200 OK"'):
+        assert noise.filter(rec(line)) is True
+    assert noise.filter(rec('HTTP Request: POST http://127.0.0.1:18090/v1/deliveries/claim "HTTP/1.1 200 OK"',
+                            logging.WARNING)) is True
+    httpx_logger = logging.getLogger("httpx")
+    before = list(httpx_logger.filters)
+    try:
+        install_esim_log_redaction()
+        install_esim_log_redaction()                                     # idempotent
+        assert sum(isinstance(f, EsimPollNoiseFilter) for f in httpx_logger.filters) == 1
+    finally:
+        httpx_logger.filters[:] = before
 
 
 async def test_poller_is_a_noop_when_off_and_never_raises_when_on(tmp_path):
