@@ -1127,6 +1127,7 @@ def test_spool_is_idempotent_by_kind_and_charge_id(tmp_path):
     refund = stars_module.StarsRefundNotice(USER, CHARGE)
     assert spool.add(payment, 1.0) is True and spool.add(payment, 2.0) is False
     assert spool.add(refund, 1.0) is True and spool.pending_count() == 2
+    assert spool.due(30.0) == [] and len(spool.due(61.0)) == 2   # reserved while the handler retries
     assert spool.state(CHARGE) == "pending" and spool.state(CHARGE, "refund") == "pending"
     spool.mark(payment, "done", 3.0, result="accepted")
     spool.prune(3.0 + 31 * 24 * 3600)

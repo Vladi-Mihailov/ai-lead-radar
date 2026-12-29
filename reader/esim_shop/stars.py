@@ -56,6 +56,7 @@ TERMS_TEXT = (
 _RETRY_IN_HANDLER = (0.0, 1.0, 3.0)
 _GIVE_UP_AFTER_SECONDS = 72 * 3600
 _KEEP_DONE_SECONDS = 30 * 24 * 3600
+_IN_HANDLER_RESERVE_SECONDS = 60.0      # пока обработчик сам повторяет, фон эту запись не берёт
 _ALREADY_REFUNDED = "CHARGE_ALREADY_REFUNDED"
 DONE_STATUSES = frozenset({"accepted", "duplicate", "review", "late", "unknown_order", "recorded"})
 _WARN_STATUSES = frozenset({"review", "late", "unknown_order"})
@@ -253,8 +254,9 @@ class StarsSpool:
             values = (_REFUND, item.telegram_charge_id, item.user_id, item.user_id, "", CURRENCY, 0, "")
         cursor = self._db.execute(
             "INSERT OR IGNORE INTO esim_stars_queue (kind, charge_id, user_id, chat_id, payload, currency,"
-            " total_amount, provider_charge_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (*values, now, now))
+            " total_amount, provider_charge_id, next_attempt_at, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*values, now + _IN_HANDLER_RESERVE_SECONDS, now, now))
         return cursor.rowcount == 1
 
     def state(self, charge_id: str, kind: str = _PAYMENT) -> str | None:
