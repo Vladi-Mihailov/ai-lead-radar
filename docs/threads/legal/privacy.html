@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lead Radar — Privacy Policy</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.55;color:#1c1c1c}
+h1{font-size:1.6rem}h2{font-size:1.15rem;margin-top:1.8rem}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.4rem .6rem;text-align:left;vertical-align:top}
+.note{background:#fff6d6;border:1px solid #e8d48a;padding:.6rem .8rem}
+</style>
+</head>
+<body>
+<h1>Lead Radar — Privacy Policy</h1>
+<p>Last updated: 29 December 2026</p>
+
+<p>Lead Radar is an internal analytics tool of the team behind the Threads account <b>ФармМост | Тбилиси</b>
+(“we”, “us”)<!--if operator-->, operated by <b>{{operator}}</b><!--end--><!--if address-->, {{address}}<!--end-->.
+It uses the Threads API provided by Meta Platforms, Inc. This policy explains what data
+Lead Radar processes, how and why, how long it is kept and how you can request its deletion.<!--if email-->
+Contact: <b>{{email}}</b>.<!--end--></p>
+<!--unless details--><p class="note">The operator's legal name, address and contact e-mail are being finalised and will be added to this page.</p><!--end-->
+
+<h2>1. What Lead Radar does</h2>
+<p>Lead Radar connects only our own Threads business account. Using the Threads keyword search, it looks
+for <b>public</b> Threads posts that match a fixed list of keywords about the availability, price or delivery
+of medicines in Tbilisi, Georgia, and counts how many such questions are asked per day. The result is
+de-identified statistics for our team, for example “availability questions mentioning brand X: 5”.
+Lead Radar itself does not post, reply, like, follow, send messages or contact anyone (see section 2a for the
+optional manual operator review).</p>
+
+<h2>2. Data we receive and what we keep</h2>
+<table>
+<tr><th>Data</th><th>Source</th><th>What we do with it</th><th>Kept</th></tr>
+<tr><td>Access token of our own Threads account</td><td>Threads login (OAuth)</td>
+<td>Stored in a restricted file on our server to call the API</td><td>Until it expires (60 days, renewable) or access is revoked</td></tr>
+<tr><td>Post ID, text, time and media type of public posts that match our keywords</td><td>Threads keyword search</td>
+<td>Classified automatically in memory by fixed rules (no external AI service) and discarded immediately. <b>Text is never stored.</b></td><td>Not stored</td></tr>
+<tr><td>Keyed hash (HMAC) of the post ID and a text-similarity fingerprint</td><td>Computed by us</td>
+<td>Used only to avoid counting the same post twice. Cannot be reversed to the post, its author or its text without our secret key, and is never shared</td><td>Deleted automatically after 30 days</td></tr>
+<tr><td>Daily counts per medicine name and question type</td><td>Computed by us</td>
+<td>Shown to our administrators in a private internal dashboard</td><td>Kept as statistics; they contain no information about any person</td></tr>
+</table>
+<p>We do <b>not</b> request or store usernames, names, profile information, profile pictures, media, follower
+data, contact details, location of a person, or any health information about an identifiable person, and we do
+not store links to posts except as described in section 2a. We do not build profiles of people and do not try to
+identify authors.</p>
+
+<h2>2a. Optional operator review (only when enabled by us)</h2>
+<p>When this mode is enabled, for a public post that asks about the availability, price, purchase or delivery of a
+medicine in Tbilisi, Lead Radar keeps the <b>link to that public post</b> together with the question type
+(for example “availability”) and the time, for <b>at most 72 hours</b>, and shows it to a short list of our
+authorised staff members in a private internal tool. A staff member may open the post in the Threads app and, at
+their discretion, publish a <b>public reply from our brand account</b> with general information (for example, that
+a prescription and a doctor are required and which licensed pharmacies to contact). Replies are written manually;
+nothing is posted automatically and we never send private messages to authors. The link is deleted as soon as the
+task is closed or after 72 hours, whichever comes first. We keep only de-identified work statistics (number of
+tasks, staff member who handled them, time to handle) for up to 180 days.</p>
+
+<h2>2b. Reviewer demo page</h2>
+<p>Our page /threads/review lets an authorised reviewer run a keyword search and see matching public posts. The
+results are only displayed in the browser; neither the keyword nor the results are stored or logged.</p>
+
+<h2>3. Why we process it (purpose and legal basis)</h2>
+<p>To understand aggregate public demand for specific medicines in Tbilisi and plan our business accordingly.
+We rely on our legitimate interest in market analytics, limited to aggregated and de-identified data that cannot
+be re-identified.</p>
+
+<h2>4. What we never do</h2>
+<ul>
+<li>We do not sell, license, rent or share Threads data or statistics derived from it with third parties.</li>
+<li>We do not use it for advertising targeting, for decisions about any person (including eligibility, credit,
+insurance, employment or housing), or to discriminate on any basis, including health.</li>
+<li>We do not send private messages to authors of posts and do not run any automated outreach; the only
+contact is an optional manual public reply described in section 2a. We do not combine Threads data with other
+data about people.</li>
+<li>We do not transfer post content to external AI or analytics services.</li>
+</ul>
+
+<h2>5. Who can access the data</h2>
+<p>Only our authorised administrators, through a private dashboard restricted to a list of approved accounts.
+Our servers are located in Germany (EU). Secrets are stored in files readable only by
+the service account.</p>
+
+<h2>6. How to revoke access and request deletion</h2>
+<ul>
+<li><b>Revoke access:</b> in Threads, open Settings → Account → Website permissions and remove “Lead Radar”.
+Meta then notifies us and we delete the access token.</li>
+<li><b>Deletion request:</b> you can request deletion through Meta (we receive a signed data-deletion request and
+return a confirmation code and a status page)<!--if email--> or by e-mail to <b>{{email}}</b><!--end-->. See the
+<a href="data-deletion-instructions">data deletion instructions</a>. We reply within 30 days.</li>
+<li>Because we keep no data linked to post authors, there is nothing about an author to delete; the hashed post
+IDs expire within 30 days automatically.</li>
+</ul>
+
+<h2>7. Children</h2>
+<p>Lead Radar is an internal business tool and is not directed to children.</p>
+
+<h2>8. Changes</h2>
+<p>We will update this page and the “Last updated” date if our processing changes. Material changes will be
+announced on this page before they take effect.</p>
+
+<h2>9. Contact</h2>
+<ul>
+<!--if operator--><li>Operator: {{operator}}</li><!--end-->
+<!--if address--><li>Address: {{address}}</li><!--end-->
+<!--if email--><li>E-mail: {{email}}</li><!--end-->
+<li>Threads account: ФармМост | Тбилиси</li>
+</ul>
+<!--unless details--><p class="note">The operator's legal name, address and contact e-mail are being finalised and will be added to this page.</p><!--end-->
+</body>
+</html>

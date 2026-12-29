@@ -1,0 +1,218 @@
+# Справочник географии для reader/threads_monitor/geo.py.
+#
+# География определяется ТОЛЬКО по тексту публикации, никогда по данным
+# автора. Все строки — в нормализованном виде (нижний регистр, ё→е).
+#
+# names   — точные формы слова (токен целиком);
+# stems   — основы: токен начинается с основы и длиннее её не более чем на
+#           max_suffix символов (падежи: тбилиси/тбилисе, თბილისში...);
+# phrases — многословные формы (подстрока с границами слов);
+# weak    — сокращения/неоднозначные формы → только *_POSSIBLE;
+# districts — районы города: упоминание района = упоминание города.
+#
+# Негативные формы («не в Тбилиси») и «откуда» (из Москвы, from Moscow,
+# მოსკოვიდან) обрабатывает geo.py.
+
+max_suffix: 4
+
+origin_prefixes: [из, с, со, from, out of]
+# Грузинский исходный падеж (ablative): -დან / -იდან на конце слова.
+origin_suffixes: [დან]
+negation_prefixes: [не в, не во, not in, ne v]
+
+# «Я из Тбилиси», «I'm from Tbilisi», «თბილისიდან ვარ» — место жительства,
+# а не пункт отправления. Регулярные выражения: residence_before — конец
+# текста перед «из/from», residence_after — начало текста после слова на -დან.
+residence_before:
+  - '(?:^|\W)(?:я|мы|сама?|сами)\s*$'
+  - '(?:^|\W)(?:i''m|im|i\s+am|we''re|we\s+are|i\s+live\s+here,?\s+originally)\s*$'
+residence_after:
+  - '^\s*(?:ვარ|ვართ)\b'
+
+# Где автор находится сейчас: «живу в Батуми», «I'm in Batumi»,
+# «ქუთაისში ვცხოვრობ». Решает спор двух городов, только если предложение
+# с запросом его не решило.
+presence_before:
+  - '(?:^|\W)(?:живу|живём|живем|нахожусь|находимся|я|мы)\s+(?:сейчас\s+|пока\s+)?(?:в|во)\s*$'
+  - '(?:^|\W)(?:i''m|im|i\s+am|we''re|we\s+are|i\s+live|we\s+live|living|based|staying|stuck)\s+(?:now\s+|currently\s+)?in\s*$'
+presence_after:
+  - '^\s*(?:ვცხოვრობ|ვცხოვრობთ|ვარ|ვართ)\b'
+  - '^\s*(?:folks|people|residents|locals)\b'
+
+# Город как пересадка: «в аэропорту Тбилиси», «Tbilisi airport»,
+# «თბილისის აეროპორტში» — слабое упоминание (не подтверждает Тбилиси).
+transit_before:
+  - '(?:^|\W)(?:аэропорт\w*|airport)\s+(?:of\s+|в\s+)?$'
+transit_after:
+  - '^\s*(?:international\s+)?(?:airport|аэропорт\w*|აეროპორტ\w*)'
+
+# Отрицание места («Тбилиси не предлагать», «don't suggest Tbilisi»):
+# negation_before — шаблон должен заканчиваться прямо перед названием;
+# negation_after — начинаться сразу после него. Отрицание глагола («не могу
+# найти в Тбилиси») место не отрицает, поэтому здесь только явные формы.
+negation_before:
+  - '(?:^|\W)(?:кроме|исключая|не\s+из|не\s+с)\s+$'
+  - '(?:^|\W)(?:except|excluding|other\s+than|anywhere\s+but|not\s+from)\s+(?:in\s+|from\s+)?$'
+  - '(?:^|\W)(?:skip|ignore)\s+(?:any\s+|the\s+)?(?:offers?\s+|sellers?\s+|replies\s+)?(?:from\s+|in\s+)?$'
+  - '(?:^|\W)no\s+(?:offers?|sellers?)\s+(?:from|in)\s+$'
+  - '(?:^|\W)(?:don''t|dont|do\s+not|please\s+don''t)\s+(?:suggest|offer|recommend|propose)\s+(?:anything\s+)?(?:in\s+|from\s+)?$'
+negation_after:
+  - '^\s*[,—–-]?\s*не\s+(?:предлагать|предлагайте|надо|нужно|подходит|подойдет|интересует|рассматриваю|рассматриваем|вариант|устраивает|актуально)'
+  - '^\s*[,—–-]?\s*(?:отпадает|исключ\w+|мимо)\b'
+  - '^\s*(?:is\s+not|isn''t|is\s+no|not)\s+(?:an\s+option|ok|okay|suitable|needed|good)\b'
+  - '^\s*(?:offers?\s+)?(?:not\s+needed|not\s+wanted)\b'
+  - '^\s*(?:არ\s+(?:მაწყობს|გვაწყობს|მინდა|გვინდა|მაინტერესებს|გვაინტერესებს|გამოდგება|შემომთავაზოთ|შემოგვთავაზოთ)|გარდა)\b'
+  - '^\s*(?:\w+\s+){0,2}?ნუ\s+(?:შემომთავაზებთ|შემოგვთავაზებთ|შემომთავაზებ|მთავაზობთ)'
+  - '^\s*(?:\w+\s+)?(?:варианты\s+)?не\s+(?:предлагать|предлагайте)'
+
+places:
+  tbilisi:
+    kind: city
+    country: georgia
+    names: [тбилиси, тбилисе, тбилисси, тифлис, тифлисе, tbilisi, tiflis, tbilissi, თბილისი, თბილისში, თბილისის, თბილისიდან]
+    stems: [тбилис, тифлис, tbilis, tiflis, თბილის]
+    weak: [тб, тбс, tbs]
+    districts:
+      - ваке
+      - сабуртало
+      - глдани
+      - исани
+      - дидубе
+      - мтацминда
+      - надзаладеви
+      - самгори
+      - чугурети
+      - дигоми
+      - дигомах
+      - диди-дигоми
+      - дидидигоми
+      - вазисубани
+      - сололаки
+      - мухиани
+      - багеби
+      - цхнети
+      - нуцубидзе
+      - авлабар
+      - авлабаре
+      - ортачала
+      - варкетили
+      - вашлиджвари
+      - крцаниси
+      - дидгори
+      - лило
+      - делиси
+      - дигомский
+      - марджанишвили
+      - ахметели
+      - ваке-сабуртало
+      - vake
+      - saburtalo
+      - gldani
+      - isani
+      - didube
+      - mtatsminda
+      - nadzaladevi
+      - samgori
+      - chugureti
+      - digomi
+      - dighomi
+      - didi-dighomi
+      - vazisubani
+      - sololaki
+      - mukhiani
+      - bagebi
+      - tskneti
+      - nutsubidze
+      - avlabari
+      - ortachala
+      - varketili
+      - krtsanisi
+      - didgori
+      - lilo
+      - delisi
+      - temqa
+      - temka
+      - marjanishvili
+      - ვაკე
+      - ვაკეში
+      - საბურთალო
+      - საბურთალოზე
+      - გლდანი
+      - გლდანში
+      - ისანი
+      - დიდუბე
+      - მთაწმინდა
+      - ნაძალადევი
+      - სამგორი
+      - ჩუღურეთი
+      - დიღომი
+      - დიღომში
+      - ვაზისუბანი
+      - სოლოლაკი
+      - მუხიანი
+      - ბაგები
+      - წყნეთი
+      - ნუცუბიძე
+      - ავლაბარი
+      - ორთაჭალა
+      - ვარკეთილი
+      - ვარკეთილში
+      - კრწანისი
+      - კრწანისში
+      - დიდგორი
+      - დიდგორში
+      - ლილო
+      - ლილოში
+      - თემქა
+      - თემქაზე
+      - დელისი
+      - დელისზე
+      - ისანში
+      - დიდუბეში
+      - დიდუბეზე
+      - მთაწმინდაზე
+      - ნაძალადევში
+      - სამგორში
+      - ჩუღურეთში
+      - ვაზისუბანში
+      - სოლოლაკში
+      - მუხიანში
+      - ბაგებში
+      - წყნეთში
+      - ნუცუბიძეზე
+      - ავლაბარში
+      - ორთაჭალაში
+      - გლდანზე
+  georgia:
+    kind: country
+    names: [грузия, грузии, грузию, грузией, georgia, sakartvelo, საქართველო, საქართველოში, საქართველოს]
+    stems: []
+    phrases: [по грузии, в грузии, in georgia]
+
+# Другие города: упоминание (не как «откуда») без Тбилиси → OTHER_CITY.
+other_places:
+  batumi: {country: georgia, names: [батуми, batumi, ბათუმი, ბათუმში], stems: [батум, batum, ბათუმ]}
+  kutaisi: {country: georgia, names: [кутаиси, kutaisi, ქუთაისი, ქუთაისში], stems: [кутаис, kutais, ქუთაის]}
+  rustavi: {country: georgia, names: [рустави, rustavi, რუსთავი, რუსთავში], stems: []}
+  zugdidi: {country: georgia, names: [зугдиди, zugdidi, ზუგდიდი], stems: [зугдид, ზუგდიდ]}
+  gori: {country: georgia, names: [гори, gori, გორი, გორში], stems: []}
+  poti: {country: georgia, names: [поти, poti, ფოთი, ფოთში], stems: []}
+  telavi: {country: georgia, names: [телави, telavi, თელავი], stems: [телав, თელავ]}
+  kobuleti: {country: georgia, names: [кобулети, kobuleti, ქობულეთი], stems: [кобулет, ქობულეთ]}
+  borjomi: {country: georgia, names: [боржоми, borjomi, ბორჯომი], stems: [боржом]}
+  moscow: {country: russia, names: [москва, москве, москву, москвы, мск, moscow, მოსკოვი, მოსკოვში, მოსკოვიდან], stems: [москв, მოსკოვ]}
+  spb: {country: russia, names: [питер, питере, питера, спб, петербург, петербурге, санкт-петербург, санкт-петербурге, st petersburg, petersburg, saint petersburg], stems: [петербург, питер]}
+  sochi: {country: russia, names: [сочи, sochi], stems: []}
+  vladikavkaz: {country: russia, names: [владикавказ, владикавказе, vladikavkaz], stems: [владикавказ]}
+  yerevan: {country: armenia, names: [ереван, ереване, еревана, yerevan, ერევანი, ერევანში], stems: [ереван, yerevan, ერევან]}
+  istanbul: {country: turkey, names: [стамбул, стамбуле, istanbul, სტამბოლი, სტამბოლში], stems: [стамбул, istanbul, სტამბოლ]}
+  antalya: {country: turkey, names: [анталья, анталии, анталье, antalya], stems: [анталь]}
+  baku: {country: azerbaijan, names: [баку, baku, ბაქო], stems: []}
+  minsk: {country: belarus, names: [минск, минске, minsk], stems: [минск]}
+  almaty: {country: kazakhstan, names: [алматы, алма-ата, almaty], stems: []}
+  dubai: {country: uae, names: [дубай, дубае, дубая, dubai], stems: []}
+  telaviv: {country: israel, names: [тель-авив, тель-авиве, tel aviv], stems: []}
+  kyiv: {country: ukraine, names: [киев, киеве, kyiv, kiev], stems: []}
+  belgrade: {country: serbia, names: [белград, белграде, belgrade], stems: [белград]}
+  london: {country: uk, names: [лондон, лондоне, london], stems: [лондон]}
+  berlin: {country: germany, names: [берлин, берлине, berlin], stems: [берлин]}

@@ -1,0 +1,30 @@
+[Unit]
+Description=AI Lead Radar Threads demand monitor
+After=network-online.target
+Wants=network-online.target
+
+# ЧЕРНОВИК — НЕ установлен на production. Копировать в /etc/systemd/system,
+# enable и start — только отдельным решением владельца, после App Review
+# threads_keyword_search и получения токена (docs/threads/META_APP_SETUP.md).
+#
+# Отдельный процесс: своя БД data/threads_monitor.db, свой токен
+# data/threads/token.json; не трогает ai-lead-radar.service и боты. Без
+# токена процесс работает (отчёты, обслуживание), сбор простаивает.
+# User/Group/WorkingDirectory/venv — те же, что у остальных юнитов.
+
+[Service]
+Type=simple
+User=leadradar
+Group=leadradar
+WorkingDirectory=/home/leadradar/ai-lead-radar
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/leadradar/.venv/bin/python -m reader.threads_monitor.main
+
+Restart=on-failure
+RestartSec=30
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

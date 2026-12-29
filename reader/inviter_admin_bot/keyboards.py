@@ -281,13 +281,17 @@ def campaign_card_keyboard(campaign_id: int, *, enabled: bool, has_pool: bool) -
     return rows
 
 
-def main_menu_keyboard() -> list[list[Button]]:
-    return [
+def main_menu_keyboard(extra_labels: list[str] | tuple[str, ...] = ()) -> list[list[Button]]:
+    """extra_labels — кнопки разделов Threads-аналитики (по одной строке на
+    направление, см. threads_controller.py); пусто — меню прежнее."""
+    rows = [
         [Button.text(CAMPAIGNS_LABEL, resize=True), Button.text(DM_CAMPAIGNS_LABEL, resize=True)],
         [Button.text(ACCOUNTS_LABEL, resize=True), Button.text(ADD_ACCOUNT_LABEL, resize=True)],
         [Button.text(STATUS_LABEL, resize=True), Button.text(SYNC_LABEL, resize=True)],
-        [Button.text(HELP_LABEL, resize=True)],
     ]
+    rows += [[Button.text(label, resize=True)] for label in extra_labels]
+    rows.append([Button.text(HELP_LABEL, resize=True)])
+    return rows
 
 
 def accounts_page_keyboard(entries: list[tuple[int, str, bool, int, int, int]]) -> list[list[Button]]:

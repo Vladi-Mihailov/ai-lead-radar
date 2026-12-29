@@ -1,0 +1,55 @@
+# «ФармМост | Тбилиси» — добровольный опрос о спросе на препараты,
+# заявки на связь с оператором и ручные обезличенные наблюдения.
+# Загрузчик: reader/pharmbridge/config.py. Описание: docs/threads/PHARMBRIDGE.md.
+#
+# По умолчанию НИЧЕГО не запускается в боевом режиме:
+#   client_bot.enabled: false — клиентский бот не стартует (нужен ещё
+#     PHARMBRIDGE_BOT_TOKEN в .env, бот у BotFather создаёт владелец);
+#   admin_panel.enabled: false — раздела нет в inviter_admin_bot.
+# Продажа, оплата и доставка лекарств не реализованы и не включаются.
+
+timezone: Asia/Tbilisi
+
+storage:
+  db_file: data/pharmbridge/pharmbridge.db
+  # Контакт из заявки хранится не дольше стольких дней (стирается раньше —
+  # при закрытии, отклонении, отзыве клиентом или удалении по просьбе).
+  retention_days: 30
+
+# Версия текста согласия (ЧЕРНОВИК — до запуска нужна юридическая проверка).
+consent_version: fm-draft-2026-12-28
+
+# true — все ответы и заявки помечаются is_test=1, в текстах бота пометка
+# «тестовый режим». Боевой режим — только по решению владельца.
+test_mode: true
+
+survey:
+  # slug препаратов из config/threads/medicine_tbilisi.yaml — тот же
+  # справочник, что и у мониторинга Threads (сопоставление источников).
+  drugs: [mounjaro, ozempic, saxenda, wegovy, keppra, tirzetta, sedzharo]
+  max_surveys_per_chat_per_day: 5
+  max_contacts_per_chat_per_day: 2
+
+client_bot:
+  enabled: false
+  token_env_var: PHARMBRIDGE_BOT_TOKEN
+  # Отдельная сессия Telethon, не сессия других ботов.
+  session_file: data/sessions/pharmbridge_bot
+
+admin_panel:
+  enabled: false
+  title: "🌉 ФармМост | Тбилиси"
+  # Сообщение менеджерам о новом обращении (только препарат и вопрос, без контакта).
+  notify_new_requests: true
+  notify_poll_seconds: 60
+
+# Ответственные менеджеры: только из trusted_admin_user_ids админ-бота
+# (остальные игнорируются). Пример:
+#   managers:
+#     - {id: 123456789, name: "Менеджер 1"}
+managers: []
+
+# Источник «Threads API» в сводке: та же БД и словарь, что у мониторинга.
+threads:
+  config_file: config/threads_directions.yaml
+  direction: medicine_tbilisi

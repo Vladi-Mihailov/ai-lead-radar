@@ -1,0 +1,15 @@
+[Unit]
+Description=Lead Radar Threads: SQLite backup (links scrubbed, no token)
+
+# ЧЕРНОВИК — НЕ установлен (GO владельца). Запускается таймером
+# ai-lead-radar-threads-backup.timer. Копии: /home/leadradar/backups/threads,
+# 14 дней, права 600. Восстановление — scripts/threads_backup.py (docstring).
+
+[Service]
+Type=oneshot
+User=leadradar
+Group=leadradar
+WorkingDirectory=/home/leadradar/ai-lead-radar
+ExecStart=/home/leadradar/.venv/bin/python scripts/threads_backup.py --dest /home/leadradar/backups/threads --keep-days 14
+Nice=10
+IOSchedulingClass=idle

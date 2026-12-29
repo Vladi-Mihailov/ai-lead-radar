@@ -1,0 +1,548 @@
+{
+  "total": {
+    "tp": 49,
+    "fp": 15,
+    "fn": 26,
+    "tn": 60,
+    "precision_pct": 76.56,
+    "recall_pct": 65.33,
+    "f1_pct": 70.5,
+    "category_accuracy_on_gold_demand_pct": 57.33,
+    "exact_drug_set_on_gold_demand_pct": 41.33,
+    "posts_in_report": 64,
+    "by_category": {
+      "PURCHASE": 20,
+      "DELIVERY": 6,
+      "AVAILABILITY_REQUEST": 33,
+      "PRICE": 5
+    },
+    "by_drug": {
+      "wegovy": 17,
+      "mounjaro": 10,
+      "ozempic": 17,
+      "sedzharo": 1,
+      "tirzetta": 2
+    },
+    "errors": [
+      {
+        "id": "h3-001",
+        "group": "long_story",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-006",
+        "group": "city",
+        "expected": "PRICE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-007",
+        "group": "other_city",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-009",
+        "group": "unlisted_brand",
+        "expected": "PURCHASE",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-011",
+        "group": "airport_only",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-012",
+        "group": "sender_vs_buyer",
+        "expected": "DELIVERY",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "h3-020",
+        "group": "quoted_offer",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-023",
+        "group": "other_city",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-025",
+        "group": "unrelated",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "h3-026",
+        "group": "unlisted_brand",
+        "expected": "PURCHASE",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-027",
+        "group": "unlisted_brand",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-029",
+        "group": "unlisted_brand",
+        "expected": "PURCHASE",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-030",
+        "group": "city_inflection",
+        "expected": "PRICE",
+        "actual": "PRICE",
+        "names_match": false
+      },
+      {
+        "id": "h3-033",
+        "group": "district",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-034",
+        "group": "long_story",
+        "expected": "DELIVERY",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "h3-035",
+        "group": "ellipsis",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-038",
+        "group": "brands",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-043",
+        "group": "sender_vs_buyer",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-045",
+        "group": "repetition",
+        "expected": "PRICE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-047",
+        "group": "wrong_object",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-048",
+        "group": "ellipsis",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-049",
+        "group": "district",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-052",
+        "group": "district",
+        "expected": "PURCHASE",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-055",
+        "group": "unlisted_brand",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-056",
+        "group": "unlisted_brand",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-058",
+        "group": "unlisted_brand",
+        "expected": "PRICE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-061",
+        "group": "district",
+        "expected": "PRICE",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "h3-062",
+        "group": "wrong_object",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-064",
+        "group": "city",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-065",
+        "group": "other_city",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-068",
+        "group": "city",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-073",
+        "group": "other_city",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-074",
+        "group": "mixed_script",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-075",
+        "group": "long_story",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-080",
+        "group": "district",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-083",
+        "group": "mixed_script",
+        "expected": "PURCHASE",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-084",
+        "group": "city_inflection",
+        "expected": "PRICE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-085",
+        "group": "wrong_object",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-088",
+        "group": "quoted_offer",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-091",
+        "group": "route",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-092",
+        "group": "slang_emoji",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-093",
+        "group": "experience_story",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-095",
+        "group": "information",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-097",
+        "group": "mixed_script",
+        "expected": "PURCHASE",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-102",
+        "group": "typo",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-103",
+        "group": "latin_brand",
+        "expected": "PURCHASE",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "h3-104",
+        "group": "district",
+        "expected": "PRICE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-106",
+        "group": "district",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-107",
+        "group": "unresolved",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-109",
+        "group": "ellipsis",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-111",
+        "group": "long_story",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-112",
+        "group": "district",
+        "expected": "DELIVERY",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-113",
+        "group": "unlisted_brand",
+        "expected": "PRICE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-116",
+        "group": "long_story",
+        "expected": "PURCHASE",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "h3-122",
+        "group": "negative_tbilisi",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-123",
+        "group": "brands",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-128",
+        "group": "typo",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-129",
+        "group": "other_city",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-130",
+        "group": "negative_tbilisi",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-132",
+        "group": "unresolved",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-135",
+        "group": "repetition",
+        "expected": "PRICE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "h3-138",
+        "group": "route",
+        "expected": "DELIVERY",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "h3-143",
+        "group": "brands",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "h3-149",
+        "group": "wrong_object",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": false
+      }
+    ]
+  },
+  "ru": {
+    "tp": 19,
+    "fp": 3,
+    "fn": 6,
+    "tn": 22,
+    "precision_pct": 86.36,
+    "recall_pct": 76.0,
+    "f1_pct": 80.85,
+    "category_accuracy_on_gold_demand_pct": 68.0,
+    "exact_drug_set_on_gold_demand_pct": 48.0,
+    "posts_in_report": 22,
+    "by_category": {
+      "AVAILABILITY_REQUEST": 13,
+      "DELIVERY": 2,
+      "PURCHASE": 5,
+      "PRICE": 2
+    },
+    "by_drug": {
+      "ozempic": 6,
+      "sedzharo": 1,
+      "mounjaro": 2,
+      "wegovy": 4,
+      "tirzetta": 2
+    }
+  },
+  "ka": {
+    "tp": 16,
+    "fp": 6,
+    "fn": 9,
+    "tn": 19,
+    "precision_pct": 72.73,
+    "recall_pct": 64.0,
+    "f1_pct": 68.09,
+    "category_accuracy_on_gold_demand_pct": 60.0,
+    "exact_drug_set_on_gold_demand_pct": 40.0,
+    "posts_in_report": 22,
+    "by_category": {
+      "PURCHASE": 8,
+      "DELIVERY": 3,
+      "AVAILABILITY_REQUEST": 9,
+      "PRICE": 2
+    },
+    "by_drug": {
+      "wegovy": 6,
+      "mounjaro": 3,
+      "ozempic": 7
+    }
+  },
+  "en": {
+    "tp": 14,
+    "fp": 6,
+    "fn": 11,
+    "tn": 19,
+    "precision_pct": 70.0,
+    "recall_pct": 56.0,
+    "f1_pct": 62.22,
+    "category_accuracy_on_gold_demand_pct": 44.0,
+    "exact_drug_set_on_gold_demand_pct": 36.0,
+    "posts_in_report": 20,
+    "by_category": {
+      "AVAILABILITY_REQUEST": 11,
+      "PURCHASE": 7,
+      "DELIVERY": 1,
+      "PRICE": 1
+    },
+    "by_drug": {
+      "mounjaro": 5,
+      "wegovy": 7,
+      "ozempic": 4
+    }
+  }
+}

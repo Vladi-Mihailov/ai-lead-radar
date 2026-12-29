@@ -39,9 +39,17 @@ DM_STEPS = frozenset({
     "awaiting_dm_account_limit",
     "awaiting_dm_draft_edit",
 })
+# Шаги раздела Threads-аналитики — те же строки, что и
+# threads_controller.THREADS_STEPS (продублированы по той же причине).
+THREADS_STEPS = frozenset({"awaiting_thr_period"})
+# Шаги раздела «ФармМост» — те же строки, что и
+# pharmbridge_controller.PHARMBRIDGE_STEPS.
+PHARMBRIDGE_STEPS = frozenset({"awaiting_pbr_period", "awaiting_pbr_count"})
 
 if TYPE_CHECKING:
     from reader.inviter_admin_bot.dm_campaign_controller import DmCampaignController
+    from reader.inviter_admin_bot.pharmbridge_controller import PharmBridgeController
+    from reader.inviter_admin_bot.threads_controller import ThreadsController
 
 
 @dataclass
@@ -70,6 +78,12 @@ class BotReply:
     # описанные данными [(подпись, callback_data)] — handlers.py строит из
     # них Button, контроллер о Telethon не знает.
     inline_rows: list[list[tuple[str, bytes]]] | None = None
+    # Раздел Threads-аналитики: файл (имя, содержимое) — отправляется новым
+    # сообщением с text в подписи (📤 Выгрузить Excel).
+    document: tuple[str, bytes] | None = None
+    # Участник раздела, не входящий в доверенные администраторы бота:
+    # клавиатура только из кнопок разделов, к которым у него есть доступ.
+    member_menu: tuple[str, ...] | None = None
 
 
 def _looks_like_phone(text: str) -> bool:
@@ -89,6 +103,8 @@ class AdminBotController:
         *,
         sync_client_factory: Callable[[TelegramAccount], TelethonAuthClientLike],
         dm_campaigns: "DmCampaignController | None" = None,
+        threads: "ThreadsController | None" = None,
+        pharmbridge: "PharmBridgeController | None" = None,
     ):
         self._service = service
         self._auth = auth_coordinator
@@ -96,6 +112,12 @@ class AdminBotController:
         # None — раздел "✉️ ЛС-кампании" не подключён (поведение бота
         # полностью прежнее), см. dm_campaign_controller.py.
         self._dm_campaigns = dm_campaigns
+        # None — раздел Threads-аналитики не подключён (нет
+        # config/threads_directions.yaml или admin_panel.enabled: false).
+        self._threads = threads
+        # None — раздел «ФармМост» не подключён (нет config/pharmbridge.yaml
+        # или admin_panel.enabled: false) — меню прежнее.
+        self._pharmbridge = pharmbridge
         # sync_one_account()/sync_all_accounts() (InviterAdminService) —
         # тот же client_factory(account) приём инъекции, что и у
         # InviterService/reader/inviter/manage.py::sync_accounts (см.
@@ -122,6 +144,26 @@ class AdminBotController:
             return None
         return await self._dm_campaigns.handle_send(data, telegram_user_id=telegram_user_id)
 
+    def handle_threads_callback(self, data: bytes | None, *, chat_id: int, telegram_user_id: int) -> BotReply | None:
+        """None — не callback раздела Threads-аналитики (или раздел не
+        подключён); права проверяет сам ThreadsController."""
+        if self._threads is None:
+            return None
+        return self._threads.handle_callback(data, chat_id=chat_id, telegram_user_id=telegram_user_id)
+
+    def handle_pharmbridge_callback(self, data: bytes | None, *, chat_id: int, telegram_user_id: int) -> BotReply | None:
+        """None — не callback раздела «ФармМост» (или раздел не подключён);
+        права проверяет сам PharmBridgeController."""
+        if self._pharmbridge is None:
+            return None
+        return self._pharmbridge.handle_callback(data, chat_id=chat_id, telegram_user_id=telegram_user_id)
+
+    def main_menu_extra_labels(self) -> list[str]:
+        labels = self._threads.menu_labels() if self._threads is not None else []
+        if self._pharmbridge is not None:
+            labels += self._pharmbridge.menu_labels()
+        return labels
+
     def _denied(self) -> BotReply:
         return BotReply(text=texts.ACCESS_DENIED_TEXT)
 
@@ -129,6 +171,11 @@ class AdminBotController:
 
     async def handle_text(self, text: str, *, chat_id: int, telegram_user_id: int) -> BotReply:
         if not self.is_trusted(telegram_user_id):
+            # Операторы/администраторы раздела «💊 Медицина | Тбилиси», не
+            # входящие в доверенные администраторы бота, видят только свой
+            # раздел (роль из config/threads_directions.yaml).
+            if self._threads is not None and self._threads.is_member(telegram_user_id):
+                return self._threads.handle_member_text(text, chat_id=chat_id, telegram_user_id=telegram_user_id)
             return self._denied()
 
         stripped = text.strip()
@@ -153,6 +200,14 @@ class AdminBotController:
         if self._dm_campaigns is not None and stripped == dm_texts.DM_CAMPAIGNS_LABEL:
             self._states.clear(chat_id)
             return self._dm_campaigns.handle_menu(telegram_user_id=telegram_user_id)
+        if self._threads is not None:
+            threads_reply = self._threads.handle_text(stripped, chat_id=chat_id, telegram_user_id=telegram_user_id)
+            if threads_reply is not None:
+                return threads_reply
+        if self._pharmbridge is not None:
+            pharmbridge_reply = self._pharmbridge.handle_text(stripped, chat_id=chat_id, telegram_user_id=telegram_user_id)
+            if pharmbridge_reply is not None:
+                return pharmbridge_reply
         if stripped == texts.STATUS_LABEL:
             return BotReply(
                 text=texts.format_account_statuses(
@@ -179,6 +234,14 @@ class AdminBotController:
                 return self._handle_manual_limit_input(stripped, state.payload or {})
             if self._dm_campaigns is not None and state.step in DM_STEPS:
                 return self._dm_campaigns.handle_state_input(
+                    state, text, chat_id=chat_id, telegram_user_id=telegram_user_id,
+                )
+            if self._threads is not None and state.step in THREADS_STEPS:
+                return self._threads.handle_state_input(
+                    state, text, chat_id=chat_id, telegram_user_id=telegram_user_id,
+                )
+            if self._pharmbridge is not None and state.step in PHARMBRIDGE_STEPS:
+                return self._pharmbridge.handle_state_input(
                     state, text, chat_id=chat_id, telegram_user_id=telegram_user_id,
                 )
 

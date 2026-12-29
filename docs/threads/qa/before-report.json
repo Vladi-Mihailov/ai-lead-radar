@@ -1,0 +1,290 @@
+{
+  "total": {
+    "tp": 22,
+    "fp": 7,
+    "fn": 14,
+    "tn": 29,
+    "precision_pct": 75.86,
+    "recall_pct": 61.11,
+    "f1_pct": 67.69,
+    "category_accuracy_on_gold_demand_pct": 50.0,
+    "exact_drug_set_on_gold_demand_pct": 55.56,
+    "posts_in_report": 29,
+    "by_category": {
+      "AVAILABILITY_REQUEST": 15,
+      "PRICE": 5,
+      "PURCHASE": 7,
+      "DELIVERY": 2
+    },
+    "by_drug": {
+      "ozempic": 8,
+      "wegovy": 6,
+      "mounjaro": 5,
+      "tirzetta": 5,
+      "sedzharo": 3
+    },
+    "errors": [
+      {
+        "id": "t009",
+        "group": "latin_brand",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "t011",
+        "group": "route",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t018",
+        "group": "typo",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t022",
+        "group": "negative_elsewhere",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t023",
+        "group": "sender_vs_buyer",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t028",
+        "group": "unresolved",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "t029",
+        "group": "negative_tbilisi",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "t030",
+        "group": "sender_vs_buyer",
+        "expected": "DELIVERY",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "t034",
+        "group": "sender_vs_buyer",
+        "expected": "DELIVERY",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "t037",
+        "group": "unrelated",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": true
+      },
+      {
+        "id": "t038",
+        "group": "repetition",
+        "expected": "PRICE",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "t041",
+        "group": "district",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t042",
+        "group": "wrong_object",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "t043",
+        "group": "quoted_offer",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t046",
+        "group": "unrelated",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "t047",
+        "group": "unresolved",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t049",
+        "group": "route",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t052",
+        "group": "resolved",
+        "expected": "OUT",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": false
+      },
+      {
+        "id": "t053",
+        "group": "negative_elsewhere",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t062",
+        "group": "negative_elsewhere",
+        "expected": "PURCHASE",
+        "actual": "AVAILABILITY_REQUEST",
+        "names_match": true
+      },
+      {
+        "id": "t063",
+        "group": "seller_question",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": false
+      },
+      {
+        "id": "t064",
+        "group": "ellipsis",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t065",
+        "group": "district",
+        "expected": "DELIVERY",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t069",
+        "group": "wrong_object",
+        "expected": "OUT",
+        "actual": "PURCHASE",
+        "names_match": true
+      },
+      {
+        "id": "t070",
+        "group": "district",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t071",
+        "group": "district",
+        "expected": "PURCHASE",
+        "actual": "OUT",
+        "names_match": false
+      },
+      {
+        "id": "t072",
+        "group": "typo",
+        "expected": "AVAILABILITY_REQUEST",
+        "actual": "OUT",
+        "names_match": false
+      }
+    ]
+  },
+  "ru": {
+    "tp": 8,
+    "fp": 5,
+    "fn": 4,
+    "tn": 7,
+    "precision_pct": 61.54,
+    "recall_pct": 66.67,
+    "f1_pct": 64.0,
+    "category_accuracy_on_gold_demand_pct": 50.0,
+    "exact_drug_set_on_gold_demand_pct": 66.67,
+    "posts_in_report": 13,
+    "by_category": {
+      "PRICE": 2,
+      "AVAILABILITY_REQUEST": 7,
+      "PURCHASE": 3,
+      "DELIVERY": 1
+    },
+    "by_drug": {
+      "ozempic": 4,
+      "tirzetta": 3,
+      "sedzharo": 3,
+      "mounjaro": 1,
+      "wegovy": 2
+    }
+  },
+  "ka": {
+    "tp": 9,
+    "fp": 2,
+    "fn": 3,
+    "tn": 10,
+    "precision_pct": 81.82,
+    "recall_pct": 75.0,
+    "f1_pct": 78.26,
+    "category_accuracy_on_gold_demand_pct": 75.0,
+    "exact_drug_set_on_gold_demand_pct": 58.33,
+    "posts_in_report": 11,
+    "by_category": {
+      "AVAILABILITY_REQUEST": 5,
+      "PRICE": 2,
+      "PURCHASE": 3,
+      "DELIVERY": 1
+    },
+    "by_drug": {
+      "ozempic": 3,
+      "mounjaro": 2,
+      "wegovy": 2,
+      "tirzetta": 1
+    }
+  },
+  "en": {
+    "tp": 5,
+    "fp": 0,
+    "fn": 7,
+    "tn": 12,
+    "precision_pct": 100.0,
+    "recall_pct": 41.67,
+    "f1_pct": 58.82,
+    "category_accuracy_on_gold_demand_pct": 25.0,
+    "exact_drug_set_on_gold_demand_pct": 41.67,
+    "posts_in_report": 5,
+    "by_category": {
+      "AVAILABILITY_REQUEST": 3,
+      "PRICE": 1,
+      "PURCHASE": 1
+    },
+    "by_drug": {
+      "wegovy": 2,
+      "mounjaro": 2,
+      "ozempic": 1,
+      "tirzetta": 1
+    }
+  }
+}

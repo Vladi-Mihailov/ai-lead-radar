@@ -1,0 +1,18 @@
+[Unit]
+Description=Lead Radar Threads: external health check (monitor alive, API, token, queue)
+
+# ЧЕРНОВИК — НЕ установлен (GO владельца). Проверка СНАРУЖИ процесса
+# монитора: если монитор упал или завис (самопроверка старше 15 мин), его
+# собственная проверка молчит — эта сообщит администраторам раздела
+# (recipients collector_alerts) через существующий админ-бот (токен —
+# notifications.bot_token_env_var). Пишет только при смене состояния и только
+# о самом процессе монитора (остальное сообщает его самопроверка).
+# --exit-zero: результат проверки не влияет на код возврата; сбой самой
+# проверки (исключение) — код 1, юнит виден в systemctl --failed.
+
+[Service]
+Type=oneshot
+User=leadradar
+Group=leadradar
+WorkingDirectory=/home/leadradar/ai-lead-radar
+ExecStart=/home/leadradar/.venv/bin/python -m reader.threads_monitor.health --external --notify --exit-zero
