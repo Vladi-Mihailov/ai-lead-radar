@@ -159,6 +159,54 @@ def test_legal_pages_with_details_render_escaped_values(tmp_path):
     assert "are being finalised" in partial and "Questions: <b>team@example.org</b>" in partial
 
 
+def test_static_routes_are_side_effect_free_and_skip_oauth(tmp_path):
+    handler = _legal_handler(tmp_path)
+    for path in ("/threads", "/threads/", "/", "/threads/privacy", "/threads/terms",
+                 "/threads/data-deletion-instructions", "/threads/privacy?x=1"):
+        assert mc.static_get(handler, path).status == 200, path
+    assert mc.static_get(handler, "/threads/deletion-status?code=NOPE").status == 404
+    for path in ("/threads/oauth/callback?code=a&state=b", "/threads/data-deletion", "/threads/x", "/etc/passwd"):
+        assert mc.static_get(handler, path) is None, path
+    assert not (tmp_path / "oauth_code.txt").exists()
+
+
+def test_server_answers_head_like_get_without_body(tmp_path):
+    """Кабинет Meta проверяет адреса запросом HEAD: 200 и тот же
+    Content-Length, что у GET; на redirect OAuth HEAD ничего не пишет."""
+    import http.client
+    import socket
+    import threading
+
+    handler = _legal_handler(tmp_path)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    threading.Thread(target=mc.serve, args=(handler, port), daemon=True).start()
+
+    def call(method, path):
+        for _ in range(50):
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path)
+                resp = conn.getresponse()
+                data = resp.read()
+                conn.close()
+                return resp.status, resp.getheader("Content-Length"), data
+            except ConnectionRefusedError:
+                import time
+                time.sleep(0.05)
+        raise AssertionError("server did not start")
+
+    for path in ("/threads/privacy", "/threads/terms", "/threads/data-deletion-instructions", "/threads"):
+        get_status, get_len, get_body = call("GET", path)
+        head_status, head_len, head_body = call("HEAD", path)
+        assert get_status == head_status == 200, path
+        assert head_len == get_len == str(len(get_body)) and head_body == b"", path
+    assert call("HEAD", "/threads/oauth/callback?code=abc&state=x")[0] == 404
+    assert call("HEAD", "/nope")[0] == 404
+    assert not (tmp_path / "oauth_code.txt").exists()
+
+
 def test_legal_details_only_from_environment(monkeypatch):
     for name in ("OPERATOR", "ADDRESS", "EMAIL"):
         monkeypatch.delenv(f"THREADS_LEGAL_{name}", raising=False)
