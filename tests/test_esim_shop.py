@@ -788,11 +788,11 @@ async def test_requests_declare_bot_features(tmp_path):
     plain = _shop("GE", orders)
     await plain.handle_message(FakeMessageEvent(LABEL_GE), is_trusted=False)
     await plain.deliver_pending(FakeTelegram())
-    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons"]
-    assert orders.calls_to("/v1/deliveries/claim")[-1][0] == {"limit": 10, "features": ["url_buttons"]}
+    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons", "text_input"]
+    assert orders.calls_to("/v1/deliveries/claim")[-1][0] == {"limit": 10, "features": ["url_buttons", "text_input"]}
     stars = _stars_shop(orders, tmp_path)
     await stars.handle_callback(FakeCallbackEvent(b"esim:my"), is_trusted=False)
-    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons", "stars"]
+    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons", "text_input", "stars"]
 
 
 async def test_service_stage_narrows_the_bot_allowlist():
@@ -1362,7 +1362,7 @@ async def test_stars_startup_logs_the_pending_count_and_a_broken_spool_keeps_the
     bad = tmp_path / "dir.sqlite3"
     bad.mkdir()
     shop = _shop("GE", FakeOrders(), env=ENV_STARS, stars_spool_path=bad)
-    assert shop is not None and shop.stars is None and shop.client.features == ["url_buttons"]
+    assert shop is not None and shop.stars is None and shop.client.features == ["url_buttons", "text_input"]
     assert "раздел без оплаты Stars" in caplog.text
 
 
@@ -1688,3 +1688,49 @@ async def test_whole_flow_logs_no_secrets(tmp_path, caplog):
     logging.getLogger("httpx").info("HTTP Request: POST %s", f"http://127.0.0.1/x?code={DEMO_CODE}")
     for secret in (DEMO_CODE, CLAIM_CODE, PAYLOAD, CHARGE, GE_KEY):
         assert secret not in caplog.text
+
+
+# ===================================================================================================
+# E-mail для чека: раздел просит текст, перехватывается только e-mail и только пока его ждут
+# ===================================================================================================
+
+_OID = "0" * 32
+_ASK = {"text": "Отправьте e-mail", "buttons": [], "input": {"kind": "email", "action": f"esim:em:{_OID}"}}
+_LINK = {"text": "К оплате", "buttons": [[{"text": "💳 Оплатить по ссылке", "url": "https://pay.example.com/1"}]]}
+
+
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+async def test_receipt_email_goes_to_the_service_and_the_link_comes_back(bot, caplog):
+    orders = FakeOrders()
+    orders.screens = {"esim:c:3_15:499": _ASK, f"esim:em:{_OID}": _LINK}
+    shop = _shop(bot, orders)
+    assert not shop.wants_message("me@example.com", USER)              # раздел ничего не спрашивал
+    await shop.handle_callback(FakeCallbackEvent(b"esim:c:3_15:499"), is_trusted=False)
+    for other in ("AB123CD", "34ABC123", "/start", "@someone", "🚗 Мои автомобили"):
+        assert not shop.wants_message(other, USER)                     # логика штрафов не затронута
+    assert shop.wants_message("me@example.com", USER) and not shop.wants_message("me@example.com", STRANGER)
+    event = FakeMessageEvent("me@example.com")
+    assert await shop.handle_message(event, is_trusted=False)
+    body = orders.calls_to("/v1/ui/action")[-1][0]
+    assert body["action"] == f"esim:em:{_OID}" and body["text"] == "me@example.com" and "text_input" in body["features"]
+    assert event.calls[-1][2][0][0].url == "https://pay.example.com/1"
+    assert not shop.wants_message("me@example.com", USER)              # ответ принят, больше не ждём
+    assert "me@example.com" not in caplog.text
+
+
+async def test_receipt_email_waiting_ends_with_time_or_another_screen_and_survives_an_outage():
+    orders, now = FakeOrders(), [0.0]
+    orders.screens = {"esim:c:3_15:499": _ASK}
+    shop = _shop("GE", orders)
+    shop._clock = lambda: now[0]
+    ask = lambda: shop.handle_callback(FakeCallbackEvent(b"esim:c:3_15:499"), is_trusted=False)
+    await ask()
+    orders.down = True
+    await shop.handle_message(FakeMessageEvent("me@example.com"), is_trusted=False)
+    assert shop.wants_message("me@example.com", USER)                  # сервис лежал: можно повторить
+    orders.down = False
+    await shop.handle_callback(FakeCallbackEvent(b"esim:m"), is_trusted=False)
+    assert not shop.wants_message("me@example.com", USER)
+    await ask()
+    now[0] = 3601.0
+    assert not shop.wants_message("me@example.com", USER)
