@@ -1734,3 +1734,22 @@ async def test_receipt_email_waiting_ends_with_time_or_another_screen_and_surviv
     await ask()
     now[0] = 3601.0
     assert not shop.wants_message("me@example.com", USER)
+
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+async def test_compatibility_question_is_shown_and_every_tap_keeps_the_plan(bot):
+    """Экран «Ваш телефон поддерживает eSIM?» приходит от сервиса; бот показывает кнопки и передаёт нажатия без изменений."""
+    rows = [("✅ Да, поддерживает", "esim:by:20_30:1890"), ("🔍 Как проверить?", "esim:bq:20_30:1890"),
+            ("💬 Задать вопрос", "esim:h:c:20_30:1890"), ("⬅️ Назад", "esim:p:20_30")]
+    orders = FakeOrders()
+    orders.screens = {"esim:b:20_30:1890": {"text": "📱 <b>Ваш телефон поддерживает eSIM?</b>", "main_menu": False,
+                                             "buttons": [[{"text": t, "data": d}] for t, d in rows]}}
+    shop = _shop(bot, orders)
+    event = FakeCallbackEvent(b"esim:b:20_30:1890")
+    await shop.handle_callback(event, is_trusted=False)
+    shown = next(c for c in event.calls if c[0] in ("edit", "respond"))
+    assert "Ваш телефон поддерживает eSIM?" in shown[1]
+    assert [(b.text, b.data.decode()) for row in shown[2] for b in row] == rows
+    assert not shop.wants_message("me@example.com", USER)              # на этом шаге бот не ждёт никакого текста
+    for _, data in rows:
+        await shop.handle_callback(FakeCallbackEvent(data.encode()), is_trusted=False)
+    assert orders.actions()[1:] == [d for _, d in rows]
