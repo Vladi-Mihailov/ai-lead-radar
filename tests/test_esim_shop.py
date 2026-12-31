@@ -1687,7 +1687,7 @@ async def test_double_tap_is_served_once_per_user(tmp_path):
 
 
 def test_redaction_filter_removes_codes_keys_and_long_tokens():
-    text = (f"code {DEMO_CODE} link /start esim_{CLAIM_CODE} action esim:claim:{CLAIM_CODE} "
+    text = (f"code {DEMO_CODE} link /start esim_{CLAIM_CODE} action esim:claim:{CLAIM_CODE} esim:ok:claim:{CLAIM_CODE} "
             f"X-Api-Key: {GE_KEY} phk_abcdef123 payload={'Q' * 60}")
     cleaned = redact(text)
     for secret in (DEMO_CODE, "DEMO-NOT-ACTIVATABLE", CLAIM_CODE, GE_KEY, "phk_abcdef123", "Q" * 60):
