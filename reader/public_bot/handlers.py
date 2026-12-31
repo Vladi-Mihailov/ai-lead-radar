@@ -265,6 +265,8 @@ def register(
             main_menu_text=START_GREETING_TEXT,
             forward_text=esim.support_forward_text if esim is not None else None,
         ):
+            if esim is not None:
+                esim.stop_waiting_question(event.sender_id)
             return
 
         text = event.raw_text
@@ -323,6 +325,8 @@ def register(
         if esim is not None and isinstance(data, bytes) and data.startswith(b"esim:"):
             await esim.handle_callback(event, is_trusted=is_trusted)
             return
+        if esim is not None:
+            esim.stop_waiting_question(event.sender_id)
 
         # Любая другая кнопка закрывает ввод/подтверждение «Данных клиента»
         # (см. ConversationController.drop_task_client_step): ответ, набранный

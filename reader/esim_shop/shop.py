@@ -59,8 +59,18 @@ HIDDEN_TEXT = "Раздел пока недоступен."
 NOT_AVAILABLE_TOAST = "Эта кнопка сейчас недоступна"
 BUSY_TOAST = "Подождите…"
 START_PREFIX = "/start esim_"
-INPUT_TTL_SECONDS = 3600.0        # сколько ждём e-mail для чека (как срок счёта)
+INPUT_TTL_SECONDS = 3600.0        # сколько ждём ответ текстом: e-mail для чека (как срок счёта), вопрос в «Помощи»
+REPLY_TTL_SECONDS = 24 * 3600.0   # ответ на сообщение оператора eSIM: клиент может увидеть его не сразу
 _BARE_EMAIL = re.compile(r"[^\s@]+@[^\s@]+")
+# Номер авто целиком, а не «похоже на номер»: «iPhone 14» — это ответ в «Помощи» eSIM. Буквы — после _PLATE_LETTERS.
+_PLATE = re.compile(
+    r"[A-Z]\d{3}[A-Z]{2}\d{2,3}"                       # Россия
+    r"|[A-Z]{2}\d{3}[A-Z]{2}|[A-Z]{3}\d{3}"            # Грузия
+    r"|\d{2}[A-Z]{1,3}\d{2,5}|\d{3}[A-Z]{2,3}\d{2,3}"  # Турция, Армения, Азербайджан, Казахстан
+    r"|\d{4}[A-Z]{2}\d{1,3}|[A-Z]{2}\d{4}[A-Z]{2}"      # Беларусь, Украина
+    r"|\d{2}(?:KG|[A-Z])?\d{3}[A-Z]{2,3}"              # Киргизия, Узбекистан
+    r"|[A-Z]{2}\d{5,7}")                               # прицепы и такси
+_PLATE_LETTERS = str.maketrans("АВЕКМНОРСТУХ", "ABEKMHOPCTYX", " -")
 STARS_COMMANDS = {"/paysupport": "paysupport", "/terms": "terms"}
 CONFIG_TTL_SECONDS = 55.0       # контракт: кэш не дольше 60 с
 HIDDEN_TTL_SECONDS = 60.0
@@ -257,6 +267,20 @@ def _command(text: str) -> str:
     return head.split("@", 1)[0].lower()
 
 
+def _awaited(item: dict) -> tuple[str, str] | None:
+    """Поле `input` экрана или доставки: (вид, действие сервиса), если оно по контракту."""
+    answer = item.get("input")
+    kind, action = (answer.get("kind"), answer.get("action")) if isinstance(answer, dict) else (None, None)
+    ours = kind in ("email", "text") and isinstance(action, str) and action.startswith("esim:em:") and len(action) <= 64
+    return (kind, action) if ours else None
+
+
+def _is_for_fines(text: str) -> bool:
+    """Кнопка меню (все начинаются со значка) или номер авто: это логике штрафов, даже если раздел ждёт вопрос."""
+    return ord(text[0]) >= 0x2190 or text[0] == "ℹ" or \
+        _PLATE.fullmatch(text.upper().translate(_PLATE_LETTERS)) is not None
+
+
 class EsimShop:
     def __init__(self, settings: EsimShopSettings, client: EsimOrdersClient, *,
                  main_menu: Callable[[bool, int | None], Any], main_menu_text: str,
@@ -273,7 +297,7 @@ class EsimShop:
         self.service_stage: ServiceStage | None = None
         self._stage_at: float | None = None
         self._hidden_until: dict[int, float] = {}
-        self._input: dict[int, tuple[str, float]] = {}        # ждём ответ текстом: действие и срок
+        self._input: dict[int, tuple[str, str, float]] = {}   # ждём ответ текстом: вид, действие и срок
         self._busy: set[int] = set()                          # пользователи с esim:-кнопкой в работе
         # (delivery_id, отпечаток содержимого) -> (отправлено частей, когда): повтор доставки не дублирует QR
         self._sent_parts: dict[tuple[int, str], tuple[int, float]] = {}
@@ -322,8 +346,8 @@ class EsimShop:
                                "клиенты увидят «оплата пока недоступна»", self.settings.bot_code)
 
     def wants_message(self, text: str | None, user_id: int | None = None) -> bool:
-        """Только для допущенных: пункт меню, /start esim_<код>, e-mail для чека, пока раздел его ждёт,
-        при Stars — /paysupport и /terms."""
+        """Только для допущенных: пункт меню, /start esim_<код>, ответ текстом, пока раздел его ждёт (e-mail
+        для чека, вопрос в «Помощи»), при Stars — /paysupport и /terms. Остальной текст — логике штрафов."""
         if not self.allows(user_id):
             return False
         text = (text or "").strip()
@@ -331,34 +355,50 @@ class EsimShop:
             return True
         if self._input_action(text, user_id) is not None:
             return True
-        return self.stars is not None and _command(text) in STARS_COMMANDS
+        if self.stars is not None and _command(text) in STARS_COMMANDS:
+            return True
+        self.stop_waiting_question(user_id)
+        return False
 
     def _input_action(self, text: str, user_id: int | None) -> str | None:
-        """Действие сервиса, если этот текст — ожидаемый e-mail. Перехватывается только текст с «@»: номер
-        авто, команды и кнопки меню, набранные вместо ответа, идут в логику штрафов как обычно."""
+        """Действие сервиса, если этот текст — ожидаемый ответ. E-mail для чека — только текст с «@», вопрос в
+        «Помощи» — любой, кроме номера авто; команды и кнопки меню всегда идут в логику штрафов."""
         item = self._input.get(int(user_id)) if user_id else None
-        if item is None:
+        if item is None or not text or text.startswith(("/", "@")):
             return None
-        action, until = item
+        kind, action, until = item
         if until <= self._clock():
             self._input.pop(int(user_id), None)
             return None
-        return action if "@" in text and not text.startswith(("/", "@")) and len(text) <= 256 else None
+        ours = not _is_for_fines(text) if kind == "text" else "@" in text and len(text) <= 256
+        return action if ours else None
+
+    def stop_waiting_question(self, user_id: int | None) -> None:
+        """Клиент занялся штрафами или пишет оператору: следующий его текст (имя, номер) — не вопрос по eSIM.
+        Ожидание e-mail для чека остаётся: его узнаём по «@»."""
+        if user_id and self._input.get(int(user_id), ("",))[0] == "text":
+            self._input.pop(int(user_id), None)
 
     def _awaited_email(self, text: str, user_id: int | None) -> bool:
         """Раздел ждёт e-mail, и сообщение — только адрес. Фраза с адресом внутри остаётся оператору."""
-        return self._input_action(text, user_id) is not None and _BARE_EMAIL.fullmatch(text) is not None
+        return self._input_action(text, user_id) is not None and self._input[int(user_id)][0] == "email" \
+            and _BARE_EMAIL.fullmatch(text) is not None
 
     def _remember_input(self, user_id: int, screen: dict | None) -> None:
         """Последний экран раздела решает, ждём ли мы текст: `input` есть — ждём, нет — уже нет."""
         if screen is None:
             return                                     # сбой сервиса: ожидание остаётся, клиент повторит
-        item = screen.get("input")
-        action = item.get("action") if isinstance(item, dict) and item.get("kind") == "email" else None
-        if isinstance(action, str) and action.startswith("esim:em:") and len(action) <= 64:
-            self._input[int(user_id)] = (action, self._clock() + INPUT_TTL_SECONDS)
+        answer = _awaited(screen)
+        if answer is not None:
+            self._input[int(user_id)] = (*answer, self._clock() + INPUT_TTL_SECONDS)
         else:
             self._input.pop(int(user_id), None)
+
+    def _remember_reply(self, user_id: int, item: dict) -> None:
+        """Доставлено сообщение оператора eSIM: следующий обычный текст клиента — ответ на него."""
+        answer = _awaited(item)
+        if answer is not None and answer[0] == "text" and self._input.get(user_id, ("",))[0] != "email":
+            self._input[user_id] = (*answer, self._clock() + REPLY_TTL_SECONDS)
 
     # --- сообщения и кнопки -------------------------------------------------------------------
 
@@ -558,6 +598,7 @@ class EsimShop:
                     await self._refund(telegram, chat_id, item)
                 else:
                     await self._render(_ChatOut(telegram, chat_id), item, delivery_key=_delivery_key(item))
+                    self._remember_reply(chat_id, item)
             except Exception as exc:  # noqa: BLE001
                 name = type(exc).__name__
                 refund_error = kind == "stars_refund"
@@ -704,7 +745,7 @@ def _build_esim_shop(bot_code, env, *, main_menu, main_menu_text, reset_conversa
     if settings is None:
         return None
     install_esim_log_redaction()
-    features = ("url_buttons", "text_input") + (("stars",) if settings.stars_enabled else ())
+    features = ("url_buttons", "text_input", "free_text") + (("stars",) if settings.stars_enabled else ())
     client = EsimOrdersClient(settings, http, features=features)
     shop = EsimShop(settings, client, main_menu=main_menu, main_menu_text=main_menu_text,
                     reset_conversation=reset_conversation)
@@ -718,7 +759,7 @@ def _build_esim_shop(bot_code, env, *, main_menu, main_menu_text, reset_conversa
             # Без очереди на диске оплату звёздами не принимаем: раздел работает, счета Stars не выставляются.
             logger.error("eSIM Stars: очередь подтверждений не открыта (%s) — раздел без оплаты Stars",
                          type(exc).__name__)
-            client.features = ["url_buttons", "text_input"]
+            client.features = [f for f in client.features if f != "stars"]
             return shop
         shop.stars = StarsPayments(stars_backend or HttpStarsBackend(client), spool, allows=settings.allows)
         (logger.warning if pending else logger.info)(
