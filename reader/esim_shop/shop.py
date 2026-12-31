@@ -26,6 +26,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -59,6 +60,7 @@ NOT_AVAILABLE_TOAST = "Эта кнопка сейчас недоступна"
 BUSY_TOAST = "Подождите…"
 START_PREFIX = "/start esim_"
 INPUT_TTL_SECONDS = 3600.0        # сколько ждём e-mail для чека (как срок счёта)
+_BARE_EMAIL = re.compile(r"[^\s@]+@[^\s@]+")
 STARS_COMMANDS = {"/paysupport": "paysupport", "/terms": "terms"}
 CONFIG_TTL_SECONDS = 55.0       # контракт: кэш не дольше 60 с
 HIDDEN_TTL_SECONDS = 60.0
@@ -343,6 +345,10 @@ class EsimShop:
             return None
         return action if "@" in text and not text.startswith(("/", "@")) and len(text) <= 256 else None
 
+    def _awaited_email(self, text: str, user_id: int | None) -> bool:
+        """Раздел ждёт e-mail, и сообщение — только адрес. Фраза с адресом внутри остаётся оператору."""
+        return self._input_action(text, user_id) is not None and _BARE_EMAIL.fullmatch(text) is not None
+
     def _remember_input(self, user_id: int, screen: dict | None) -> None:
         """Последний экран раздела решает, ждём ли мы текст: `input` есть — ждём, нет — уже нет."""
         if screen is None:
@@ -396,10 +402,13 @@ class EsimShop:
         return True
 
     async def handle_claim_during_support(self, event, support, *, is_trusted: bool) -> bool:
-        """/start esim_<код> допущенного пользователя при открытом диалоге с оператором — в раздел, а не
-        в группу менеджеров (одноразовый код не должен туда уйти). Диалог остаётся открытым."""
+        """При открытом диалоге с оператором в раздел, а не в группу менеджеров, идут /start esim_<код>
+        (одноразовый код не должен туда уйти) и e-mail для чека, которого раздел сейчас ждёт (иначе адрес
+        увидят в группе, а счёт не создастся). Диалог остаётся открытым."""
         text = (getattr(event, "raw_text", None) or "").strip()
-        if not text.startswith(START_PREFIX) or not self.allows(event.sender_id) or support is None:
+        if not self.allows(event.sender_id) or support is None:
+            return False
+        if not text.startswith(START_PREFIX) and not self._awaited_email(text, event.sender_id):
             return False
         try:
             if support.open_dialog(event.sender_id) is None:

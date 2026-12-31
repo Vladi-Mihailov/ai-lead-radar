@@ -1626,6 +1626,35 @@ async def test_claim_link_during_an_operator_dialog_never_reaches_the_managers(t
     assert support.forwarded == [(STRANGER, "/start")] and orders.actions()[-1] == f"esim:claim:{CLAIM_CODE}"
 
 
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+async def test_awaited_receipt_email_during_an_operator_dialog_makes_the_invoice(bot, tmp_path):
+    """Диалог с оператором открыт, раздел ждёт e-mail для чека: адрес идёт в раздел, менеджеры его не видят."""
+    action = f"esim:em:{'0' * 32}"
+    orders = FakeOrders()
+    orders.screens = {"esim:c:3_15:499": {"text": "Отправьте e-mail", "buttons": [],
+                                          "input": {"kind": "email", "action": action}},
+                      action: {"text": "К оплате", "buttons": []}}
+    shop, support, client = _shop(bot, orders), FakeSupport(), _FakeTelethonClient()
+    fx = GeFixture(tmp_path) if bot == "GE" else TrFixture()
+    register = ge_register if bot == "GE" else tr_register
+    try:
+        register(client, fx.controller, known_users_repository=None, support=support, esim=shop)
+        write = lambda text, sender=USER: client.message_handler(FakeMessageEvent(text, sender_id=sender))
+        await write("me@example.com")                                     # раздел ничего не спрашивал
+        assert support.forwarded == [(USER, "me@example.com")] and orders.actions() == []
+        await shop.handle_callback(FakeCallbackEvent(b"esim:c:3_15:499"), is_trusted=False)
+        await write("пишите мне на me@example.com")                       # фраза с адресом: это оператору
+        await write("me@example.com", STRANGER)
+        assert [t for _, t in support.forwarded[1:]] == ["пишите мне на me@example.com", "me@example.com"]
+        await write("me@example.com")
+        assert len(support.forwarded) == 3 and orders.actions()[-1] == action
+        await write("me@example.com")                                     # ответ принят: снова обычный диалог
+        assert len(support.forwarded) == 4
+    finally:
+        if bot == "GE":
+            fx.close()
+
+
 async def test_double_tap_is_served_once_per_user(tmp_path):
     orders = FakeOrders()
     shop = _stars_shop(orders, tmp_path)
