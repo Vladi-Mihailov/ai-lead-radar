@@ -2,10 +2,11 @@
 
 Runs on a workstation against the LOCAL order service only (the stand: `scripts/esim_demo/stand.py --serve` of the order
 service). It needs a separate bot from @BotFather with «test» in its username, never a production one: a file outside
-the repository with TEST_BOT_TOKEN=…, TELEGRAM_API_ID=… and TELEGRAM_API_HASH=…. Values are never printed. Fines are not
-checked: a fixture answers instead of police.ge / KGM.
+the repository with TEST_BOT_TOKEN=…. TELEGRAM_API_ID and TELEGRAM_API_HASH come from the same file or from another
+--secrets file (the project's usual .env; nothing else is taken from it). Values are never printed. Fines are not checked:
+a fixture answers instead of police.ge / KGM.
 
-    python scripts/esim_test_bot.py --secrets <file> --env <stand>/alr.env --bot GE --allow <Telegram ID>[,<ID>]
+    python scripts/esim_test_bot.py --secrets <file> [--secrets <file>] --env <stand>/alr.env --bot GE --allow <Telegram ID>[,<ID>]
     python scripts/esim_test_bot.py --check --env <stand>/alr.env --bot GE --allow 1        (builds everything, connects nowhere)
 """
 
@@ -25,6 +26,8 @@ from telethon import TelegramClient  # noqa: E402
 from telethon.sessions import MemorySession  # noqa: E402
 
 from reader.esim_shop import build_esim_shop, run_esim_delivery_poller  # noqa: E402
+
+KEYS = ("TEST_BOT_TOKEN", "TELEGRAM_API_ID", "TELEGRAM_API_HASH")
 
 
 def build(client, code: str, env: dict[str, str], allowed: str, tmp: Path):
@@ -69,16 +72,16 @@ async def main() -> int:
     ap.add_argument("--env", type=Path, required=True)
     ap.add_argument("--bot", choices=["GE", "TR"], required=True)
     ap.add_argument("--allow", required=True)
-    ap.add_argument("--secrets", type=Path)
+    ap.add_argument("--secrets", type=Path, action="append", default=[])
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
     logging.basicConfig(level=logging.WARNING)
     secrets = {"TELEGRAM_API_ID": "1", "TELEGRAM_API_HASH": "check"}
     if not a.check:
-        if a.secrets is None or ROOT in a.secrets.resolve().parents:
+        if not a.secrets or any(ROOT in f.resolve().parents for f in a.secrets):
             raise SystemExit("--secrets: a file outside the repository")
-        secrets = read_env(a.secrets)
-        missing = [k for k in ("TEST_BOT_TOKEN", "TELEGRAM_API_ID", "TELEGRAM_API_HASH") if not secrets.get(k)]
+        secrets = {k: v for f in a.secrets for k, v in read_env(f).items() if k in KEYS and v}
+        missing = [k for k in KEYS if k not in secrets]
         if missing:
             raise SystemExit(f"--secrets: missing {', '.join(missing)}")
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
