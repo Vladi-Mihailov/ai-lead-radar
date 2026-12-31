@@ -58,6 +58,7 @@ HIDDEN_TEXT = "Раздел пока недоступен."
 NOT_AVAILABLE_TOAST = "Эта кнопка сейчас недоступна"
 BUSY_TOAST = "Подождите…"
 START_PREFIX = "/start esim_"
+INPUT_TTL_SECONDS = 3600.0        # сколько ждём e-mail для чека (как срок счёта)
 STARS_COMMANDS = {"/paysupport": "paysupport", "/terms": "terms"}
 CONFIG_TTL_SECONDS = 55.0       # контракт: кэш не дольше 60 с
 HIDDEN_TTL_SECONDS = 60.0
@@ -161,9 +162,11 @@ class EsimOrdersClient:
         status, data = await self.request(path, body)
         return data if status == 200 else None
 
-    async def action(self, *, user_id: int, chat_id: int, username: str | None, action: str) -> dict | None:
+    async def action(self, *, user_id: int, chat_id: int, username: str | None, action: str,
+                     text: str | None = None) -> dict | None:
         data = await self._post("/v1/ui/action", {"user_id": user_id, "chat_id": chat_id, "username": username,
-                                                   "action": action[:64], "features": self.features})
+                                                   "action": action[:64], "features": self.features,
+                                                   **({"text": text[:256]} if text is not None else {})})
         return data if isinstance(data, dict) and isinstance(data.get("text"), str) else None
 
     async def config(self) -> tuple[int, Any]:
@@ -268,6 +271,7 @@ class EsimShop:
         self.service_stage: ServiceStage | None = None
         self._stage_at: float | None = None
         self._hidden_until: dict[int, float] = {}
+        self._input: dict[int, tuple[str, float]] = {}        # ждём ответ текстом: действие и срок
         self._busy: set[int] = set()                          # пользователи с esim:-кнопкой в работе
         # (delivery_id, отпечаток содержимого) -> (отправлено частей, когда): повтор доставки не дублирует QR
         self._sent_parts: dict[tuple[int, str], tuple[int, float]] = {}
@@ -316,13 +320,39 @@ class EsimShop:
                                "клиенты увидят «оплата пока недоступна»", self.settings.bot_code)
 
     def wants_message(self, text: str | None, user_id: int | None = None) -> bool:
-        """Только для допущенных: пункт меню, /start esim_<код>, при Stars — /paysupport и /terms."""
+        """Только для допущенных: пункт меню, /start esim_<код>, e-mail для чека, пока раздел его ждёт,
+        при Stars — /paysupport и /terms."""
         if not self.allows(user_id):
             return False
         text = (text or "").strip()
         if text == self.settings.label or text.startswith(START_PREFIX):
             return True
+        if self._input_action(text, user_id) is not None:
+            return True
         return self.stars is not None and _command(text) in STARS_COMMANDS
+
+    def _input_action(self, text: str, user_id: int | None) -> str | None:
+        """Действие сервиса, если этот текст — ожидаемый e-mail. Перехватывается только текст с «@»: номер
+        авто, команды и кнопки меню, набранные вместо ответа, идут в логику штрафов как обычно."""
+        item = self._input.get(int(user_id)) if user_id else None
+        if item is None:
+            return None
+        action, until = item
+        if until <= self._clock():
+            self._input.pop(int(user_id), None)
+            return None
+        return action if "@" in text and not text.startswith(("/", "@")) and len(text) <= 256 else None
+
+    def _remember_input(self, user_id: int, screen: dict | None) -> None:
+        """Последний экран раздела решает, ждём ли мы текст: `input` есть — ждём, нет — уже нет."""
+        if screen is None:
+            return                                     # сбой сервиса: ожидание остаётся, клиент повторит
+        item = screen.get("input")
+        action = item.get("action") if isinstance(item, dict) and item.get("kind") == "email" else None
+        if isinstance(action, str) and action.startswith("esim:em:") and len(action) <= 64:
+            self._input[int(user_id)] = (action, self._clock() + INPUT_TTL_SECONDS)
+        else:
+            self._input.pop(int(user_id), None)
 
     # --- сообщения и кнопки -------------------------------------------------------------------
 
@@ -331,6 +361,20 @@ class EsimShop:
         text = (event.raw_text or "").strip()
         if not self.wants_message(text, event.sender_id):
             return False
+        answer_to = self._input_action(text, event.sender_id)
+        if answer_to is not None:
+            uid = int(event.sender_id)
+            if uid in self._busy:
+                return True                            # предыдущий ответ ещё в работе: второй счёт не нужен
+            self._busy.add(uid)
+            try:
+                screen = await self.client.action(user_id=event.sender_id, chat_id=event.chat_id,
+                                                  username=await _username(event), action=answer_to, text=text)
+                self._remember_input(uid, screen)
+                await self._show(event, screen, is_trusted=is_trusted, edit=False)
+            finally:
+                self._busy.discard(uid)
+            return True
         command = _command(text)
         if self.stars is not None and command in STARS_COMMANDS:
             await self._support_text(event, STARS_COMMANDS[command])
@@ -347,6 +391,7 @@ class EsimShop:
             action = "esim:m"
         screen = await self.client.action(user_id=event.sender_id, chat_id=event.chat_id,
                                           username=await _username(event), action=action)
+        self._remember_input(event.sender_id, screen)
         await self._show(event, screen, is_trusted=is_trusted, edit=False)
         return True
 
@@ -390,6 +435,7 @@ class EsimShop:
             data = event.data.decode("utf-8", "replace") if isinstance(event.data, bytes) else str(event.data)
             screen = await self.client.action(user_id=event.sender_id, chat_id=event.chat_id,
                                               username=await _username(event), action=data)
+            self._remember_input(uid, screen)
             try:
                 await event.answer((screen or {}).get("toast") or "")
             except Exception:  # noqa: BLE001 - устаревший callback и т.п.
@@ -649,7 +695,7 @@ def _build_esim_shop(bot_code, env, *, main_menu, main_menu_text, reset_conversa
     if settings is None:
         return None
     install_esim_log_redaction()
-    features = ("url_buttons", "stars") if settings.stars_enabled else ("url_buttons",)
+    features = ("url_buttons", "text_input") + (("stars",) if settings.stars_enabled else ())
     client = EsimOrdersClient(settings, http, features=features)
     shop = EsimShop(settings, client, main_menu=main_menu, main_menu_text=main_menu_text,
                     reset_conversation=reset_conversation)
@@ -663,7 +709,7 @@ def _build_esim_shop(bot_code, env, *, main_menu, main_menu_text, reset_conversa
             # Без очереди на диске оплату звёздами не принимаем: раздел работает, счета Stars не выставляются.
             logger.error("eSIM Stars: очередь подтверждений не открыта (%s) — раздел без оплаты Stars",
                          type(exc).__name__)
-            client.features = ["url_buttons"]
+            client.features = ["url_buttons", "text_input"]
             return shop
         shop.stars = StarsPayments(stars_backend or HttpStarsBackend(client), spool, allows=settings.allows)
         (logger.warning if pending else logger.info)(
