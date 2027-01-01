@@ -122,6 +122,8 @@ def register(
             main_menu=main_menu_keyboard(is_trusted=trusted, user_id=event.sender_id), main_menu_text=MAIN_MENU_TEXT,
             forward_text=esim.support_forward_text if esim is not None else None,
         ):
+            if esim is not None:
+                esim.stop_waiting_question(event.sender_id)
             return
 
         text = event.raw_text
@@ -161,6 +163,8 @@ def register(
         if esim is not None and isinstance(event.data, bytes) and event.data.startswith(b"esim:"):
             await esim.handle_callback(event, is_trusted=is_trusted)
             return
+        if esim is not None:
+            esim.stop_waiting_question(event.sender_id)
 
         if event.data == CANCEL_CALLBACK_DATA:
             # «❌ Отмена» под вводом имени/Telegram сама возвращает к «👤 Данные

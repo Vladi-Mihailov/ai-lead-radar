@@ -4,7 +4,7 @@
 id доставок, id пользователей и типы ошибок. Фильтр — второй рубеж. Ставится только при включённом
 разделе (install_esim_log_redaction):
 - на логгеры раздела — всё: коды активации (`LPA:1$…`), коды привязки (`esim_<код>`,
-  `esim:claim:<код>`), значения ключей и заголовков доступа, `phk_…`, длинные токены/base64;
+  `esim:claim:<код>`, `esim:ok:claim:<код>`), значения ключей и заголовков доступа, `phk_…`, длинные токены/base64;
 - на логгер httpx (общий для всего бота) — только конкретные шаблоны eSIM, без «длинных токенов»,
   чтобы не менять журнал других частей бота;
 - на `reader.esim_shop.stars.charges` (предупреждения с id платежа Stars для разбора и возврата) — тоже
@@ -22,7 +22,7 @@ import re
 
 _SPECIFIC: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"LPA:1\$[^\s'\"<>]*", re.IGNORECASE), "LPA:<redacted>"),
-    (re.compile(r"(esim_|esim:claim:)[A-Za-z0-9_-]+"), r"\1<redacted>"),
+    (re.compile(r"(esim_|esim:(?:ok:)?claim:)[A-Za-z0-9_-]+"), r"\1<redacted>"),
     (re.compile(r"((?:x-api-key|api[_-]?key|authorization|idempotency-key)[\"']?\s*[:=]\s*[\"']?)[^\s,'\"}]+",
                 re.IGNORECASE), r"\1<redacted>"),
     (re.compile(r"phk_[A-Za-z0-9]+"), "phk_<redacted>"),

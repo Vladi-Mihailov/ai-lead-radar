@@ -788,11 +788,12 @@ async def test_requests_declare_bot_features(tmp_path):
     plain = _shop("GE", orders)
     await plain.handle_message(FakeMessageEvent(LABEL_GE), is_trusted=False)
     await plain.deliver_pending(FakeTelegram())
-    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons", "text_input"]
-    assert orders.calls_to("/v1/deliveries/claim")[-1][0] == {"limit": 10, "features": ["url_buttons", "text_input"]}
+    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons", "text_input", "free_text"]
+    assert orders.calls_to("/v1/deliveries/claim")[-1][0] == {"limit": 10,
+                                                              "features": ["url_buttons", "text_input", "free_text"]}
     stars = _stars_shop(orders, tmp_path)
     await stars.handle_callback(FakeCallbackEvent(b"esim:my"), is_trusted=False)
-    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons", "text_input", "stars"]
+    assert orders.calls_to("/v1/ui/action")[-1][0]["features"] == ["url_buttons", "text_input", "free_text", "stars"]
 
 
 async def test_service_stage_narrows_the_bot_allowlist():
@@ -1362,7 +1363,8 @@ async def test_stars_startup_logs_the_pending_count_and_a_broken_spool_keeps_the
     bad = tmp_path / "dir.sqlite3"
     bad.mkdir()
     shop = _shop("GE", FakeOrders(), env=ENV_STARS, stars_spool_path=bad)
-    assert shop is not None and shop.stars is None and shop.client.features == ["url_buttons", "text_input"]
+    assert shop is not None and shop.stars is None
+    assert shop.client.features == ["url_buttons", "text_input", "free_text"]
     assert "раздел без оплаты Stars" in caplog.text
 
 
@@ -1626,6 +1628,35 @@ async def test_claim_link_during_an_operator_dialog_never_reaches_the_managers(t
     assert support.forwarded == [(STRANGER, "/start")] and orders.actions()[-1] == f"esim:claim:{CLAIM_CODE}"
 
 
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+async def test_awaited_receipt_email_during_an_operator_dialog_makes_the_invoice(bot, tmp_path):
+    """Диалог с оператором открыт, раздел ждёт e-mail для чека: адрес идёт в раздел, менеджеры его не видят."""
+    action = f"esim:em:{'0' * 32}"
+    orders = FakeOrders()
+    orders.screens = {"esim:c:3_15:499": {"text": "Отправьте e-mail", "buttons": [],
+                                          "input": {"kind": "email", "action": action}},
+                      action: {"text": "К оплате", "buttons": []}}
+    shop, support, client = _shop(bot, orders), FakeSupport(), _FakeTelethonClient()
+    fx = GeFixture(tmp_path) if bot == "GE" else TrFixture()
+    register = ge_register if bot == "GE" else tr_register
+    try:
+        register(client, fx.controller, known_users_repository=None, support=support, esim=shop)
+        write = lambda text, sender=USER: client.message_handler(FakeMessageEvent(text, sender_id=sender))
+        await write("me@example.com")                                     # раздел ничего не спрашивал
+        assert support.forwarded == [(USER, "me@example.com")] and orders.actions() == []
+        await shop.handle_callback(FakeCallbackEvent(b"esim:c:3_15:499"), is_trusted=False)
+        await write("пишите мне на me@example.com")                       # фраза с адресом: это оператору
+        await write("me@example.com", STRANGER)
+        assert [t for _, t in support.forwarded[1:]] == ["пишите мне на me@example.com", "me@example.com"]
+        await write("me@example.com")
+        assert len(support.forwarded) == 3 and orders.actions()[-1] == action
+        await write("me@example.com")                                     # ответ принят: снова обычный диалог
+        assert len(support.forwarded) == 4
+    finally:
+        if bot == "GE":
+            fx.close()
+
+
 async def test_double_tap_is_served_once_per_user(tmp_path):
     orders = FakeOrders()
     shop = _stars_shop(orders, tmp_path)
@@ -1658,7 +1689,7 @@ async def test_double_tap_is_served_once_per_user(tmp_path):
 
 
 def test_redaction_filter_removes_codes_keys_and_long_tokens():
-    text = (f"code {DEMO_CODE} link /start esim_{CLAIM_CODE} action esim:claim:{CLAIM_CODE} "
+    text = (f"code {DEMO_CODE} link /start esim_{CLAIM_CODE} action esim:claim:{CLAIM_CODE} esim:ok:claim:{CLAIM_CODE} "
             f"X-Api-Key: {GE_KEY} phk_abcdef123 payload={'Q' * 60}")
     cleaned = redact(text)
     for secret in (DEMO_CODE, "DEMO-NOT-ACTIVATABLE", CLAIM_CODE, GE_KEY, "phk_abcdef123", "Q" * 60):
@@ -1734,6 +1765,115 @@ async def test_receipt_email_waiting_ends_with_time_or_another_screen_and_surviv
     await ask()
     now[0] = 3601.0
     assert not shop.wants_message("me@example.com", USER)
+
+# ===================================================================================================
+# «🆘 Помощь» eSIM: вопрос обычным текстом, без «@»; номер авто, команды и кнопки меню — штрафам
+# ===================================================================================================
+
+_QUESTION = f"esim:em:q:qq:o:{_OID}"
+_HELP = {"text": "🆘 Помощь", "buttons": [], "input": {"kind": "text", "action": _QUESTION}}
+_MENU = {"GE": ge_keyboards.main_menu_keyboard, "TR": tr_keyboards.main_menu_keyboard}
+
+
+async def _asked(bot, orders, screen=_HELP):
+    orders.screens = {**orders.screens, "esim:h": screen}
+    shop = _shop(bot, orders)
+    await shop.handle_callback(FakeCallbackEvent(b"esim:h"), is_trusted=False)
+    return shop
+
+
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+async def test_a_help_question_needs_no_mark(bot, caplog):
+    orders = FakeOrders()
+    orders.screens = {_QUESTION: {"text": "Передано оператору", "buttons": []}}
+    for words in ("не работает интернет", "iPhone 14", "Samsung A54 5G, Батуми", "Redmi Note 10", "SE 2020", "S23 Ultra",
+                  "№ C-1A2B3C4D не пришла", "«ошибка» при установке", "Wi-Fi 5?", "да", "почта me@example.com", "ы" * 900):
+        shop = await _asked(bot, orders)
+        assert shop.wants_message(words, USER) and not shop.wants_message(words, STRANGER), words
+        assert await shop.handle_message(FakeMessageEvent(words), is_trusted=False)
+        body = orders.calls_to("/v1/ui/action")[-1][0]
+        assert body["action"] == _QUESTION and body["text"] == words[:256] and "free_text" in body["features"]
+        assert not shop.wants_message(words, USER)                    # следующий экран вопроса не ждёт
+        assert words not in caplog.text
+
+
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+@pytest.mark.parametrize("plate", ["A123BC77", "а123вс777", "О 127 РХ 62", "AA-001-AA", "abc-123", "34 ABC 123", "34AB1234",
+                                   "77 AB 012", "123 AB 45", "123ABC02", "1234 AB-7", "AA1234BB", "01KG123ABC", "01A123BC",
+                                   "AB 1234 77"])
+async def test_a_plate_typed_on_a_help_screen_is_checked_for_fines(bot, plate):
+    shop = await _asked(bot, FakeOrders())
+    assert not shop.wants_message(plate, USER)
+    assert not shop.wants_message("не работает интернет", USER)       # клиент ушёл к штрафам: дальше тоже они
+
+
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+async def test_menu_buttons_and_commands_leave_the_help(bot):
+    keyboards = [_layout(_MENU[bot](is_trusted=trusted, user_id=user)) for trusted in (False, True) for user in (USER, STRANGER)]
+    labels = {label for rows in keyboards for row in rows for label in row}
+    assert len(labels) >= 8
+    for text in (*labels, "/start", "/help", "@someone", "🏠 Главное меню", "❌ Завершить диалог", "📸 Проверить протокол"):
+        shop = await _asked(bot, FakeOrders())
+        assert not shop.wants_message(text, USER), text
+        assert not shop.wants_message("Иван Петров", USER), text      # имя клиента для карточки авто — не вопрос по eSIM
+
+
+@pytest.mark.parametrize("bot", ["GE", "TR"])
+async def test_a_fines_button_or_the_operator_end_the_question(bot, tmp_path):
+    orders, support, client = FakeOrders(), FakeSupport(), _FakeTelethonClient()
+    shop = await _asked(bot, orders)
+    fx = GeFixture(tmp_path) if bot == "GE" else TrFixture()
+    register = ge_register if bot == "GE" else tr_register
+    try:
+        register(client, fx.controller, known_users_repository=None, support=support, esim=shop)
+        await client.message_handler(FakeMessageEvent("не работает интернет"))     # открыт диалог с оператором: это ему
+        assert support.forwarded == [(USER, "не работает интернет")] and not shop.wants_message("Иван", USER)
+        await shop.handle_callback(FakeCallbackEvent(b"esim:h"), is_trusted=False)
+        assert shop.wants_message("Иван", USER)
+        await client.callback_handler(FakeCallbackEvent(b"unknown:button"))
+        assert not shop.wants_message("Иван", USER)
+    finally:
+        if bot == "GE":
+            fx.close()
+
+
+async def test_a_question_waits_an_hour_and_an_email_only_for_a_mark():
+    now = [0.0]
+    shop = await _asked("GE", FakeOrders())
+    shop._clock = lambda: now[0]
+    now[0] = 1e9
+    assert not shop.wants_message("не работает интернет", USER)
+    for bad in ({"kind": "text", "action": "esim:hs:nn"}, {"kind": "voice", "action": _QUESTION}, "text", None,
+                {"kind": "text", "action": _QUESTION + "x" * 64}):
+        shop = await _asked("GE", FakeOrders(), {**_HELP, "input": bad})
+        assert not shop.wants_message("не работает интернет", USER), bad
+    shop = await _asked("GE", FakeOrders(), _ASK)                     # ждём e-mail: обычный текст остаётся штрафам
+    assert not shop.wants_message("не работает интернет", USER) and shop.wants_message("me@example.com", USER)
+    shop.stop_waiting_question(USER)
+    assert shop.wants_message("me@example.com", USER)
+
+
+async def test_the_operators_message_is_answered_with_a_plain_message():
+    orders = FakeOrders()
+    reply = {"kind": "text", "action": "esim:em:a:7"}
+    message = {"delivery_id": 51, "chat_id": USER, "kind": "notice", "text": "Оператор: вы в Грузии?", "buttons": [], "input": reply}
+    shop, now = _shop("GE", orders), [0.0]
+    shop._clock = lambda: now[0]
+    orders.outbox = [message]
+    await shop.deliver_pending(FakeTelegram(fail_with=RpcError("PEER_ID_INVALID")))
+    assert not shop.wants_message("да", USER)                         # не доставлено — отвечать не на что
+    orders.outbox = [{**message, "delivery_id": 52}]
+    await shop.deliver_pending(FakeTelegram())
+    now[0] = 23 * 3600.0
+    assert shop.wants_message("да, в Батуми", USER) and not shop.wants_message("да", STRANGER)
+    await shop.handle_message(FakeMessageEvent("да, в Батуми"), is_trusted=False)
+    assert orders.actions()[-1] == "esim:em:a:7" and orders.calls_to("/v1/ui/action")[-1][0]["text"] == "да, в Батуми"
+    orders.screens = {"esim:c:3_15:499": _ASK}
+    await shop.handle_callback(FakeCallbackEvent(b"esim:c:3_15:499"), is_trusted=False)
+    orders.outbox = [{**message, "delivery_id": 53}]
+    await shop.deliver_pending(FakeTelegram())
+    assert shop.wants_message("me@example.com", USER) and not shop.wants_message("да", USER)      # счёт важнее
+
 
 @pytest.mark.parametrize("bot", ["GE", "TR"])
 async def test_compatibility_question_is_shown_and_every_tap_keeps_the_plan(bot):
