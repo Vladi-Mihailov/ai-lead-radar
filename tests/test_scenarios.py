@@ -14,6 +14,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+import pytest  # noqa: E402
+
 from reader.scenarios import KeywordMatcher, load_scenarios  # noqa: E402
 from reader.users.keyword_matches import CAR_BORDER_CROSSING_TAG, unique_keywords  # noqa: E402
 
@@ -144,3 +146,33 @@ def test_real_insurance_only_match_does_not_yield_car_border_crossing_tag():
     keywords = unique_keywords(matches)
 
     assert CAR_BORDER_CROSSING_TAG not in keywords
+
+
+# ---- esim: мобильный интернет в поездке (владелец, 02.01.2027) ----
+
+
+@pytest.mark.parametrize("text", [
+    "Подскажите, где купить есим для Грузии?",
+    "Какой eSIM взять на неделю в Турцию",
+    "е-сим или обычная симка?",
+    "Симкарту лучше до границы брать или в Тбилиси?",
+    "Где на границе продают сим-карты",
+    "Роуминг дорогой, что посоветуете?",
+    "Как работает мобильный интернет в горах",
+    "Магти или силкнет, у кого интернет лучше",
+])
+def test_question_about_mobile_internet_is_an_esim_lead(text):
+    [match] = [m for m in _match(text) if m.scenario_name == "esim"]
+    assert match.forward_leads and match.matched_keywords
+
+
+@pytest.mark.parametrize("text", [
+    "Всё зависимо от погоды",
+    "Она не симпатичная",
+    "В гостинице есть вайфай и интернет?",
+    "Связь с водителем потеряли",
+    "Какая очередь на Ларсе?",
+    "Симметрично поставил номера",
+])
+def test_other_talk_is_not_an_esim_lead(text):
+    assert "esim" not in _matched_scenario_names(text)

@@ -66,7 +66,7 @@ def test_fuel_is_dm_only_not_forwarded_and_not_in_user_keywords():
 
 
 def test_existing_scenarios_order_and_border_detection_unchanged():
-    assert [s.name for s in SCENARIOS] == ["insurance", "car_border_crossing", "fuel"]
+    assert [s.name for s in SCENARIOS] == ["insurance", "car_border_crossing", "esim", "fuel"]
     assert names("Что сейчас на Ларсе?") == ["car_border_crossing"]
     border = next(s for s in SCENARIOS if s.name == "car_border_crossing")
     assert "кпп" in border.context_keywords and "кпп" not in border.keywords
