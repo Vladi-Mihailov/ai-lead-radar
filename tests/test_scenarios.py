@@ -160,6 +160,12 @@ def test_real_insurance_only_match_does_not_yield_car_border_crossing_tag():
     "Роуминг дорогой, что посоветуете?",
     "Как работает мобильный интернет в горах",
     "Магти или силкнет, у кого интернет лучше",
+    "Безлимит на е сим стоит 3500, хотелось бы дешевле",
+    "Куплю местную симу",
+    "Есть SIM для туристов?",
+    "На границе продают пачки симок",
+    "В гостинице есть интернет?",
+    "Инет в горах ловит?",
 ])
 def test_question_about_mobile_internet_is_an_esim_lead(text):
     [match] = [m for m in _match(text) if m.scenario_name == "esim"]
@@ -169,7 +175,9 @@ def test_question_about_mobile_internet_is_an_esim_lead(text):
 @pytest.mark.parametrize("text", [
     "Всё зависимо от погоды",
     "Она не симпатичная",
-    "В гостинице есть вайфай и интернет?",
+    "Просим Максима ехать максимум 80",
+    "Simple question about parking",
+    "В кабинете таможни",
     "Связь с водителем потеряли",
     "Какая очередь на Ларсе?",
     "Симметрично поставил номера",

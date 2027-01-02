@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,8 @@ class Scenario:
     # Дополнительные термины ТОЛЬКО для отбора свежего контекста ЛС-черновика
     # (reader/dm_campaigns/context.py), на detection не влияют.
     context_keywords: tuple[str, ...] = ()
+    # Короткие слова, которые ищутся только целиком: «сим», но не «просим».
+    words: tuple[str, ...] = ()
 
 
 def load_scenarios(path: Path) -> list[Scenario]:
@@ -54,6 +57,7 @@ def load_scenarios(path: Path) -> list[Scenario]:
                 keywords=tuple(keywords),
                 forward_leads=bool(entry.get("forward_leads", True)),
                 context_keywords=tuple(entry.get("context_keywords") or ()),
+                words=tuple(entry.get("words") or ()),
             )
         )
 
@@ -68,6 +72,10 @@ def _normalize(text: str) -> str:
     return text.lower().strip()
 
 
+def _has_word(word: str, normalized: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(_normalize(word))}(?!\w)", normalized) is not None
+
+
 class KeywordMatcher:
     def __init__(self, scenarios: list[Scenario]):
         self._scenarios = scenarios
@@ -80,6 +88,7 @@ class KeywordMatcher:
         results = []
         for scenario in self._scenarios:
             hits = [kw for kw in scenario.keywords if _normalize(kw) in normalized]
+            hits += [word for word in scenario.words if _has_word(word, normalized)]
             if hits:
                 results.append(ScenarioMatch(
                     scenario_name=scenario.name, matched_keywords=hits,
