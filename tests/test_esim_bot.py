@@ -166,6 +166,10 @@ def test_settings_of_the_fines_bots_do_not_open_this_one():
 
 @pytest.mark.parametrize("text, action", [
     ("/start", "esim:m"), ("/start ge", "esim:@GE:m"), ("/start AM", "esim:@AM:m"), ("/start tr", "esim:@TR:m"),
+    ("/start ge_3_15", "esim:@GE:p:3_15"), ("/start TR_20_30", "esim:@TR:p:20_30"), ("/start am_10_30", "esim:@AM:p:10_30"),
+    ("/start@eSIM_AM_GE_TR_bot ge_1_7", "esim:@GE:p:1_7"),
+    ("/start ge_3", "esim:m"), ("/start ge_3_", "esim:m"), ("/start ge_3_15_9", "esim:m"), ("/start ge_1000_7", "esim:m"),
+    ("/start ge_a_7", "esim:m"), ("/start us_3_15", "esim:m"), ("/start 3_15", "esim:m"), ("/start ge_3_15 x", "esim:m"),
     ("/start@eSIM_AM_GE_TR_bot", "esim:m"), ("/start promo", "esim:m"), (f"/start esim_{CLAIM_CODE}", f"esim:claim:{CLAIM_CODE}"),
     ("/my", "esim:my"), ("/help", "esim:info"), ("/HELP", "esim:info"), ("/operator", "esim:op"), ("/support", "esim:op"),
     ("/privacy", "esim:info"), ("/unknown", "esim:m")])

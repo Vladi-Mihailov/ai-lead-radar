@@ -1,8 +1,8 @@
 """EsimShop для бота, в котором кроме eSIM ничего нет.
 
 Куда уходит сообщение клиента (EsimBotShop._route):
-- команда — на свой экран; /start ge|am|tr — сразу тарифы страны, /start esim_<код> — заказ, оформленный менеджером;
-  /operator со словами — сразу вопрос;
+- команда — на свой экран; /start ge|am|tr — сразу тарифы страны, /start ge_3_15 — сразу тариф «3 ГБ на 15 дней» (такие
+  ссылки стоят на сайте), /start esim_<код> — заказ, оформленный менеджером; /operator со словами — сразу вопрос;
 - экран ждёт e-mail для чека — адрес, в том числе с опечаткой, идёт в заказ (что не так, объяснит сервис). Фраза из нескольких
   слов без «@» — это вопрос; e-mail заказ после него ждёт по-прежнему;
 - экран ждёт вопрос или ответ оператору — туда;
@@ -49,7 +49,7 @@ START_ACTION, OPERATOR_ACTION = "esim:m", "esim:op"
 ASK_ACTION, PERSON_ACTION = "esim:em:op", "esim:em:op:1"        # слова клиента: решает сервис | сразу оператору
 COMMANDS = {"/my": "esim:my", "/help": "esim:info", "/privacy": "esim:info", "/operator": OPERATOR_ACTION,
             "/support": OPERATOR_ACTION}
-START_COUNTRIES = {"ge": "GE", "am": "AM", "tr": "TR"}
+_START_LINK = re.compile(r"(ge|am|tr)(?:_([0-9]{1,3}_[0-9]{1,3}))?", re.IGNORECASE)     # страна | страна_ГБ_дни
 CLAIM_PREFIX = "esim_"
 _REQUEST_LINE = re.compile(r"esim:em:(?:@[A-Z]{2}:)?a:\d+")      # «ещё одна строка в запрос оператору»
 
@@ -208,8 +208,8 @@ class EsimBotShop(EsimShop):
             command = head.split("@", 1)[0].lower()
             if command == "/start" and rest.startswith(CLAIM_PREFIX):
                 return f"esim:claim:{rest[len(CLAIM_PREFIX):].split(' ')[0][:40]}", None
-            if command == "/start" and rest.lower() in START_COUNTRIES:
-                return f"esim:@{START_COUNTRIES[rest.lower()]}:m", None
+            if command == "/start" and (link := _START_LINK.fullmatch(rest)):
+                return f"esim:@{link[1].upper()}:{f'p:{link[2]}' if link[2] else 'm'}", None
             action = COMMANDS.get(command, START_ACTION)
             return (PERSON_ACTION, rest) if rest and action == OPERATOR_ACTION else (action, None)
         now = self._clock()
