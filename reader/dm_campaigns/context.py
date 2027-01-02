@@ -191,7 +191,7 @@ class DmContextBuilder:
         if scenario is None:
             return None
         terms = tuple(scenario.keywords) + tuple(scenario.context_keywords)
-        return KeywordMatcher([Scenario(name=scenario.name, enabled=True, keywords=terms)])
+        return KeywordMatcher([Scenario(name=scenario.name, enabled=True, keywords=terms, words=scenario.words)])
 
     def _evidence(
         self, outreach: DmOutreach, campaign: DmCampaign, authors: _Authors, now: datetime,
