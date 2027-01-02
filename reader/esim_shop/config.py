@@ -1,4 +1,5 @@
 """Настройки раздела eSIM в ботах штрафов. Ошибка настройки выключает раздел, а не бота.
+Те же настройки с приставкой ESIMBOT — у отдельного eSIM-бота (reader/esim_bot): он с ошибкой не запускается.
 
 Кому виден раздел (fail closed):
 - `<BOT>_ESIM_ALLOWED_IDS="id1,id2"` — только этим Telegram ID (этап «только владелец»). Список
@@ -22,15 +23,15 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
-LABELS = {"GE": "📶 Интернет в Грузии", "TR": "📶 Интернет в Турции"}
-_PREFIX = {"GE": "GESHTRAFBOT", "TR": "TURKEYBOT"}
+LABELS = {"GE": "📶 Интернет в Грузии", "TR": "📶 Интернет в Турции", "ES": "eSIM-бот"}   # ES — только для журнала
+_PREFIX = {"GE": "GESHTRAFBOT", "TR": "TURKEYBOT", "ES": "ESIMBOT"}
 _TRUE = ("1", "true", "yes", "on")
 _ID_RE = re.compile(r"^[0-9]{1,20}$")
 
 
 @dataclass(frozen=True)
 class EsimShopSettings:
-    bot_code: str                      # GE | TR — сервис всё равно определяет бота по ключу
+    bot_code: str                      # GE | TR | ES — сервис всё равно определяет бота по ключу
     label: str
     orders_url: str
     api_key: str = field(repr=False)

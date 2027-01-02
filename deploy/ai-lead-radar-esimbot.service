@@ -1,0 +1,39 @@
+[Unit]
+Description=AI Lead Radar - eSIM bot (@eSIM_AM_GE_TR_bot)
+After=network-online.target esim-orders-live.service
+Wants=network-online.target
+
+# Отдельный процесс (reader/esim_bot/main.py): свой токен, своя сессия (data/sessions/esimbot.session),
+# с ботами штрафов не связан. Установка и запуск - только по отдельному решению: включение означает, что
+# бот начнёт отвечать клиентам и продавать.
+#
+# /etc/ai-lead-radar/esim-bot.env (root, 0600) - значения сюда не писать:
+#   ESIMBOT_TOKEN=            токен из @BotFather
+#   ESIMBOT_ESIM_ENABLED=1
+#   ESIMBOT_ESIM_PUBLIC=1     или ESIMBOT_ESIM_ALLOWED_IDS=id,id - только этим Telegram ID
+#   ESIMBOT_ESIM_API_KEY=     тот же ключ, что ESIM_ORDERS_BOT_KEY_ES в orders.env сервиса заказов
+#   ESIM_ORDERS_URL=http://127.0.0.1:18190
+# TELEGRAM_API_ID и TELEGRAM_API_HASH - из общего .env в WorkingDirectory.
+# Сначала ключ в сервисе заказов, потом запуск бота: с неизвестным сервису ключом бот останавливается (код 78).
+#
+# Имя, описание и команды бота: scripts/esim_bot_profile.py.
+[Service]
+Type=simple
+User=leadradar
+Group=leadradar
+WorkingDirectory=/home/leadradar/ai-lead-radar
+EnvironmentFile=/etc/ai-lead-radar/esim-bot.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/leadradar/.venv/bin/python -m reader.esim_bot.main
+
+Restart=on-failure
+RestartSec=10
+# 78 - неверные настройки или токен: перезапуск не поможет.
+RestartPreventExitStatus=78
+TimeoutStopSec=20
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
